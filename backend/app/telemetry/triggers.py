@@ -142,6 +142,28 @@ def _extract_suppressed_alerts(personality_memories: list[str]) -> set[str]:
     return suppressed
 
 
+def _friend_naming_mode(personality_memories: list[str]) -> str:
+    """Detect whether the pilot wants friends called by 'name' (default), 'ship', or 'both'."""
+    mode = "name"
+    for line in personality_memories:
+        low = (line or "").lower()
+        if any(k in low for k in ("name of his ship", "name of their ship", "by their ship", "by ship name", "use ship name", "tell me his ship")):
+            mode = "ship"
+        elif any(k in low for k in ("just tell me his name", "just his name", "just their name", "only their name", "by name only", "use their name")):
+            mode = "name"
+        elif "name and ship" in low or "both name and ship" in low:
+            mode = "both"
+    return mode
+
+
+def _fmt_friend_label(ally: AllyShipState, mode: str) -> str:
+    if mode == "ship":
+        return f"the {ally.ship_name}"
+    if mode == "both":
+        return f"{ally.callsign} ({ally.ship_name})"
+    return ally.callsign
+
+
 class TriggerEngine:
     """Context-aware, latch-debounced, personality-voiced 17Hz trigger engine."""
 
@@ -150,6 +172,10 @@ class TriggerEngine:
         self._last_fired: dict[str, float] = {}
         self._prev_under_fire: bool = False
         self._seen_missile_ids: set[str] = set()
+        self._seen_radar_ids: set[str] = set()
+        self._seen_scan_ids: set[str] = set()
+        self._seen_overcharge_ids: set[str] = set()
+        self._seen_call_ids: set[str] = set()
         self._had_radar_lock: bool = False
 
         # Hysteresis latches (fire ONCE on crossing threshold; re-arm only on real recovery!)
@@ -186,6 +212,7 @@ class TriggerEngine:
         mems = personality_memories or []
         plain = _prefers_plain_speech(mems, persona_tone)
         suppressed = _extract_suppressed_alerts(mems)
+        friend_mode = _friend_naming_mode(mems)
 
         if "all_alerts" in suppressed:
             return events
@@ -378,6 +405,89 @@ class TriggerEngine:
                 )
             )
 
+        # 6b. MINING / SCANNER SIGNATURES & OVERCHARGE WARNINGS (Proactive awareness!)
+        active_scan_ids = {sc.scan_id for sc in ship.scanner_signatures}
+        for sc in ship.scanner_signatures:
+            if sc.overcharge_pct >= 80.0 and sc.scan_id not in self._seen_overcharge_ids:
+                self._seen_overcharge_ids.add(sc.scan_id)
+                summary = (
+                    f"Back off the laser, {pilot_name} — that {sc.ore_name} rock is overcharging, it's about to blow!"
+                    if plain
+                    else f"Mining overcharge alert! {sc.ore_name} rock at {sc.overcharge_pct:.0f}% red zone — cut laser power immediately!"
+                )
+                events.append(
+                    TelemetryTriggerEvent(
+                        event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                        event_type="MINING_OVERCHARGE",
+                        severity="CRITICAL",
+                        summary=summary,
+                        data={"scan_id": sc.scan_id, "ore_name": sc.ore_name, "overcharge_pct": sc.overcharge_pct},
+                    )
+                )
+            elif sc.scan_id not in self._seen_scan_ids and self._can_fire(f"scan_{sc.scan_id}", now, cooldown_override=6.0):
+                self._seen_scan_ids.add(sc.scan_id)
+                if plain:
+                    dist_txt = _plain_distance_phrase(sc.distance_m)
+                    extra = " Watch the instability — it's volatile." if sc.ore_name.lower() == "quantanium" else ""
+                    summary = f"Hey {pilot_name}, there's a {sc.ore_name} deposit up ahead — {sc.bearing_clock}, {dist_txt}.{extra}"
+                else:
+                    rng = _fmt_range_tactical(sc.distance_m)
+                    summary = f"Scanner contact ahead: {sc.label} at {sc.bearing_clock}, {rng} out (mass {sc.mass:.0f}, instability {sc.instability:.1f})."
+                events.append(
+                    TelemetryTriggerEvent(
+                        event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                        event_type="SCAN_DETECTED",
+                        severity="INFO",
+                        summary=summary,
+                        data={"scan_id": sc.scan_id, "kind": sc.kind, "ore_name": sc.ore_name, "distance_m": sc.distance_m},
+                    )
+                )
+        self._seen_scan_ids &= active_scan_ids
+        self._seen_overcharge_ids &= active_scan_ids
+
+        # 6c. ENEMY RADAR CONTACTS (Proactive awareness!)
+        active_radar_ids = {rc.contact_id for rc in ship.radar_contacts}
+        for rc in ship.radar_contacts:
+            if rc.hostile and rc.contact_id not in self._seen_radar_ids and self._can_fire(f"rad_{rc.contact_id}", now, cooldown_override=8.0):
+                self._seen_radar_ids.add(rc.contact_id)
+                if plain:
+                    dist_txt = _plain_distance_phrase(rc.distance_m)
+                    summary = f"Heads up — hostile {rc.ship_name} just showed up on radar, {rc.bearing_clock}, {dist_txt}."
+                else:
+                    rng = _fmt_range_tactical(rc.distance_m)
+                    summary = f"Hostile radar contact: {rc.ship_name} at {rc.bearing_clock}, {rng} out, {rc.speed_mps:.0f} meters per second."
+                events.append(
+                    TelemetryTriggerEvent(
+                        event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                        event_type="ENEMY_RADAR_CONTACT",
+                        severity="CAUTION",
+                        summary=summary,
+                        data={"contact_id": rc.contact_id, "ship_name": rc.ship_name, "bearing_clock": rc.bearing_clock, "distance_m": rc.distance_m},
+                    )
+                )
+        self._seen_radar_ids &= active_radar_ids
+
+        # 6d. INCOMING COMMS CALLS / HAILS (Proactive awareness!)
+        active_call_ids = {c.call_id for c in ship.incoming_calls}
+        for call in ship.incoming_calls:
+            if call.call_id not in self._seen_call_ids and self._can_fire(f"call_{call.call_id}", now, cooldown_override=5.0):
+                self._seen_call_ids.add(call.call_id)
+                summary = (
+                    f"ATC is hailing us on {call.channel}."
+                    if call.caller_type == "ATC"
+                    else f"Hey {pilot_name}, {call.caller_name} is calling you."
+                )
+                events.append(
+                    TelemetryTriggerEvent(
+                        event_id=f"evt_{uuid.uuid4().hex[:8]}",
+                        event_type="INCOMING_CALL",
+                        severity="INFO",
+                        summary=summary,
+                        data={"call_id": call.call_id, "caller_name": call.caller_name, "caller_type": call.caller_type},
+                    )
+                )
+        self._seen_call_ids &= active_call_ids
+
         # 7. Connected Squadmate / Buddy Game-State Alerts (PURE TELEMETRY — ZERO CHAT LEAKAGE!)
         current_incap = {a.callsign for a in fleet if a.incapacitated}
         current_critical = {a.callsign for a in fleet if (not a.incapacitated) and (a.health_pct < 28.0 or a.hull_pct < 28.0)}
@@ -390,12 +500,13 @@ class TriggerEngine:
             for cs in current_incap - self._prev_incap_allies:
                 ally = next((a for a in fleet if a.callsign == cs), None)
                 if ally and self._can_fire(f"ally_incap_{cs}", now, cooldown_override=15.0):
+                    fl = _fmt_friend_label(ally, friend_mode)
                     events.append(
                         TelemetryTriggerEvent(
                             event_id=f"evt_{uuid.uuid4().hex[:8]}",
                             event_type="ALLY_INCAPACITATED",
                             severity="CRITICAL",
-                            summary=f"{ally.callsign} is down — incapacitated at {ally.zone}!",
+                            summary=f"{fl} is down — incapacitated at {ally.zone}!",
                             data={"callsign": ally.callsign, "zone": ally.zone, "ship": ally.ship_name},
                         )
                     )
@@ -404,10 +515,11 @@ class TriggerEngine:
             for cs in current_critical - self._prev_critical_allies:
                 ally = next((a for a in fleet if a.callsign == cs), None)
                 if ally and self._can_fire(f"ally_crit_{cs}", now, cooldown_override=15.0):
+                    fl = _fmt_friend_label(ally, friend_mode)
                     summary = (
-                        f"Your buddy {ally.callsign} is almost dead over at {ally.zone}!"
+                        f"{fl} is almost dead over at {ally.zone}!"
                         if plain
-                        else f"Ally critical: {ally.callsign} ({ally.ship_name}) hull at {ally.hull_pct:.0f}%, pilot health {ally.health_pct:.0f}% at {ally.zone}!"
+                        else f"Ally critical: {fl} hull at {ally.hull_pct:.0f}%, pilot health {ally.health_pct:.0f}% at {ally.zone}!"
                     )
                     events.append(
                         TelemetryTriggerEvent(
@@ -415,7 +527,7 @@ class TriggerEngine:
                             event_type="ALLY_CRITICAL",
                             severity="CRITICAL",
                             summary=summary,
-                            data={"callsign": ally.callsign, "zone": ally.zone, "hull_pct": ally.hull_pct, "health_pct": ally.health_pct},
+                            data={"callsign": ally.callsign, "zone": ally.zone, "ship": ally.ship_name, "hull_pct": ally.hull_pct, "health_pct": ally.health_pct},
                         )
                     )
 
@@ -423,10 +535,11 @@ class TriggerEngine:
             for cs in current_no_ammo - self._prev_no_ammo_allies:
                 ally = next((a for a in fleet if a.callsign == cs), None)
                 if ally and self._can_fire(f"ally_ammo_{cs}", now, cooldown_override=20.0):
+                    fl = _fmt_friend_label(ally, friend_mode)
                     summary = (
-                        f"{ally.callsign}'s out of ammo over at {ally.zone}!"
+                        f"{fl} is out of ammo over at {ally.zone}!"
                         if plain
-                        else f"Squad update: {ally.callsign} ballistic ammo depleted ({ally.ammo_pct:.0f}%) at {ally.zone}."
+                        else f"Squad update: {fl} ballistic ammo depleted ({ally.ammo_pct:.0f}%) at {ally.zone}."
                     )
                     events.append(
                         TelemetryTriggerEvent(
@@ -434,7 +547,7 @@ class TriggerEngine:
                             event_type="ALLY_OUT_OF_AMMO",
                             severity="CAUTION",
                             summary=summary,
-                            data={"callsign": ally.callsign, "zone": ally.zone, "ammo_pct": ally.ammo_pct},
+                            data={"callsign": ally.callsign, "zone": ally.zone, "ship": ally.ship_name, "ammo_pct": ally.ammo_pct},
                         )
                     )
 
@@ -442,10 +555,11 @@ class TriggerEngine:
             for cs in current_msl - self._prev_missile_allies:
                 ally = next((a for a in fleet if a.callsign == cs), None)
                 if ally and self._can_fire(f"ally_msl_{cs}", now, cooldown_override=10.0):
+                    fl = _fmt_friend_label(ally, friend_mode)
                     summary = (
-                        f"{ally.callsign}'s got a missile on him at {ally.zone}!"
+                        f"{fl} has a missile incoming at {ally.zone}!"
                         if plain
-                        else f"Fleet threat: incoming missile tracked on {ally.callsign} at {ally.zone}."
+                        else f"Fleet threat: incoming missile tracked on {fl} at {ally.zone}."
                     )
                     events.append(
                         TelemetryTriggerEvent(
@@ -453,7 +567,7 @@ class TriggerEngine:
                             event_type="ALLY_INCOMING_MISSILE",
                             severity="CRITICAL",
                             summary=summary,
-                            data={"callsign": ally.callsign, "zone": ally.zone},
+                            data={"callsign": ally.callsign, "zone": ally.zone, "ship": ally.ship_name},
                         )
                     )
 
@@ -463,12 +577,13 @@ class TriggerEngine:
                     continue
                 ally = next((a for a in fleet if a.callsign == cs), None)
                 if ally and self._can_fire(f"ally_distress_{cs}", now):
+                    fl = _fmt_friend_label(ally, friend_mode)
                     if plain:
                         sh_txt = "shields are nearly gone" if ally.shields_pct < 35 else "taking heavy fire"
-                        summary = f"{ally.callsign}'s {sh_txt} near {ally.zone}!"
+                        summary = f"{fl} — {sh_txt} near {ally.zone}!"
                     else:
                         summary = (
-                            f"Fleet alert: {ally.callsign} ({ally.ship_name}) is under fire at {ally.zone} "
+                            f"Fleet alert: {fl} is under fire at {ally.zone} "
                             f"(Shields {ally.shields_pct:.0f}%, Hull {ally.hull_pct:.0f}%)."
                         )
                     events.append(

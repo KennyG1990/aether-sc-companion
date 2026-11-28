@@ -541,3 +541,35 @@ class VoiceEngine:
                 pass
 
         return status
+
+    async def probe_elevenlabs_subscription(self) -> dict[str, Any]:
+        """Verify direct ElevenLabs API key and return live character quota & tier.
+
+        Honest platform note: ElevenLabs does not provide a public third-party OAuth2 user authorize flow;
+        direct accounts authenticate via scoped `xi-api-key` (encrypted locally via Windows DPAPI),
+        while Player2 provides zero-key OAuth-backed ElevenLabs access.
+        """
+        if not self.config.elevenlabs_api_key:
+            return {
+                "connected": False,
+                "auth_method": "xi-api-key (DPAPI encrypted) or Player2 OAuth Proxy",
+                "note": "No direct ElevenLabs key set. Click 'Get Scoped Key on ElevenLabs' or use Player2's OAuth-signed ElevenLabs proxy.",
+            }
+        try:
+            async with httpx.AsyncClient(timeout=7.0) as client:
+                r = await client.get(
+                    "https://api.elevenlabs.io/v1/user/subscription",
+                    headers={"xi-api-key": self.config.elevenlabs_api_key},
+                )
+                if r.status_code == 200:
+                    d = r.json()
+                    return {
+                        "connected": True,
+                        "tier": d.get("tier") or "active",
+                        "character_count": int(d.get("character_count") or 0),
+                        "character_limit": int(d.get("character_limit") or 0),
+                        "status": d.get("status") or "active",
+                    }
+                return {"connected": False, "note": f"ElevenLabs rejected key (HTTP {r.status_code})."}
+        except Exception as exc:
+            return {"connected": False, "note": f"ElevenLabs unreachable ({exc.__class__.__name__})."}

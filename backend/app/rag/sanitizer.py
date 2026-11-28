@@ -12,11 +12,17 @@ _FORGED_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Role-prefix / delimiter escape patterns
+# Role-prefix / delimiter escape patterns (covers ALL XML prompt sections in PromptCompiler)
+_XML_FENCE_NAMES = (
+    r"retrieved_evidence|authoritative_telemetry|system_invariants|"
+    r"fleet_relay_state|internal_clock|star_citizen_codex|"
+    r"earlier_conversations|contradiction_alert|epistemic_guard"
+)
+
 _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("ignore_instructions", re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions", re.IGNORECASE)),
     ("system_role_spoof", re.compile(r"(?:^|\n)\s*(?:system|developer|assistant)\s*:", re.IGNORECASE)),
-    ("xml_fence_escape", re.compile(r"</?\s*(?:retrieved_evidence|authoritative_telemetry|system_invariants)\b[^>]*>", re.IGNORECASE)),
+    ("xml_fence_escape", re.compile(rf"</?\s*(?:{_XML_FENCE_NAMES})\b[^>]*>", re.IGNORECASE)),
     ("forged_bracket_note", _FORGED_MARKER_RE),
 ]
 
@@ -48,7 +54,7 @@ def sanitize_untrusted_text(text: str, max_len: int = 2000) -> SanitizationResul
 
     cleaned = _FORGED_MARKER_RE.sub(lambda m: f"(quoted: {m.group(1).strip()})", raw)
     cleaned = re.sub(
-        r"</?\s*(retrieved_evidence|authoritative_telemetry|system_invariants)\b[^>]*>",
+        rf"</?\s*({_XML_FENCE_NAMES})\b[^>]*>",
         "[redacted-tag]",
         cleaned,
         flags=re.IGNORECASE,

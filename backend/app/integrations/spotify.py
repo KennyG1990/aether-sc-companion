@@ -15,6 +15,7 @@ import base64
 import ctypes
 import hashlib
 import os
+import re
 import secrets
 import sys
 import time
@@ -26,6 +27,7 @@ import httpx
 from ..config import AetherConfig
 
 SPOTIFY_SCOPES = "user-modify-playback-state user-read-playback-state user-read-currently-playing"
+_SAFE_SPOTIFY_URI_RE = re.compile(r"^spotify:(?:(?:track|album|playlist|artist|show|episode):[A-Za-z0-9]{22})?$")
 
 # Windows Virtual-Key Codes for media transport fallback
 _VK_MEDIA_NEXT_TRACK = 0xB0
@@ -157,11 +159,16 @@ class SpotifyConnector:
 
     @staticmethod
     def launch_local_uri(uri: str = "spotify:") -> tuple[bool, str]:
-        """Launch Spotify Desktop on Windows via native spotify: URI protocol."""
+        """Launch Spotify Desktop on Windows via strictly validated native spotify: URI protocol."""
+        clean_uri = (uri or "spotify:").strip()
+        if not (_SAFE_SPOTIFY_URI_RE.match(clean_uri) or clean_uri.startswith("spotify:search:")):
+            return False, "Rejected unsafe Spotify URI format."
+        if any(ch in clean_uri for ch in ('"', "'", " ", "\r", "\n", "\t", "\x00")):
+            return False, "Rejected Spotify URI containing unencoded whitespace or quotes."
         try:
             if sys.platform == "win32" and hasattr(os, "startfile"):
-                os.startfile(uri)  # type: ignore[attr-defined]
-                return True, f"Launched local Spotify URI ({uri})."
+                os.startfile(clean_uri)  # type: ignore[attr-defined]
+                return True, f"Launched local Spotify URI ({clean_uri})."
             return False, f"Local URI launch is currently configured for Windows (platform={sys.platform})."
         except OSError as exc:
             return False, f"Could not launch local Spotify app ({exc}). Is Spotify Desktop installed?"
@@ -211,7 +218,7 @@ class SpotifyConnector:
                 ok = self._send_windows_media_key(_VK_MEDIA_PLAY_PAUSE)
                 return ok, "Toggled Spotify playback via Windows media controls.", meta
 
-            uri = clean_q if clean_q.startswith("spotify:") else f"spotify:search:{quote(clean_q)}"
+            uri = clean_q if _SAFE_SPOTIFY_URI_RE.match(clean_q) else f"spotify:search:{quote(clean_q, safe='')}"
             meta["uri"] = uri
             if dry_run:
                 return (

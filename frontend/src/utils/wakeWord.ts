@@ -9,6 +9,8 @@
  * - Filters out common Whisper silence artifacts ("[BLANK_AUDIO]", "Thank you.", etc.).
  */
 
+export type InputSource = "typed" | "ptt" | "wake_vad";
+
 export interface WakeWordParseResult {
   matched: boolean;
   kind: "ignored" | "wake_only" | "command";
@@ -119,10 +121,53 @@ export function parseWakeWord(
   transcript: string,
   aiName: string,
   wakeWordEnabled: boolean,
-  inActiveWindow: boolean
+  inActiveWindow: boolean,
+  source: InputSource = "wake_vad"
 ): WakeWordParseResult {
   const raw = transcript.trim();
-  if (!raw || isWhisperSilenceNoise(raw)) {
+  if (!raw) {
+    return { matched: false, kind: "ignored", command: "", raw };
+  }
+
+  // Typed keyboard messages NEVER pass through wake-word gating or Whisper silence noise filters.
+  if (source === "typed") {
+    return { matched: true, kind: "command", command: raw, raw };
+  }
+
+  const cleanName = (aiName || "Aether").trim();
+
+  // Push-to-Talk audio is intentional: never require the wake word and never drop short phrases
+  // like "thank you" or "bye" via Whisper silence hallucination heuristics.
+  if (source === "ptt") {
+    const alnumOnly = raw.replace(/[^\p{L}\p{N}]+/gu, "");
+    if (!alnumOnly) {
+      return { matched: false, kind: "ignored", command: "", raw };
+    }
+    const words = raw.split(/\s+/);
+    let nameIdx = -1;
+    for (let i = 0; i < Math.min(words.length, 4); i++) {
+      const prevClean = i > 0 ? words[i - 1].toLowerCase().replace(/[^a-z]/g, "") : "";
+      const isVocativeContext =
+        i === 0 || LEAD_IN_WORDS.has(prevClean) || (i > 0 && /[,.:!?]$/.test(words[i - 1]));
+      if (tokenMatchesAiName(words[i], cleanName, isVocativeContext)) {
+        nameIdx = i;
+        break;
+      }
+    }
+    if (nameIdx !== -1 && (nameIdx === 0 || words.slice(0, nameIdx).every((w) => GREETING_ONLY_WORDS.has(w.toLowerCase().replace(/[^a-z]/g, ""))))) {
+      const rest = words
+        .slice(nameIdx + 1)
+        .join(" ")
+        .replace(/^[,.:!?\s]+/, "")
+        .trim();
+      if (rest) {
+        return { matched: true, kind: "command", command: rest, raw };
+      }
+    }
+    return { matched: true, kind: "command", command: raw, raw };
+  }
+
+  if (isWhisperSilenceNoise(raw)) {
     return { matched: false, kind: "ignored", command: "", raw };
   }
 
@@ -130,7 +175,6 @@ export function parseWakeWord(
     return { matched: true, kind: "command", command: raw, raw };
   }
 
-  const cleanName = (aiName || "Aether").trim();
   const words = raw.split(/\s+/);
 
   let nameIdx = -1;

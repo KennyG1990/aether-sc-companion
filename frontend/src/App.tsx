@@ -12,26 +12,37 @@ import {
   ShieldAlert,
   Power,
   Sparkles,
+  Atom,
   CheckCircle2,
   AlertTriangle,
   Loader2,
+  Rocket,
+  Layers,
+  Wrench,
+  X,
 } from "lucide-react";
 import { JarvisCore3D } from "./components/JarvisCore3D";
 import { HoloDeck3D, HologramCommand } from "./components/HoloDeck3D";
+import { ShipBay3D } from "./components/ShipBay3D";
 import { CalibrationOverlay } from "./components/CalibrationOverlay";
+import { LauncherExperience } from "./components/LauncherExperience";
 import { SettingsModal } from "./components/SettingsModal";
-import { parseWakeWord } from "./utils/wakeWord";
+import { InputSource, parseWakeWord } from "./utils/wakeWord";
 import { AetherMicController } from "./utils/voiceCapture";
 import {
   AetherConfigData,
   AllyShipState,
   CalibrationResult,
   CalibrationStep,
+  DeathMarker,
   GameLinkStatus,
   HeartbeatState,
+  HoloRouteDescriptor,
+  OrbStyle,
   PendingConfirmation,
   PersonaProfile,
   ShipTelemetry,
+  ShipyardCommand,
   TelemetryEvent,
   VoiceOption,
 } from "./types";
@@ -98,16 +109,39 @@ const DEFAULT_PERSONA: PersonaProfile = {
   calibrated: false,
 };
 
+const cleanDisplaySubtitle = (raw: string): string =>
+  (raw || "")
+    .replace(/\u202f/g, " ")
+    .replace(/\u2011/g, "-")
+    .replace(/\*\*/g, "")
+    .replace(/__/g, "")
+    .replace(/`/g, "")
+    .trim();
+
 export default function App() {
-  const [stageMode, setStageMode] = useState<"core" | "hologram">("core");
+  const isOverlayMode =
+    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("overlay") === "1";
+  const [launcherOpen, setLauncherOpen] = useState(!isOverlayMode);
+  const [overlayActive, setOverlayActive] = useState(false);
+  const [stageMode, setStageMode] = useState<"core" | "hologram" | "shipyard">("core");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"systems" | "rag" | "receipts" | "persona" | "config" | "api">("config");
+  const [settingsTab, setSettingsTab] = useState<"systems" | "tactical" | "rag" | "receipts" | "persona" | "config" | "api">("config");
   const [holoCommand, setHoloCommand] = useState<HologramCommand | null>(null);
+  const [shipyardCommand, setShipyardCommand] = useState<ShipyardCommand | null>(null);
 
   const [ship, setShip] = useState<ShipTelemetry>(DEFAULT_SHIP);
   const [fleet, setFleet] = useState<AllyShipState[]>([]);
   const [selectedAlly, setSelectedAlly] = useState<AllyShipState | null>(null);
   const [pendingConfirmations, setPendingConfirmations] = useState<PendingConfirmation[]>([]);
+  const [quantaniumTimer, setQuantaniumTimer] = useState<{
+    active: boolean;
+    remaining_sec: number;
+    formatted: string;
+    scu: number;
+  } | null>(null);
+  const [lastDeath, setLastDeath] = useState<DeathMarker | null>(null);
+  const [localShard, setLocalShard] = useState<string>("");
+  const [serverStall, setServerStall] = useState<{ active: boolean; elapsed_sec: number; reason: string } | null>(null);
   const [config, setConfig] = useState<AetherConfigData | null>(null);
   const [heartbeat, setHeartbeat] = useState<HeartbeatState | null>(null);
   const [gameLink, setGameLink] = useState<GameLinkStatus>(DEFAULT_GAME_LINK);
@@ -116,6 +150,7 @@ export default function App() {
   const [, setWsConnected] = useState(false);
 
   const [mood, setMood] = useState("CALM");
+  const [orbStyle, setOrbStyle] = useState<OrbStyle>("dissolved_atoms");
   const [speaking, setSpeaking] = useState(false);
   const [listening, setListening] = useState(false);
   const [handsFreeListening, setHandsFreeListening] = useState(false);
@@ -134,32 +169,57 @@ export default function App() {
 
   // Calibration & Personality Interview state
   const [calibrating, setCalibrating] = useState(false);
+  const [showCalStrip, setShowCalStrip] = useState(false);
   const [hasCalibratedOnce, setHasCalibratedOnce] = useState(false);
   const [calSteps, setCalSteps] = useState<CalibrationStep[]>([]);
   const [calResult, setCalResult] = useState<CalibrationResult | null>(null);
   const [showPersonaModal, setShowPersonaModal] = useState(false);
 
   const micControllerRef = useRef<AetherMicController | null>(null);
-  const sendMessageRef = useRef<(text: string, bypassWake?: boolean) => void>(() => {});
+  const sendMessageRef = useRef<(text: string, source?: InputSource) => void>(() => {});
   const applyUiCommandRef = useRef<(cmd: any) => void>(() => {});
   const holoCmdSeqRef = useRef<number>(1);
+  const shipyardCmdSeqRef = useRef<number>(1);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const seenUiCmdIdsRef = useRef<Set<string>>(new Set());
-  const isPushToTalkRef = useRef<boolean>(false);
   const audioLevelRef = useRef<number>(0);
   const audioFreqRef = useRef<Uint8Array | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const activeAudioCleanupRef = useRef<(() => void) | null>(null);
   const ttsQueueRef = useRef<string[]>([]);
   const ttsPlayingRef = useRef<boolean>(false);
   const ttsEnabledRef = useRef<boolean>(true);
   const calibratingRef = useRef<boolean>(false);
+  const calStripTimerRef = useRef<number | null>(null);
+  const handsFreeListeningRef = useRef<boolean>(false);
+  const busyRef = useRef<boolean>(false);
+  const ignoredTimerRef = useRef<number | null>(null);
   const wakeTimerRef = useRef<number | null>(null);
   const wakeWindowRef = useRef<boolean>(false);
   const configRef = useRef<AetherConfigData | null>(null);
+  const launcherInitDoneRef = useRef<boolean>(false);
 
   useEffect(() => {
-    ttsEnabledRef.current = ttsEnabled;
-  }, [ttsEnabled]);
+    ttsEnabledRef.current = isOverlayMode ? false : ttsEnabled;
+  }, [ttsEnabled, isOverlayMode]);
+
+  useEffect(() => {
+    handsFreeListeningRef.current = handsFreeListening;
+  }, [handsFreeListening]);
+
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+
+  useEffect(() => {
+    if (!isOverlayMode) return;
+    document.documentElement.style.background = "transparent";
+    document.body.style.background = "transparent";
+    return () => {
+      document.documentElement.style.background = "";
+      document.body.style.background = "";
+    };
+  }, [isOverlayMode]);
 
   useEffect(() => {
     calibratingRef.current = calibrating;
@@ -174,9 +234,9 @@ export default function App() {
       isAiSpeaking: () => ttsPlayingRef.current,
       onMicLevel: (lvl) => setMicLevel(lvl),
       onStateChange: (st) => setMicStatus(st),
-      onTranscript: (text) => {
+      onTranscript: (text, source) => {
         if (text.trim()) {
-          sendMessageRef.current(text.trim(), isPushToTalkRef.current);
+          sendMessageRef.current(text.trim(), source);
         }
       },
       onError: (msg) => {
@@ -294,15 +354,26 @@ export default function App() {
       }
 
       return await new Promise<boolean>((resolve) => {
+        let settled = false;
         setSpeaking(true);
         const cleanup = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          activeAudioCleanupRef.current = null;
           if (rafId) cancelAnimationFrame(rafId);
+          try {
+            audio.pause();
+            audio.src = "";
+          } catch {
+            // ignore
+          }
           audioLevelRef.current = 0;
           audioFreqRef.current = null;
           setSpeaking(false);
           URL.revokeObjectURL(url);
           resolve(ok);
         };
+        activeAudioCleanupRef.current = () => cleanup(false);
         audio.onended = () => cleanup(true);
         audio.onerror = () => cleanup(false);
         audio.play().catch(() => cleanup(false));
@@ -310,6 +381,23 @@ export default function App() {
     } catch {
       return false;
     }
+  };
+
+  const stopSpeechAndClearQueue = () => {
+    ttsQueueRef.current = [];
+    if (activeAudioCleanupRef.current) {
+      activeAudioCleanupRef.current();
+    }
+    try {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // ignore
+    }
+    audioLevelRef.current = 0;
+    audioFreqRef.current = null;
+    setSpeaking(false);
   };
 
   const drainSpeechQueue = async () => {
@@ -363,10 +451,21 @@ export default function App() {
       if (cfgRes.ok) {
         const data: AetherConfigData = await cfgRes.json();
         setConfig(data);
-        setTtsEnabled(data.tts_enabled);
+        setTtsEnabled(isOverlayMode ? false : data.tts_enabled);
+        if (typeof data.overlay_visible === "boolean") setOverlayActive(data.overlay_visible);
         if (data.player2_status?.heartbeat) setHeartbeat(data.player2_status.heartbeat);
         if (data.game_link) setGameLink(data.game_link);
+        if (data.timers?.quantanium) setQuantaniumTimer(data.timers.quantanium);
+        if (data.gamelog?.last_death) setLastDeath(data.gamelog.last_death);
+        if (data.gamelog?.detected_shard) setLocalShard(data.gamelog.detected_shard);
         if (data.mood) setMood(data.mood);
+        if (data.orb_style) setOrbStyle(data.orb_style);
+        if (!launcherInitDoneRef.current) {
+          launcherInitDoneRef.current = true;
+          if (data.show_launcher_on_startup === false) {
+            setLauncherOpen(false);
+          }
+        }
         await refreshVoices(data.tts_provider);
       }
     } catch {
@@ -376,7 +475,12 @@ export default function App() {
 
   const runCalibration = async () => {
     setStageMode("core");
+    if (calStripTimerRef.current) {
+      clearTimeout(calStripTimerRef.current);
+      calStripTimerRef.current = null;
+    }
     setCalibrating(true);
+    setShowCalStrip(true);
     setCalSteps([]);
     setCalResult(null);
     setMood("CALIBRATING");
@@ -393,13 +497,16 @@ export default function App() {
         setCalSteps(result.steps || []);
         setHasCalibratedOnce(true);
         setMood(result.status === "ALL_SYSTEMS_GREEN" ? "NOMINAL" : result.status);
-        setSubtitle(result.briefing);
+        setSubtitle(cleanDisplaySubtitle(result.briefing));
         setSubtitleMeta(result.status.replace(/_/g, " "));
         speak(result.briefing);
         await fetchConfigAndVoices();
       }
     } finally {
       setCalibrating(false);
+      calStripTimerRef.current = window.setTimeout(() => {
+        setShowCalStrip(false);
+      }, 6500);
     }
   };
 
@@ -477,10 +584,49 @@ export default function App() {
             applyUiCommandRef.current(data.command);
             return;
           }
+          if (data.type === "hosas_button" && data.event) {
+            window.dispatchEvent(new CustomEvent("aether-hosas-button", { detail: data.event }));
+            return;
+          }
+          if (data.type === "overlay_state") {
+            setOverlayActive(Boolean(data.visible));
+            return;
+          }
+          if (data.type === "global_ptt") {
+            const ctrl = micControllerRef.current;
+            if (ctrl) {
+              if (data.pressed) {
+                setHandsFreeListening(false);
+                void ctrl.startPushToTalk().then((ok) => setListening(ok));
+              } else {
+                setListening(false);
+                void ctrl.stop();
+              }
+            }
+            return;
+          }
+          if (data.type === "proactive_followup" && data.event) {
+            const evt = data.event;
+            if (!seenEventIdsRef.current.has(evt.event_id)) {
+              seenEventIdsRef.current.add(evt.event_id);
+              if (!calibratingRef.current) setMood(String(evt.mood || "CURIOUS").toUpperCase());
+              setSubtitle(evt.summary);
+              setSubtitleMeta("AETHER // CHECK-IN");
+              pauseWakeWindowTimer();
+              speak(evt.summary);
+              setRefreshTick((t) => t + 1);
+            }
+            return;
+          }
           if (data.type === "telemetry_frame") {
             setShip(data.ship);
             setFleet(data.fleet || []);
             setPendingConfirmations(data.pending_confirmations || []);
+            if (typeof data.overlay_visible === "boolean") setOverlayActive(data.overlay_visible);
+            if (data.quantanium_timer) setQuantaniumTimer(data.quantanium_timer);
+            if (data.server_stall !== undefined) setServerStall(data.server_stall);
+            if (data.last_death !== undefined) setLastDeath(data.last_death);
+            if (data.local_shard !== undefined) setLocalShard(data.local_shard || "");
             if (data.heartbeat) setHeartbeat(data.heartbeat);
             if (data.game_link) setGameLink(data.game_link);
 
@@ -522,6 +668,8 @@ export default function App() {
       disposed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (wakeTimerRef.current) clearTimeout(wakeTimerRef.current);
+      if (ignoredTimerRef.current) clearTimeout(ignoredTimerRef.current);
+      if (calStripTimerRef.current) clearTimeout(calStripTimerRef.current);
       ws?.close();
     };
   }, []);
@@ -535,19 +683,30 @@ export default function App() {
     }
   }, [fleet]);
 
-  const sendMessage = async (rawText: string, bypassWakeWord = false) => {
+  const sendMessage = async (rawText: string, source: InputSource = "typed") => {
+    if (busyRef.current) return;
     const activeCfg = configRef.current;
     const aiName = activeCfg?.persona?.ai_name || "Aether";
     const pilotName = activeCfg?.persona?.pilot_name || "Commander";
     const wakeEnabled = activeCfg?.wake_word_enabled ?? true;
 
-    const parsed = parseWakeWord(rawText, aiName, wakeEnabled && !bypassWakeWord, wakeWindowRef.current);
+    const parsed = parseWakeWord(rawText, aiName, wakeEnabled, wakeWindowRef.current, source);
     if (!parsed.matched) {
-      setLastIgnoredSpeech(rawText);
+      if (source === "wake_vad") {
+        setLastIgnoredSpeech(rawText);
+        if (ignoredTimerRef.current) clearTimeout(ignoredTimerRef.current);
+        ignoredTimerRef.current = window.setTimeout(() => {
+          setLastIgnoredSpeech(null);
+        }, 6000);
+      }
       return;
     }
 
     setLastIgnoredSpeech(null);
+    if (ignoredTimerRef.current) {
+      clearTimeout(ignoredTimerRef.current);
+      ignoredTimerRef.current = null;
+    }
 
     if (parsed.kind === "wake_only") {
       openWakeWindow(18000);
@@ -558,10 +717,17 @@ export default function App() {
       return;
     }
 
-    // Keep conversation window open while Aether thinks & speaks; start 18s countdown AFTER he finishes talking!
-    pauseWakeWindowTimer();
+    const maintainWakeWindow =
+      source === "wake_vad" || handsFreeListeningRef.current || wakeWindowRef.current;
+    if (maintainWakeWindow) {
+      // Keep conversation window open while Aether thinks & speaks; start 18s countdown AFTER he finishes talking!
+      pauseWakeWindowTimer();
+    }
+    stopSpeechAndClearQueue();
+    setShowCalStrip(false);
+    busyRef.current = true;
     setBusy(true);
-    setSubtitleMeta(`HEARD: “${parsed.command}”`);
+    setSubtitleMeta(source === "typed" ? `YOU: “${parsed.command}”` : `HEARD: “${parsed.command}”`);
 
     let spokeAnySentence = false;
 
@@ -602,7 +768,7 @@ export default function App() {
           try {
             const payload = JSON.parse(dataLines.join("\n"));
             if (evName === "token" && typeof payload.text === "string") {
-              setSubtitle(payload.text);
+              setSubtitle(cleanDisplaySubtitle(payload.text));
             } else if (evName === "sentence" && typeof payload.text === "string" && payload.text.trim()) {
               spokeAnySentence = true;
               speak(payload.text);
@@ -611,7 +777,7 @@ export default function App() {
             } else if (evName === "done") {
               setMood(payload.mood || ship.alert_level || "CALM");
               setPendingConfirmations(payload.pending_confirmations || []);
-              if (payload.reply) setSubtitle(payload.reply);
+              if (payload.reply) setSubtitle(cleanDisplaySubtitle(payload.reply));
               setSubtitleMeta(
                 payload.receipts?.length
                   ? `${payload.receipts.map((r: any) => `${r.action_id.replace(/_/g, " ")}: ${r.status}`).join(" · ")}`
@@ -629,12 +795,13 @@ export default function App() {
         }
       }
     } catch {
-      setSubtitle("Backend link offline on port 8785.");
+      setSubtitle("Backend link offline — verify AETHER is running.");
       setSubtitleMeta("DISCONNECTED");
     } finally {
+      busyRef.current = false;
       setBusy(false);
-      // If TTS is muted or nothing was spoken, start the 18s follow-up countdown right away
-      if (!ttsPlayingRef.current && ttsQueueRef.current.length === 0) {
+      // If TTS is muted or nothing was spoken during a wake session, start the 18s follow-up countdown right away
+      if (maintainWakeWindow && !ttsPlayingRef.current && ttsQueueRef.current.length === 0) {
         openWakeWindow(18000);
       }
     }
@@ -661,15 +828,67 @@ export default function App() {
         id: holoCmdSeqRef.current,
         action: action as HologramCommand["action"],
         target: cmd.target,
+        system: cmd.system,
         steps: cmd.steps,
         view_mode: cmd.view_mode,
+        route: cmd.route,
+      });
+      return;
+    }
+    if (cmd.type === "shipyard_command") {
+      const action = String(cmd.action || "open");
+      if (action === "close") {
+        setStageMode("core");
+        return;
+      }
+      if (action === "set_active") {
+        void fetchConfigAndVoices();
+        if (cmd.ship_name) {
+          setConfig((prev) => (prev ? { ...prev, ship_name: cmd.ship_name || prev.ship_name } : prev));
+        }
+        shipyardCmdSeqRef.current += 1;
+        setShipyardCommand({
+          id: shipyardCmdSeqRef.current,
+          action,
+          ship_name: cmd.ship_name,
+          refresh: true,
+        });
+        return;
+      }
+      if (action === "refresh") {
+        if (cmd.ship_name !== undefined) {
+          if (cmd.ship_name === "") {
+            setConfig((prev) => (prev ? { ...prev, ship_name: "" } : prev));
+          }
+          void fetchConfigAndVoices();
+        }
+        shipyardCmdSeqRef.current += 1;
+        setShipyardCommand({
+          id: shipyardCmdSeqRef.current,
+          action,
+          ship_name: cmd.ship_name,
+          refresh: true,
+        });
+        return;
+      }
+      setStageMode("shipyard");
+      shipyardCmdSeqRef.current += 1;
+      setShipyardCommand({
+        id: shipyardCmdSeqRef.current,
+        action,
+        ship_name: cmd.ship_name,
+        focus_slot: cmd.focus_slot,
+        tab: cmd.tab,
+        filter: cmd.filter,
+        open_cart: cmd.open_cart,
+        refresh: cmd.refresh,
       });
       return;
     }
     if (cmd.type === "ui_nav") {
       const act = String(cmd.action || "");
-      const tab = cmd.tab as "systems" | "rag" | "receipts" | "persona" | "config" | "api" | undefined;
-      if (tab && ["config", "persona", "systems", "rag", "receipts", "api"].includes(tab)) {
+      const tab = cmd.tab as "systems" | "tactical" | "rag" | "receipts" | "persona" | "config" | "api" | undefined;
+      if (tab && ["config", "persona", "tactical", "systems", "rag", "receipts", "api"].includes(tab)) {
         setSettingsTab(tab);
       }
       if (act === "open_settings" || act === "switch_tab") {
@@ -688,28 +907,29 @@ export default function App() {
     if (cmd.type === "config_updated") {
       void fetchConfigAndVoices();
       setRefreshTick((t) => t + 1);
+      return;
+    }
+    if (cmd.type === "overlay_state") {
+      setOverlayActive(Boolean(cmd.visible));
     }
   };
 
   applyUiCommandRef.current = applyUiCommand;
 
-  sendMessageRef.current = (txt: string, bypassWake = false) => {
-    void sendMessage(txt, bypassWake);
+  sendMessageRef.current = (txt: string, source: InputSource = "typed") => {
+    void sendMessage(txt, source);
   };
 
   const toggleMic = async () => {
     const ctrl = micControllerRef.current;
     if (!ctrl) return;
     if (listening && !handsFreeListening) {
-      isPushToTalkRef.current = false;
       setListening(false);
       await ctrl.stop();
       return;
     }
     setHandsFreeListening(false);
-    isPushToTalkRef.current = true;
     const ok = await ctrl.startPushToTalk();
-    if (!ok) isPushToTalkRef.current = false;
     setListening(ok);
   };
 
@@ -722,7 +942,6 @@ export default function App() {
       await ctrl.stop();
       return;
     }
-    isPushToTalkRef.current = false;
     const ok = await ctrl.startHandsFreeWake();
     setHandsFreeListening(ok);
     setListening(ok);
@@ -749,8 +968,9 @@ export default function App() {
     });
     const rcpt = await res.json();
     setSubtitle(rcpt.reason);
-    setSubtitleMeta(`SAFETY GATE // ${rcpt.status}`);
+    setSubtitleMeta(`SYSTEM GATE // ${rcpt.status}`);
     speak(rcpt.reason);
+    await fetchConfigAndVoices();
     setRefreshTick((t) => t + 1);
   };
 
@@ -803,10 +1023,43 @@ export default function App() {
     });
   };
 
+  const toggleHudOverlay = async () => {
+    try {
+      const res = await fetch("/api/overlay/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        setOverlayActive(Boolean(d.visible));
+        setSubtitleMeta(d.visible ? "IN-GAME HUD OVERLAY // ACTIVE" : "IN-GAME HUD OVERLAY // HIDDEN");
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const ORB_STYLE_ORDER: OrbStyle[] = ["dissolved_atoms", "classic_aether", "quantum_nebula", "tars_lattice"];
+  const ORB_STYLE_LABELS: Record<OrbStyle, string> = {
+    dissolved_atoms: "Dissolved Atomic Cloud",
+    classic_aether: "Classic Aether Ribbon",
+    quantum_nebula: "Quantum Stardust Mist",
+    tars_lattice: "TARS Harmonic Matrix",
+  };
+
+  const cycleOrbStyle = async () => {
+    const idx = ORB_STYLE_ORDER.indexOf(orbStyle);
+    const next = ORB_STYLE_ORDER[(idx + 1) % ORB_STYLE_ORDER.length];
+    setOrbStyle(next);
+    setSubtitleMeta(`ORB DESIGN // ${ORB_STYLE_LABELS[next].toUpperCase()}`);
+    await saveConfig({ orb_style: next });
+  };
+
   const submitWhisper = (e: React.FormEvent) => {
     e.preventDefault();
     if (!whisperInput.trim() || busy) return;
-    void sendMessage(whisperInput.trim());
+    void sendMessage(whisperInput.trim(), "typed");
     setWhisperInput("");
   };
 
@@ -816,6 +1069,92 @@ export default function App() {
   const gameDotClass = `game-${gameLink.state}`;
 
   const showMicFilament = handsFreeListening || listening || micStatus !== "IDLE";
+
+  if (isOverlayMode) {
+    const avgShield = Math.round(
+      ((ship.shields?.front ?? 100) +
+        (ship.shields?.back ?? 100) +
+        (ship.shields?.left ?? 100) +
+        (ship.shields?.right ?? 100)) /
+        4
+    );
+    const hudCrit = ship.alert_level === "COMBAT" || (quantaniumTimer?.active && quantaniumTimer.remaining_sec <= 180);
+    return (
+      <div className="sc-hud-overlay">
+        <div className={`sc-hud-pill ${hudCrit ? "crit" : ship.alert_level === "CAUTION" ? "warn" : ""}`}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span
+              className={`ambient-dot ${gameDotClass}`}
+              style={{ width: 8, height: 8, borderRadius: "50%", display: "inline-block" }}
+            />
+            <strong>{(persona.ai_name || "AETHER").toUpperCase()} HUD</strong>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <span style={{ fontSize: 10.5, opacity: 0.9 }}>
+              {ship.master_mode} · SHLD {avgShield}% · H2 {Math.round(ship.hydrogen_fuel_pct)}% · QF{" "}
+              {Math.round(ship.quantum_fuel_pct)}%
+            </span>
+            {(listening || wakeWindowActive) && <span className="sc-hud-badge">PTT LIVE</span>}
+          </div>
+        </div>
+
+        {quantaniumTimer?.active && (
+          <div className={`sc-hud-pill ${quantaniumTimer.remaining_sec <= 180 ? "crit" : "warn"}`}>
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <AlertTriangle size={13} />
+              <strong>QUANTANIUM {quantaniumTimer.formatted}</strong>
+            </span>
+            <span className="sc-hud-badge">{quantaniumTimer.scu} SCU</span>
+          </div>
+        )}
+
+        {serverStall?.active && (
+          <div className="sc-hud-pill crit">
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <AlertTriangle size={13} />
+              <strong>30K STALL ({serverStall.elapsed_sec}s)</strong>
+            </span>
+            <span className="sc-hud-badge">DO NOT ALT+F4</span>
+          </div>
+        )}
+
+        {subtitle && <div className="sc-hud-sub">{subtitle}</div>}
+      </div>
+    );
+  }
+
+  if (launcherOpen) {
+    return (
+      <LauncherExperience
+        config={config}
+        gameLink={gameLink}
+        voices={voices}
+        voicesNote={voicesNote}
+        orbStyle={orbStyle}
+        speaking={speaking}
+        audioLevelRef={audioLevelRef}
+        audioFreqRef={audioFreqRef}
+        onCycleOrbStyle={cycleOrbStyle}
+        onSaveConfig={saveConfig}
+        onRefreshVoices={refreshVoices}
+        onTestVoice={(line) => {
+          setTtsEnabled(true);
+          ttsEnabledRef.current = true;
+          speak(
+            line ||
+              `Hello ${persona.pilot_name}. ${persona.ai_name} vocal synthesizer is online and calibrated.`
+          );
+        }}
+        onLaunch={(runCal) => {
+          setLauncherOpen(false);
+          setStageMode("core");
+          if (runCal) {
+            void runCalibration();
+          }
+        }}
+      />
+    );
+  }
 
   return (
     <div className={`stage-shell ${moodClass}`}>
@@ -842,65 +1181,98 @@ export default function App() {
         </div>
       </div>
 
-      {/* Floating Destructive Safety Gate Pill (only visible when needed) */}
-      {pendingConfirmations.map((p) => (
-        <div key={p.token} className="safety-pill">
-          <ShieldAlert size={15} />
+      {/* Conditional 30k / Replication Layer Stall Survival Pill (STRICTLY visible only during a server stall!) */}
+      {serverStall?.active && (
+        <div
+          className="safety-pill"
+          style={{
+            background: "rgba(46, 22, 4, 0.92)",
+            borderColor: "rgba(251, 191, 36, 0.7)",
+            color: "#fde68a",
+          }}
+        >
+          <AlertTriangle size={15} color="#fbbf24" />
           <span>
-            Confirm <strong>{p.action_id.replace(/_/g, " ")}</strong>?
+            <strong>SERVER RECOVERY STALL ({serverStall.elapsed_sec}s)</strong> — DO NOT ALT+F4! Let shard stow ship &amp; cargo.
           </span>
-          <button className="btn danger" onClick={() => confirmAction(p.token, true)}>
-            Confirm
-          </button>
-          <button className="btn" onClick={() => confirmAction(p.token, false)}>
-            Abort
-          </button>
         </div>
-      ))}
+      )}
+
+      {/* Conditional Volatile Quantanium Countdown Badge (STRICTLY visible only when active!) */}
+      {quantaniumTimer?.active && (
+        <div
+          className={`quantanium-hud-pill ${quantaniumTimer.remaining_sec <= 180 ? "critical" : ""}`}
+          title="Volatile Quantanium cargo timer active — click to open Tactical & Timers"
+          onClick={() => {
+            setSettingsTab("tactical");
+            setSettingsOpen(true);
+          }}
+          style={{ cursor: "pointer" }}
+        >
+          <AlertTriangle size={12} />
+          <span>QUANTANIUM {quantaniumTimer.formatted}</span>
+          <span style={{ opacity: 0.72, fontSize: 9.5 }}>({quantaniumTimer.scu} SCU)</span>
+        </div>
+      )}
+
+      {/* Floating System Confirmation Gate Pill (Destructive Actions & Model Switches) */}
+      {pendingConfirmations.map((p) => {
+        const isModelSwitch = p.kind === "model_switch" || p.action_id.startsWith("switch_model:");
+        return (
+          <div
+            key={p.token}
+            className="safety-pill"
+            style={
+              isModelSwitch
+                ? {
+                    background: "rgba(4, 24, 30, 0.92)",
+                    borderColor: "rgba(94, 234, 212, 0.55)",
+                    boxShadow: "0 0 32px rgba(45, 212, 191, 0.24)",
+                    color: "#e6f7f6",
+                  }
+                : undefined
+            }
+          >
+            {isModelSwitch ? <Sparkles size={15} color="#5eead4" /> : <ShieldAlert size={15} />}
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <span>
+                Confirm <strong>{p.display_label || p.action_id.replace(/_/g, " ")}</strong>?
+              </span>
+              {p.detail_badge && (
+                <span style={{ fontSize: 10, color: "#5eead4", letterSpacing: "0.05em" }}>{p.detail_badge}</span>
+              )}
+            </div>
+            <button
+              className={`btn ${isModelSwitch ? "active" : "danger"}`}
+              onClick={() => confirmAction(p.token, true)}
+            >
+              Confirm
+            </button>
+            <button className="btn" onClick={() => confirmAction(p.token, false)}>
+              Abort
+            </button>
+          </div>
+        );
+      })}
 
       {/* === STAGE 1: PURE FLOATING ACOUSTIC ORB + OBSIDIAN FLOOR REFLECTION === */}
       {stageMode === "core" && (
-        <div className="orb-center-stage">
-          <JarvisCore3D
-            mood={mood}
-            speaking={speaking}
-            listening={listening || wakeWindowActive}
-            audioLevelRef={audioLevelRef}
-            audioFreqRef={audioFreqRef}
-            showReflection={true}
-          />
+        <>
+          <div className="orb-center-stage">
+            <JarvisCore3D
+              mood={mood}
+              speaking={speaking}
+              listening={listening || wakeWindowActive}
+              variant={orbStyle}
+              audioLevelRef={audioLevelRef}
+              audioFreqRef={audioFreqRef}
+              showReflection={true}
+            />
+          </div>
 
-          <div className="subtitle-stage">
-            {subtitle ? (
-              <div className="subtitle-text">{subtitle}</div>
-            ) : (
-              <div className="subtitle-text" style={{ color: "rgba(122, 163, 165, 0.72)", fontSize: 14 }}>
-                Say “Hey {persona.ai_name}” or initialize calibration below.
-              </div>
-            )}
-
-            <div className="subtitle-meta">
-              {subtitleMeta && <span>{subtitleMeta}</span>}
-              {lastIgnoredSpeech && !wakeWindowActive && (
-                <span style={{ opacity: 0.65 }}>Ignored: “{lastIgnoredSpeech}”</span>
-              )}
-              {busy && <span style={{ color: "var(--teal-bright)" }}>Thinking...</span>}
-            </div>
-
-            {/* Minimal boot calibration trigger before first calibration */}
-            {!hasCalibratedOnce && !calibrating && (
-              <div className="boot-prompt-row">
-                <button className="btn active" onClick={runCalibration}>
-                  <Power size={12} /> Power On &amp; Calibrate
-                </button>
-                <button className="btn" onClick={() => setShowPersonaModal(true)}>
-                  <Sparkles size={12} /> Personality Setup
-                </button>
-              </div>
-            )}
-
-            {/* Live minimalist diagnostic lines strictly while calibrating */}
-            {calibrating && calSteps.length > 0 && (
+          {/* Lowered, softly translucent blended subtitle tucked calmly above the icon dock */}
+          <div className="subtitle-stage core-sub">
+            {(calibrating || showCalStrip) && calSteps.length > 0 && (
               <div className="cal-live-strip">
                 {calSteps.map((s) => (
                   <div
@@ -909,24 +1281,42 @@ export default function App() {
                       display: "flex",
                       alignItems: "center",
                       gap: 8,
-                      fontSize: 11.5,
+                      fontSize: 11,
                       color: s.status === "OK" ? "#a7f3d0" : s.status === "WARN" ? "#fde68a" : "#7aa3a5",
                       marginBottom: 4,
                     }}
                   >
-                    {s.status === "OK" && <CheckCircle2 size={13} color="#10b981" />}
-                    {s.status === "WARN" && <AlertTriangle size={13} color="#f59e0b" />}
-                    {s.status === "RUNNING" && <Loader2 size={13} color="#2dd4bf" />}
-                    <span style={{ fontWeight: 600 }}>{s.label}</span>
-                    <span style={{ opacity: 0.75, fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {s.status === "OK" && <CheckCircle2 size={12} color="#10b981" />}
+                    {s.status === "WARN" && <AlertTriangle size={12} color="#f59e0b" />}
+                    {s.status === "RUNNING" && <Loader2 size={12} color="#2dd4bf" />}
+                    <span style={{ fontWeight: 600, whiteSpace: "nowrap", flexShrink: 0 }}>{s.label}</span>
+                    <span style={{ opacity: 0.72, fontSize: 10.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       — {s.detail}
                     </span>
                   </div>
                 ))}
               </div>
             )}
+
+            {subtitle ? (
+              <div className="subtitle-scroll-wrap">
+                <div className="subtitle-text">{subtitle}</div>
+              </div>
+            ) : (
+              <div className="subtitle-text idle-whisper">
+                Say “Hey {persona.ai_name}”
+              </div>
+            )}
+
+            <div className="subtitle-meta">
+              {subtitleMeta && <span>{subtitleMeta}</span>}
+              {lastIgnoredSpeech && !wakeWindowActive && (
+                <span style={{ opacity: 0.65 }}>Ignored: “{lastIgnoredSpeech}”</span>
+              )}
+              {busy && <span style={{ color: "rgba(94, 234, 212, 0.75)" }}>Thinking...</span>}
+            </div>
           </div>
-        </div>
+        </>
       )}
 
       {/* === STAGE 2: FULL-VIEWPORT FRIENDS HOLOGRAM + MINI FLOATING CORNER ORB === */}
@@ -939,7 +1329,33 @@ export default function App() {
             onSelectAlly={setSelectedAlly}
             shipName={config?.ship_name}
             holoCommand={holoCommand}
+            lastDeath={lastDeath}
+            localShard={localShard}
           />
+          {(subtitle || busy) && (
+            <div className="subtitle-stage stage-overlay-sub holo-sub">
+              {subtitle && (
+                <button
+                  className="subtitle-dismiss"
+                  onClick={() => setSubtitle("")}
+                  title="Dismiss subtitle"
+                  aria-label="Dismiss subtitle"
+                >
+                  <X size={10} />
+                </button>
+              )}
+              <div className="subtitle-scroll-wrap">
+                <div className="subtitle-text" style={{ fontSize: 12.5 }}>
+                  {subtitle || "Thinking..."}
+                </div>
+              </div>
+              {busy && (
+                <div className="subtitle-meta">
+                  <span style={{ color: "rgba(94, 234, 212, 0.78)" }}>Thinking...</span>
+                </div>
+              )}
+            </div>
+          )}
           <div
             className="orb-corner-pip"
             onClick={() => setStageMode("core")}
@@ -949,6 +1365,69 @@ export default function App() {
               mood={mood}
               speaking={speaking}
               listening={listening || wakeWindowActive}
+              variant={orbStyle}
+              audioLevelRef={audioLevelRef}
+              audioFreqRef={audioFreqRef}
+              showReflection={false}
+            />
+          </div>
+        </>
+      )}
+
+      {/* === STAGE 3: SLEEK 3D SHIP VIEWER, COMPONENT UPGRADES & SHOPPING LIST === */}
+      {stageMode === "shipyard" && (
+        <>
+          <ShipBay3D
+            shipTelemetry={ship}
+            configuredShipName={config?.ship_name}
+            shipyardCommand={shipyardCommand}
+            onAnnounce={(m) => setSubtitleMeta(m)}
+            onPlotRouteOnHolo={(route) => {
+              setStageMode("hologram");
+              holoCmdSeqRef.current += 1;
+              setHoloCommand({
+                id: holoCmdSeqRef.current,
+                action: "plot_route",
+                system: route.system,
+                target: route.to_node,
+                route,
+              });
+            }}
+          />
+          {(subtitle || busy) && (
+            <div className="subtitle-stage stage-overlay-sub shipyard-sub">
+              {subtitle && (
+                <button
+                  className="subtitle-dismiss"
+                  onClick={() => setSubtitle("")}
+                  title="Dismiss subtitle"
+                  aria-label="Dismiss subtitle"
+                >
+                  <X size={10} />
+                </button>
+              )}
+              <div className="subtitle-scroll-wrap">
+                <div className="subtitle-text" style={{ fontSize: 12.5 }}>
+                  {subtitle || "Thinking..."}
+                </div>
+              </div>
+              {busy && (
+                <div className="subtitle-meta">
+                  <span style={{ color: "rgba(94, 234, 212, 0.78)" }}>Thinking...</span>
+                </div>
+              )}
+            </div>
+          )}
+          <div
+            className="orb-corner-pip shipyard-orb-pip"
+            onClick={() => setStageMode("core")}
+            title={`Return to ${persona.ai_name} Core`}
+          >
+            <JarvisCore3D
+              mood={mood}
+              speaking={speaking}
+              listening={listening || wakeWindowActive}
+              variant={orbStyle}
               audioLevelRef={audioLevelRef}
               audioFreqRef={audioFreqRef}
               showReflection={false}
@@ -970,39 +1449,98 @@ export default function App() {
         </div>
       )}
 
-      {/* Minimalist Floating Obsidian Bottom Dock */}
+      {/* Ultra-Clean Tiny Icon-Only Floating Bottom Dock */}
       <div className="bottom-dock">
         <button
-          className={`btn ${stageMode === "core" ? "active" : ""}`}
-          onClick={() => setStageMode("core")}
-          title="AI Core Stage"
+          className="btn dock-icon"
+          onClick={() => setLauncherOpen(true)}
+          title="Open Pre-Flight Launcher & Guide"
+          aria-label="Open Pre-Flight Launcher and Guide"
         >
-          <CircleDot size={13} /> Core
+          <Rocket size={14} />
         </button>
         <button
-          className={`btn ${stageMode === "hologram" ? "active" : ""}`}
-          onClick={() => setStageMode("hologram")}
-          title="3D Friends & Fleet Hologram"
+          className={`btn dock-icon ${stageMode === "core" ? "active" : ""}`}
+          onClick={() => setStageMode("core")}
+          title="Core View"
+          aria-label="Core View"
         >
-          <Orbit size={13} /> Hologram
+          <CircleDot size={14} />
+        </button>
+        <button
+          className={`btn dock-icon ${stageMode === "hologram" ? "active" : ""}`}
+          onClick={() => setStageMode("hologram")}
+          title="3D Star Citizen Hologram"
+          aria-label="3D Star Citizen Hologram"
+        >
+          <Orbit size={14} />
+        </button>
+        <button
+          className={`btn dock-icon ${stageMode === "shipyard" ? "active" : ""}`}
+          onClick={() => setStageMode("shipyard")}
+          title="3D Ship Viewer & Upgrades"
+          aria-label="3D Ship Viewer and Upgrades"
+        >
+          <Wrench size={14} />
+        </button>
+        <button
+          className="btn dock-icon"
+          onClick={cycleOrbStyle}
+          title={`Cycle Orb Design (${ORB_STYLE_LABELS[orbStyle]})`}
+          aria-label="Cycle Orb Design"
+        >
+          <Atom size={14} />
+        </button>
+        <button
+          className={`btn dock-icon ${overlayActive ? "active" : ""}`}
+          onClick={() => void toggleHudOverlay()}
+          title="Toggle Click-Through Star Citizen HUD Overlay"
+          aria-label="Toggle Click-Through HUD Overlay"
+        >
+          <Layers size={14} />
         </button>
 
         <div className="dock-divider" />
 
         <button
-          className={`btn ${handsFreeListening ? "active" : ""}`}
-          onClick={toggleHandsFree}
-          title={`Hands-Free Wake Listening ("Hey ${persona.ai_name}")`}
+          className={`btn dock-icon ${calibrating || hasCalibratedOnce ? "active" : ""}`}
+          onClick={runCalibration}
+          disabled={calibrating}
+          title={calibrating ? "Calibrating Systems..." : "Power On & Calibrate"}
+          aria-label="Power On and Calibrate"
         >
-          <Ear size={13} /> {handsFreeListening ? "Wake On" : "Wake"}
+          <Power size={14} />
         </button>
         <button
-          className={`btn ${listening && !handsFreeListening ? "danger" : ""}`}
-          onClick={toggleMic}
-          title="Push-to-Talk (Browser Mic or Player2 Native OS Mic)"
+          className="btn dock-icon"
+          onClick={() => setShowPersonaModal(true)}
+          title="Personality Setup"
+          aria-label="Personality Setup"
         >
-          {listening && !handsFreeListening ? <MicOff size={13} /> : <Mic size={13} />}
-          {listening && !handsFreeListening ? "Stop" : "Talk"}
+          <Sparkles size={14} />
+        </button>
+
+        <div className="dock-divider" />
+
+        <button
+          className={`btn dock-icon ${handsFreeListening ? "active" : ""}`}
+          onClick={toggleHandsFree}
+          title={
+            handsFreeListening
+              ? `Wake Listening Active ("Hey ${persona.ai_name}") — Click to Stop`
+              : `Enable Hands-Free Wake ("Hey ${persona.ai_name}")`
+          }
+          aria-label="Hands-Free Wake Listening"
+        >
+          <Ear size={14} />
+        </button>
+        <button
+          className={`btn dock-icon ${listening && !handsFreeListening ? "danger" : ""}`}
+          onClick={toggleMic}
+          title={listening && !handsFreeListening ? "Stop Push-to-Talk" : "Push-to-Talk"}
+          aria-label="Push-to-Talk"
+        >
+          {listening && !handsFreeListening ? <MicOff size={14} /> : <Mic size={14} />}
         </button>
 
         <div className="dock-divider" />
@@ -1010,23 +1548,28 @@ export default function App() {
         <form onSubmit={submitWhisper} style={{ display: "flex", alignItems: "center", gap: 4 }}>
           <input
             className="dock-input"
-            placeholder={
-              config?.wake_word_enabled ?? true
-                ? `Say "Hey ${persona.ai_name}..."`
-                : `Speak to ${persona.ai_name}...`
-            }
+            placeholder={`Message ${persona.ai_name}...`}
             value={whisperInput}
             onChange={(e) => setWhisperInput(e.target.value)}
           />
-          <button className="btn icon-only" type="submit" disabled={busy} title="Send">
+          <button className="btn dock-icon" type="submit" disabled={busy} title="Send" aria-label="Send">
             <Send size={13} />
           </button>
         </form>
 
         <button
-          className={`btn icon-only ${ttsEnabled ? "active" : ""}`}
-          onClick={() => setTtsEnabled((v) => !v)}
+          className={`btn dock-icon ${ttsEnabled ? "active" : ""}`}
+          onClick={() => {
+            const next = !ttsEnabled;
+            ttsEnabledRef.current = isOverlayMode ? false : next;
+            setTtsEnabled(next);
+            if (!next) {
+              stopSpeechAndClearQueue();
+            }
+            void saveConfig({ tts_enabled: next });
+          }}
           title={ttsEnabled ? "Mute Voice" : "Unmute Voice"}
+          aria-label={ttsEnabled ? "Mute Voice" : "Unmute Voice"}
         >
           {ttsEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
         </button>
@@ -1070,6 +1613,18 @@ export default function App() {
         onTestVoice={() =>
           speak(`Hello ${persona.pilot_name}. ${persona.ai_name} vocal synthesizer is online and calibrated.`)
         }
+        onPlotRouteOnHolo={(route: HoloRouteDescriptor) => {
+          setSettingsOpen(false);
+          setStageMode("hologram");
+          holoCmdSeqRef.current += 1;
+          setHoloCommand({
+            id: holoCmdSeqRef.current,
+            action: "plot_route",
+            system: route.system,
+            target: route.to_node,
+            route,
+          });
+        }}
       />
 
       {/* Person-to-AI Personality Interview Modal (only shown when invoked) */}

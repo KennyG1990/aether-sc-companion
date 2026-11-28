@@ -18,6 +18,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from .codex import StarCitizenCodex
 from .embeddings import LOCAL_MODEL_ID, cosine_similarity, embed_text, embed_via_player2
 from .sanitizer import sanitize_untrusted_text
 
@@ -93,6 +94,7 @@ class MemoryStore:
         self.conn.row_factory = sqlite3.Row
         self._pending_history_lines: list[str] = []
         self._init_schema()
+        self.codex = StarCitizenCodex(self.conn)
         self._seed_initial_knowledge()
 
     def _init_schema(self) -> None:
@@ -159,6 +161,52 @@ class MemoryStore:
                 reasons_json TEXT NOT NULL,
                 snippet TEXT NOT NULL,
                 created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS friend_incidents (
+                id TEXT PRIMARY KEY,
+                friend_name TEXT NOT NULL,
+                ship_name TEXT NOT NULL,
+                incident_type TEXT NOT NULL,
+                zone TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                occurred_at REAL NOT NULL,
+                followed_up INTEGER NOT NULL DEFAULT 0,
+                resolved INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS refinery_jobs (
+                id TEXT PRIMARY KEY,
+                station TEXT NOT NULL,
+                ore_name TEXT NOT NULL,
+                method TEXT NOT NULL,
+                scu REAL NOT NULL,
+                started_at REAL NOT NULL,
+                ready_at REAL NOT NULL,
+                notified INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS pilot_logbook (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                auec_delta INTEGER NOT NULL DEFAULT 0,
+                scu REAL NOT NULL DEFAULT 0.0,
+                location TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kos_dossier (
+                handle_key TEXT PRIMARY KEY,
+                handle TEXT NOT NULL,
+                threat_level TEXT NOT NULL DEFAULT 'KOS',
+                reason TEXT NOT NULL,
+                last_ship TEXT NOT NULL DEFAULT '',
+                last_zone TEXT NOT NULL DEFAULT '',
+                sightings_count INTEGER NOT NULL DEFAULT 1,
+                added_by TEXT NOT NULL DEFAULT 'pilot',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
             );
             """
         )
@@ -607,6 +655,335 @@ class MemoryStore:
             )
             synced += 1
         return synced
+
+    # === STRUCTURED FRIEND-INCIDENT TRACKING (Enables Autonomous Time-Aware Follow-Ups!) ===
+
+    def record_friend_incident(
+        self,
+        friend_name: str,
+        ship_name: str,
+        incident_type: str,
+        zone: str,
+        summary: str,
+        occurred_at: float | None = None,
+    ) -> dict[str, Any]:
+        """Log a structured situation locked to a specific friend so AETHER remembers & follows up later."""
+        inc_id = f"inc_{uuid.uuid4().hex[:10]}"
+        ts = occurred_at if occurred_at is not None else time.time()
+        self.conn.execute(
+            """
+            INSERT INTO friend_incidents (id, friend_name, ship_name, incident_type, zone, summary, occurred_at, followed_up, resolved)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)
+            """,
+            (inc_id, friend_name, ship_name, incident_type, zone, summary, ts),
+        )
+        self.conn.commit()
+        return {
+            "id": inc_id,
+            "friend_name": friend_name,
+            "ship_name": ship_name,
+            "incident_type": incident_type,
+            "zone": zone,
+            "summary": summary,
+            "occurred_at": ts,
+            "followed_up": False,
+            "resolved": False,
+        }
+
+    def list_recent_friend_incidents(self, limit: int = 8) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM friend_incidents ORDER BY occurred_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "friend_name": r["friend_name"],
+                "ship_name": r["ship_name"],
+                "incident_type": r["incident_type"],
+                "zone": r["zone"],
+                "summary": r["summary"],
+                "occurred_at": float(r["occurred_at"]),
+                "followed_up": bool(r["followed_up"]),
+                "resolved": bool(r["resolved"]),
+            }
+            for r in rows
+        ]
+
+    def list_due_friend_followups(self, min_age_seconds: float = 1800.0) -> list[dict[str, Any]]:
+        """Return open, unfollowed friend incidents older than `min_age_seconds` (default 30 min)."""
+        cutoff = time.time() - min_age_seconds
+        rows = self.conn.execute(
+            """
+            SELECT * FROM friend_incidents
+            WHERE followed_up = 0 AND resolved = 0 AND occurred_at <= ?
+            ORDER BY occurred_at ASC
+            LIMIT 3
+            """,
+            (cutoff,),
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "friend_name": r["friend_name"],
+                "ship_name": r["ship_name"],
+                "incident_type": r["incident_type"],
+                "zone": r["zone"],
+                "summary": r["summary"],
+                "occurred_at": float(r["occurred_at"]),
+            }
+            for r in rows
+        ]
+
+    def mark_incident_followed_up(self, incident_id: str) -> None:
+        self.conn.execute("UPDATE friend_incidents SET followed_up = 1 WHERE id = ?", (incident_id,))
+        self.conn.commit()
+
+    def get_active_fact(self, semantic_key: str) -> dict[str, Any] | None:
+        """Fetch the active non-superseded memory for an exact semantic_key (e.g., 'fact.favorite_ship')."""
+        row = self.conn.execute(
+            """
+            SELECT id, semantic_key, domain, truth_class, content, learned_at
+            FROM memories
+            WHERE semantic_key = ? AND superseded_by IS NULL
+            ORDER BY learned_at DESC
+            LIMIT 1
+            """,
+            (semantic_key,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    # === REFINERY JOB TRACKER (Tied to Internal Clock) ===
+
+    def add_refinery_job(
+        self,
+        station: str,
+        ore_name: str,
+        method: str = "Dinyx Solventation",
+        scu: float = 32.0,
+        duration_minutes: float = 60.0,
+    ) -> dict[str, Any]:
+        job_id = f"ref_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        ready_at = now + max(0.0, float(duration_minutes)) * 60.0
+        self.conn.execute(
+            """
+            INSERT INTO refinery_jobs (id, station, ore_name, method, scu, started_at, ready_at, notified)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            (job_id, station, ore_name, method, float(scu), now, ready_at),
+        )
+        self.conn.commit()
+        return {
+            "id": job_id,
+            "station": station,
+            "ore_name": ore_name,
+            "method": method,
+            "scu": float(scu),
+            "started_at": now,
+            "ready_at": ready_at,
+            "notified": False,
+        }
+
+    def list_refinery_jobs(self, include_completed: bool = True) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM refinery_jobs ORDER BY ready_at ASC LIMIT 20" if include_completed else "SELECT * FROM refinery_jobs WHERE notified = 0 ORDER BY ready_at ASC LIMIT 20"
+        rows = self.conn.execute(sql).fetchall()
+        now = time.time()
+        return [
+            {
+                "id": r["id"],
+                "station": r["station"],
+                "ore_name": r["ore_name"],
+                "method": r["method"],
+                "scu": float(r["scu"]),
+                "started_at": float(r["started_at"]),
+                "ready_at": float(r["ready_at"]),
+                "remaining_sec": max(0.0, round(float(r["ready_at"]) - now, 1)),
+                "ready": now >= float(r["ready_at"]),
+                "notified": bool(r["notified"]),
+            }
+            for r in rows
+        ]
+
+    def pop_due_refinery_jobs(self) -> list[dict[str, Any]]:
+        now = time.time()
+        rows = self.conn.execute(
+            "SELECT * FROM refinery_jobs WHERE notified = 0 AND ready_at <= ? ORDER BY ready_at ASC LIMIT 5",
+            (now,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            self.conn.execute("UPDATE refinery_jobs SET notified = 1 WHERE id = ?", (r["id"],))
+            out.append(dict(r))
+        if out:
+            self.conn.commit()
+        return out
+
+    # === PERSISTENT PILOT CAREER & SESSION LOGBOOK (aUEC / Cargo / Bounties / Deaths) ===
+
+    def add_pilot_log_entry(
+        self,
+        category: str,
+        summary: str,
+        auec_delta: int = 0,
+        scu: float = 0.0,
+        location: str = "",
+    ) -> dict[str, Any]:
+        entry_id = f"log_{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        cat_clean = (category or "note").strip().lower()[:32]
+        sum_clean = sanitize_untrusted_text(summary or "", max_len=240).cleaned
+        loc_clean = sanitize_untrusted_text(location or "", max_len=80).cleaned
+        self.conn.execute(
+            """
+            INSERT INTO pilot_logbook (id, category, summary, auec_delta, scu, location, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (entry_id, cat_clean, sum_clean, int(auec_delta), float(scu), loc_clean, now),
+        )
+        self.conn.commit()
+        return {
+            "id": entry_id,
+            "category": cat_clean,
+            "summary": sum_clean,
+            "auec_delta": int(auec_delta),
+            "scu": float(scu),
+            "location": loc_clean,
+            "created_at": now,
+        }
+
+    def list_pilot_logbook(self, limit: int = 25) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM pilot_logbook ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "category": r["category"],
+                "summary": r["summary"],
+                "auec_delta": int(r["auec_delta"]),
+                "scu": float(r["scu"]),
+                "location": r["location"],
+                "created_at": float(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def get_pilot_logbook_summary(self, limit: int = 25) -> dict[str, Any]:
+        agg = self.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_entries,
+                COALESCE(SUM(auec_delta), 0) AS net_auec,
+                COALESCE(SUM(CASE WHEN auec_delta > 0 THEN auec_delta ELSE 0 END), 0) AS total_earned_auec,
+                COALESCE(SUM(CASE WHEN auec_delta < 0 THEN ABS(auec_delta) ELSE 0 END), 0) AS total_spent_auec,
+                COALESCE(SUM(scu), 0.0) AS total_scu,
+                COALESCE(SUM(CASE WHEN category = 'bounty' THEN 1 ELSE 0 END), 0) AS bounty_count,
+                COALESCE(SUM(CASE WHEN category = 'death' THEN 1 ELSE 0 END), 0) AS death_count
+            FROM pilot_logbook
+            """
+        ).fetchone()
+        return {
+            "total_entries": int(agg["total_entries"] or 0),
+            "net_auec": int(agg["net_auec"] or 0),
+            "total_earned_auec": int(agg["total_earned_auec"] or 0),
+            "total_spent_auec": int(agg["total_spent_auec"] or 0),
+            "total_scu": round(float(agg["total_scu"] or 0.0), 1),
+            "bounty_count": int(agg["bounty_count"] or 0),
+            "death_count": int(agg["death_count"] or 0),
+            "entries": self.list_pilot_logbook(limit=limit),
+        }
+
+    # === PERSISTENT KOS (KILL-ON-SIGHT) & GRUDGE DOSSIER ===
+
+    def upsert_kos_entry(
+        self,
+        handle: str,
+        reason: str = "Hostile engagement",
+        threat_level: str = "KOS",
+        last_ship: str = "",
+        last_zone: str = "",
+        added_by: str = "pilot",
+    ) -> dict[str, Any]:
+        clean_handle = re.sub(r"[^A-Za-z0-9_\-]", "", (handle or "").strip())[:32]
+        if len(clean_handle) < 2:
+            raise ValueError("KOS handle must be at least 2 alphanumeric characters.")
+        h_key = clean_handle.lower()
+        t_lvl = (threat_level or "KOS").strip().upper()
+        if t_lvl not in {"KOS", "PIRATE", "PAD_RAMMER", "SNARE_CAMPER", "FRIENDLY_ESCORT"}:
+            t_lvl = "KOS"
+        clean_reason = sanitize_untrusted_text(reason or "Marked hostile", max_len=180).cleaned
+        clean_ship = sanitize_untrusted_text(last_ship or "", max_len=64).cleaned
+        clean_zone = sanitize_untrusted_text(last_zone or "", max_len=80).cleaned
+        clean_by = sanitize_untrusted_text(added_by or "pilot", max_len=32).cleaned
+        now = time.time()
+
+        existing = self.conn.execute("SELECT * FROM kos_dossier WHERE handle_key = ?", (h_key,)).fetchone()
+        if existing:
+            sightings = int(existing["sightings_count"]) + 1
+            merged_reason = clean_reason if reason else str(existing["reason"])
+            merged_ship = clean_ship or str(existing["last_ship"])
+            merged_zone = clean_zone or str(existing["last_zone"])
+            self.conn.execute(
+                """
+                UPDATE kos_dossier
+                SET handle = ?, threat_level = ?, reason = ?, last_ship = ?, last_zone = ?,
+                    sightings_count = ?, updated_at = ?
+                WHERE handle_key = ?
+                """,
+                (clean_handle, t_lvl, merged_reason, merged_ship, merged_zone, sightings, now, h_key),
+            )
+            created = float(existing["created_at"])
+        else:
+            sightings = 1
+            merged_reason = clean_reason
+            merged_ship = clean_ship
+            merged_zone = clean_zone
+            created = now
+            self.conn.execute(
+                """
+                INSERT INTO kos_dossier (
+                    handle_key, handle, threat_level, reason, last_ship, last_zone,
+                    sightings_count, added_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                """,
+                (h_key, clean_handle, t_lvl, merged_reason, merged_ship, merged_zone, clean_by, now, now),
+            )
+        self.conn.commit()
+        return {
+            "handle": clean_handle,
+            "threat_level": t_lvl,
+            "reason": merged_reason,
+            "last_ship": merged_ship,
+            "last_zone": merged_zone,
+            "sightings_count": sightings,
+            "added_by": clean_by,
+            "created_at": created,
+            "updated_at": now,
+        }
+
+    def check_kos_handle(self, handle: str) -> dict[str, Any] | None:
+        h_key = re.sub(r"[^A-Za-z0-9_\-]", "", (handle or "").strip()).lower()
+        if not h_key:
+            return None
+        row = self.conn.execute("SELECT * FROM kos_dossier WHERE handle_key = ?", (h_key,)).fetchone()
+        if not row or row["threat_level"] == "FRIENDLY_ESCORT":
+            return None
+        return dict(row)
+
+    def list_kos_dossier(self, limit: int = 30) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM kos_dossier ORDER BY updated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def remove_kos_entry(self, handle: str) -> bool:
+        h_key = re.sub(r"[^A-Za-z0-9_\-]", "", (handle or "").strip()).lower()
+        cur = self.conn.execute("DELETE FROM kos_dossier WHERE handle_key = ?", (h_key,))
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def list_security_audit(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self.conn.execute(
