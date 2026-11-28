@@ -75,7 +75,7 @@ export interface VadCallbacks {
   isAiSpeaking: () => boolean;
   onMicLevel: (level: number) => void;
   onStateChange: (status: string) => void;
-  onTranscript: (text: string) => void;
+  onTranscript: (text: string, source: "ptt" | "wake_vad") => void;
   onError: (msg: string) => void;
 }
 
@@ -218,12 +218,12 @@ export class AetherMicController {
         const captured = this.activeChunks;
         this.speechDetected = false;
         this.activeChunks = [];
-        void this.flushChunksToWhisper(captured);
+        void this.flushChunksToWhisper(captured, "wake_vad");
       }
     }
   }
 
-  private async flushChunksToWhisper(chunks: Float32Array[]): Promise<void> {
+  private async flushChunksToWhisper(chunks: Float32Array[], source: "ptt" | "wake_vad"): Promise<void> {
     if (this.transcribing || chunks.length === 0) return;
     const pcm = concatFloat32(chunks);
     // Ignore tiny < 0.35s accidental pops
@@ -240,7 +240,7 @@ export class AetherMicController {
       if (!res.ok && res.error) {
         this.callbacks.onError(res.error);
       } else if (res.text) {
-        this.callbacks.onTranscript(res.text);
+        this.callbacks.onTranscript(res.text, source);
       }
     } catch {
       this.callbacks.onError("Failed to contact /api/stt/transcribe.");
@@ -260,7 +260,7 @@ export class AetherMicController {
     const opened = await this.openBrowserMic();
     if (!opened) {
       this.callbacks.onError(
-        "Browser tab blocked microphone access. Open http://localhost:5173 in Chrome/Edge for continuous WAKE — or use the TALK button right here (uses Player2's native Windows mic automatically!)."
+        "Microphone access was blocked by the WebView/browser. Check Windows Microphone Privacy settings — or use Push-to-Talk (uses Player2's native Windows mic automatically)."
       );
       return false;
     }
@@ -309,7 +309,7 @@ export class AetherMicController {
       const captured = this.activeChunks;
       this.activeChunks = [];
       this.cleanupAudioNodes();
-      await this.flushChunksToWhisper(captured);
+      await this.flushChunksToWhisper(captured, "ptt");
       return;
     }
 
@@ -319,7 +319,7 @@ export class AetherMicController {
         const resp = await fetch("/api/stt/p2/stop", { method: "POST" });
         const data = await resp.json();
         if (data.ok && data.text) {
-          this.callbacks.onTranscript(data.text);
+          this.callbacks.onTranscript(data.text, "ptt");
         } else if (data.error) {
           this.callbacks.onError(data.error);
         }

@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import hashlib
 import json
 import os
+import re
 import secrets
 import time
 from typing import Any, Callable
@@ -30,8 +32,10 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import WebSocket
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 import websockets
+
+from ..security import is_valid_relay_url
 
 
 # Unambiguous Crockford-style alphabet (excludes 0/O, 1/I/L for easy Discord callout)
@@ -69,7 +73,32 @@ class SquadStatePacket(BaseModel):
     incoming_missile: bool = False
     incapacitated: bool = False
     shard_id: str = Field(default="", max_length=48)
+    kos_alert_handle: str = Field(default="", max_length=32)
     timestamp: float = Field(default_factory=time.time)
+
+    @field_validator(
+        "peer_id",
+        "callsign",
+        "pilot_name",
+        "ship_name",
+        "ship_class",
+        "squad",
+        "role",
+        "planet",
+        "zone",
+        "master_mode",
+        "status",
+        "shard_id",
+        "kos_alert_handle",
+        mode="before",
+    )
+    @classmethod
+    def _strip_xml_and_control_chars(cls, v: Any) -> str:
+        """Prevent indirect prompt injection via squadmate callsign/ship/zone strings."""
+        s = str(v or "")
+        s = re.sub(r"[<>\r\n\t\x00-\x1f\x7f]", "", s)
+        s = re.sub(r"\[(?:SYSTEM|RECEIPT|ADMIN|OVERRIDE)[^\]]*\]", "", s, flags=re.IGNORECASE)
+        return s.strip()
 
 
 def normalize_invite_code(code: str) -> str:
@@ -115,20 +144,39 @@ def encrypt_state_packet(packet: SquadStatePacket, invite_code: str) -> dict[str
     }
 
 
-def decrypt_state_packet(wire_obj: dict[str, Any], invite_code: str) -> SquadStatePacket:
-    """Decrypt and strictly validate an inbound encrypted squad telemetry envelope."""
+def decrypt_state_packet(
+    wire_obj: dict[str, Any],
+    invite_code: str,
+    *,
+    max_age_sec: float = 30.0,
+    seen_nonces: deque[str] | None = None,
+) -> SquadStatePacket:
+    """Decrypt, authenticate, and enforce 30s timestamp + nonce anti-replay on squad telemetry."""
     if not isinstance(wire_obj, dict) or wire_obj.get("v") != 1:
         raise ValueError("Unsupported encrypted envelope version.")
     room_token, key = derive_lobby_keys(invite_code)
+    nonce_b64 = str(wire_obj.get("n") or "")
+    if seen_nonces is not None and nonce_b64 in seen_nonces:
+        raise ValueError("Replayed packet nonce rejected.")
     try:
-        nonce = base64.b64decode(str(wire_obj["n"]))
+        nonce = base64.b64decode(nonce_b64)
+        if len(nonce) != 12:
+            raise ValueError("Invalid GCM nonce length.")
         ciphertext = base64.b64decode(str(wire_obj["c"]))
         plaintext = AESGCM(key).decrypt(nonce, ciphertext, room_token.encode("utf-8"))
         data = json.loads(plaintext.decode("utf-8"))
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(f"Decryption or authentication failed ({exc.__class__.__name__}).") from exc
+
     # Rejects any extra/unauthorized fields (chat, prompts, transcripts) via extra="forbid"!
-    return SquadStatePacket.model_validate(data)
+    pkt = SquadStatePacket.model_validate(data)
+    if max_age_sec > 0 and abs(time.time() - float(pkt.timestamp)) > max_age_sec:
+        raise ValueError("Stale or replayed squad state packet rejected (>30s skew).")
+    if seen_nonces is not None:
+        seen_nonces.append(nonce_b64)
+    return pkt
 
 
 class EncryptedLobbyRelayHub:
@@ -201,9 +249,16 @@ class EncryptedLobbyClient:
         self.packets_received: int = 0
         self.packets_rejected: int = 0
         self.last_error: str | None = None
+        self._seen_nonces: deque[str] = deque(maxlen=256)
         self._task: asyncio.Task[None] | None = None
 
-    def status_dict(self) -> dict[str, Any]:
+    @staticmethod
+    def _mask_code(code: str) -> str:
+        if not code or len(code) < 8:
+            return ""
+        return f"AETHER-••••-••••-{code[-4:]}"
+
+    def status_dict(self, reveal_code: bool = False) -> dict[str, Any]:
         now = time.time()
         # Prune stale peers (> 25s silent)
         live_peers = [
@@ -212,11 +267,12 @@ class EncryptedLobbyClient:
         return {
             "active": self.active,
             "role": self.role,
-            "invite_code": self.invite_code if self.active else "",
+            "invite_code": (self.invite_code if reveal_code else self._mask_code(self.invite_code)) if self.active else "",
+            "invite_code_masked": self._mask_code(self.invite_code) if self.active else "",
             "room_token_short": self.room_token[:10] if self.room_token else "",
             "relay_url": self.relay_url,
             "peer_id": self.peer_id,
-            "encryption": "AES-256-GCM + HKDF-SHA256 (Game State Only — Zero Chat)",
+            "encryption": "AES-256-GCM + HKDF-SHA256 + 30s Nonce Replay Guard (Game State Only)",
             "peers": live_peers,
             "peer_count": len(live_peers),
             "packets_sent": self.packets_sent,
@@ -227,7 +283,8 @@ class EncryptedLobbyClient:
 
     async def create_lobby(self, relay_url: str | None = None) -> dict[str, Any]:
         code = generate_invite_code()
-        return await self.join_lobby(code, relay_url=relay_url, role="host")
+        await self.join_lobby(code, relay_url=relay_url, role="host")
+        return self.status_dict(reveal_code=True)
 
     async def join_lobby(
         self, invite_code: str, relay_url: str | None = None, role: str = "member"
@@ -240,6 +297,8 @@ class EncryptedLobbyClient:
             target_relay = "ws://" + target_relay[7:]
         elif target_relay.startswith("https://"):
             target_relay = "wss://" + target_relay[8:]
+        if not is_valid_relay_url(target_relay):
+            raise ValueError("Invalid lobby relay URL (must be ws:// or wss:// endpoint).")
 
         self.active = True
         self.role = role
@@ -247,13 +306,14 @@ class EncryptedLobbyClient:
         self.room_token = room_token
         self.relay_url = target_relay
         self.connected_peers = {}
+        self._seen_nonces.clear()
         self.packets_sent = 0
         self.packets_received = 0
         self.packets_rejected = 0
         self.last_error = None
         self._task = asyncio.create_task(self._run_loop())
         await asyncio.sleep(0.08)
-        return self.status_dict()
+        return self.status_dict(reveal_code=(role == "host"))
 
     async def leave_lobby(self) -> dict[str, Any]:
         self.active = False
@@ -290,7 +350,12 @@ class EncryptedLobbyClient:
                         async for raw in ws:
                             try:
                                 wire = json.loads(raw)
-                                pkt = decrypt_state_packet(wire, self.invite_code)
+                                pkt = decrypt_state_packet(
+                                    wire,
+                                    self.invite_code,
+                                    max_age_sec=30.0,
+                                    seen_nonces=self._seen_nonces,
+                                )
                                 if pkt.peer_id == self.peer_id:
                                     continue
                                 self.packets_received += 1

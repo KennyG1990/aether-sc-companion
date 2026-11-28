@@ -6,6 +6,7 @@ Includes live per-provider model catalogs and Person-to-AI Personality Interview
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from datetime import datetime, timezone
 import json
 import random
 import re
@@ -13,12 +14,22 @@ from typing import Any
 
 import httpx
 
-from ..config import AetherConfig, PersonaProfile
+from ..config import AetherConfig, PersonaProfile, VALID_ORB_STYLES
 from ..integrations.spotify import SpotifyConnector
+from ..integrations.uex import UexTradeAdvisor
 from ..rag.compiler import CompiledPrompt
 from ..rag.store import MemoryStore
 from ..telemetry.actions import ActionExecutor
+from ..telemetry.sandbox_ops import (
+    FixerSandboxManager,
+    QuantumBridgeRadio,
+    calculate_crew_payout_split,
+    execute_cockpit_macro,
+)
+from ..telemetry.tactical import analyze_combat_threat, analyze_mining_rock, plan_quantum_route
+from ..telemetry.timers import QuantaniumTimerManager, calculate_klescher_parole
 from ..voice.tts import VoiceEngine
+from .catalog import ALL_KNOWN_TAGS, OpenRouterCatalogAndAuth, classify_openrouter_model
 
 JOKES = [
     "Why did the Drake Corsair pilot bring duct tape to Orison? Because structural integrity is more of a suggestion than a feature.",
@@ -48,13 +59,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "trigger_game_action",
-            "description": "Execute a validated Star Citizen ship or player action via TriggerGameActions.",
+            "description": "Execute a validated Star Citizen ship, engineering power-triangle, countermeasure, combat, or industrial action via TriggerGameActions (and foreground keybind bridge when enabled).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action_id": {
                         "type": "string",
-                        "description": "Action ID from the available actions list (e.g., toggle_landing_gear, set_master_mode_nav, toggle_doors, self_destruct).",
+                        "description": "Action ID from the available actions list: toggle_landing_gear, set_master_mode_scm, set_master_mode_nav, toggle_lights, toggle_vtol, toggle_doors, request_landing, spool_quantum, toggle_cruise_control, power_focus_shields, power_focus_weapons, power_focus_thrusters, power_reset_focus, launch_decoy, launch_noise, equalize_shields, target_nearest_hostile, cycle_gimbal_mode, toggle_mining_mode, radar_ping, eject, self_destruct.",
                     },
                     "spoken_reply": _SPOKEN_REPLY_PROP,
                 },
@@ -141,7 +152,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "control_hologram",
-            "description": "Control AETHER's Star Citizen 3D Holographic Map & Camera. IMPORTANT: focus_self, focus_ally, and focus_planet AUTOMATICALLY open the hologram AND fly/zoom in a SINGLE call! Always use action='focus_ally' (with target='Kestrel' or 'friend') whenever asked to find/show/snap to a friend, action='focus_self' whenever asked 'where are we?' or 'show our grid', and action='zoom_out'/'zoom_in' (with steps=1..3) for zoom commands.",
+            "description": "Control AETHER's multi-system Star Citizen 3D Holographic Map & Camera (Stanton, Pyro, and Nyx!). focus_self, focus_ally, focus_planet, switch_system, and focus_corpse AUTOMATICALLY open the hologram AND fly/zoom in a SINGLE call!",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -153,6 +164,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                             "focus_self",
                             "focus_ally",
                             "focus_planet",
+                            "switch_system",
+                            "focus_corpse",
                             "zoom_in",
                             "zoom_out",
                             "reset_view",
@@ -162,7 +175,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "target": {
                         "type": "string",
-                        "description": "Ally callsign/pilot/ship name (for focus_ally, or 'friend' for primary ally) or Stanton planet/moon name (for focus_planet).",
+                        "description": "Ally callsign/ship (for focus_ally), star system ('Stanton', 'Pyro', 'Nyx' for switch_system), or any Stanton/Pyro/Nyx planet, moon, or station (e.g. 'Crusader', 'Bloom', 'Monox', 'Terminus', 'Pyro V', 'Delamar', 'Levski').",
                     },
                     "steps": {
                         "type": "integer",
@@ -171,7 +184,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "view_mode": {
                         "type": "string",
                         "enum": ["fleet", "ship"],
-                        "description": "For set_view_mode: 'fleet' (Stanton System & Friends Holo-Map) or 'ship' (Own-Ship 3D Wireframe).",
+                        "description": "For set_view_mode: 'fleet' (3D Star System & Friends Holo-Map) or 'ship' (Own-Ship 3D Wireframe).",
                     },
                     "spoken_reply": _SPOKEN_REPLY_PROP,
                 },
@@ -201,8 +214,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "tab": {
                         "type": "string",
-                        "enum": ["config", "persona", "systems", "rag", "receipts", "api"],
-                        "description": "Target tab inside Settings modal ('api' opens the formatted Star Citizen & AETHER API Reference).",
+                        "enum": ["config", "persona", "tactical", "systems", "rag", "receipts", "api"],
+                        "description": "Target tab inside Settings modal ('tactical' opens Quantum/Mining/Combat & Logbook; 'api' opens API Reference).",
                     },
                     "updates": {
                         "type": "object",
@@ -210,6 +223,331 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "spoken_reply": _SPOKEN_REPLY_PROP,
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_clock",
+            "description": "Configure AETHER's own internal clock (sync to 'system' local OS time, 'utc' / Greenwich Zulu time, a UTC offset in hours, or set a custom HH:MM time). SAFEGUARD: Only changes AETHER's internal clock — cannot modify Windows OS system time!",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["system", "utc", "offset"],
+                        "description": "'system' for local OS time, 'utc' for Greenwich/Zulu UTC+0, 'offset' for custom UTC offset or set_time_hhmm.",
+                    },
+                    "utc_offset_hours": {
+                        "type": "number",
+                        "description": "Hours offset from UTC (e.g., -5 for EST, 0 for UTC, 2 for UTC+2). Used when mode='offset'.",
+                    },
+                    "set_time_hhmm": {
+                        "type": "string",
+                        "description": "Optional 24h time like '14:30' to align AETHER's internal clock to that exact hour/minute relative to UTC.",
+                    },
+                    "target_windows_os": {
+                        "type": "boolean",
+                        "description": "Set true ONLY if the pilot explicitly tried to make you change their Windows computer's OS system clock (triggers polite refusal safeguard).",
+                    },
+                    "spoken_reply": _SPOKEN_REPLY_PROP,
+                },
+                "required": ["mode"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_personality_sliders",
+            "description": "TARS-style live personality parameter control (0-100%): adjust humor_pct, honesty_pct, sass_pct, skepticism_pct, verbosity_pct, or loyalty_pct, OR set reroll_random=true ONLY when the pilot explicitly asks to roll a brand-new random personality.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "humor_pct": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "honesty_pct": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "sass_pct": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "skepticism_pct": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "verbosity_pct": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "loyalty_pct": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "reroll_random": {
+                        "type": "boolean",
+                        "description": "Set true ONLY if the pilot explicitly asks you to generate/reroll a brand new random personality.",
+                    },
+                    "spoken_reply": _SPOKEN_REPLY_PROP,
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_timers",
+            "description": "Start/stop the 15-minute volatile Quantanium cargo countdown OR log/list Star Citizen refinery jobs tied to AETHER's internal clock.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start_quantanium", "stop_quantanium", "add_refinery_job", "list"],
+                    },
+                    "scu": {"type": "number", "description": "SCU quantity (default 32)."},
+                    "station": {"type": "string", "description": "Refinery station (e.g. 'CRU-L1', 'ARC-L1')."},
+                    "ore_name": {"type": "string", "description": "Ore being refined (e.g. 'Quantanium', 'Bexalite')."},
+                    "method": {"type": "string", "description": "Refining method (e.g. 'Dinyx Solventation', 'Ferron Exchange')."},
+                    "duration_minutes": {"type": "number", "description": "Refining duration in minutes (e.g. 60, 720)."},
+                    "spoken_reply": _SPOKEN_REPLY_PROP,
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_trade_routes",
+            "description": "Calculate top Star Citizen cargo trade routes & live UEX commodity margins for a given SCU capacity and aUEC budget.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cargo_scu": {"type": "integer", "description": "Ship cargo grid capacity in SCU (e.g. 32, 96, 128, 174, 696)."},
+                    "budget_auec": {"type": "integer", "description": "Available aUEC investment capital (e.g. 500000)."},
+                    "commodity_filter": {"type": "string", "description": "Optional commodity or location keyword."},
+                    "include_high_risk": {"type": "boolean", "description": "Whether to include PvP/Pyro high-risk routes."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_model_switch",
+            "description": "Search the tagged OpenRouter / Player2 LLM catalog by capability, speed, or model name (e.g. 'faster model', 'claude haiku', 'gemini flash', 'best reasoning model', 'free roleplay model') and queue a SYSTEM-ENFORCED confirmation prompt. Never switches automatically without pilot confirmation!",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Model name, family, or natural-language requirement (e.g. 'faster model', 'gemini 2.5 flash', 'claude sonnet', 'deepseek').",
+                    },
+                    "desired_tags": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": list(ALL_KNOWN_TAGS),
+                        },
+                        "description": "Capability/speed/cost tags to prioritize (e.g. ['ultra-fast', 'tool-calling', 'voice-copilot']).",
+                    },
+                    "provider": {
+                        "type": "string",
+                        "enum": ["openrouter", "player2"],
+                        "description": "Target LLM provider (defaults to 'openrouter').",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Short 1-phrase reason why this model matches what the pilot asked for.",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_quantum_route",
+            "description": "Plot a Star Citizen Quantum travel route across Stanton, Pyro, and Nyx (including Jump Point Gateways!), calculate Gigameter distance, ETA, and Quantum Fuel required vs your live tank, and automatically draw the 3D Quantum Route Vector on the Holographic Map!",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "origin": {
+                        "type": "string",
+                        "description": "Starting planet, moon, or station (e.g. 'Orison', 'Crusader', 'Hurston', 'MicroTech', 'Checkmate'). Defaults to current ship location.",
+                    },
+                    "destination": {
+                        "type": "string",
+                        "description": "Target planet, moon, or station across Stanton, Pyro, or Nyx (e.g. 'Bloom', 'Terminus', 'Ruin Station', 'Checkmate', 'Area18', 'Levski').",
+                    },
+                    "drive_size": {
+                        "type": "string",
+                        "enum": ["S1", "S2", "S3"],
+                        "description": "Quantum Drive size class: 'S1' (fighter), 'S2' (medium/Cutlass/Zeus/MOLE), or 'S3' (large/Galaxy/C2/Polaris).",
+                    },
+                },
+                "required": ["destination"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_mining_rock",
+            "description": "Calculate Star Citizen mining rock fracture feasibility (Solo Prospector vs ARGO MOLE), laser/module/Sabir-gadget setup, and refined SCU aUEC payout for a scanned asteroid or boulder.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ore_name": {"type": "string", "description": "Primary ore (e.g. 'Quantanium', 'Bexalite', 'Taranite', 'Gold', 'Beryl')."},
+                    "mass": {"type": "number", "description": "Rock mass (e.g. 6800, 9000, 15000)."},
+                    "resistance_pct": {"type": "number", "description": "Rock resistance percentage 0-90 (e.g. 35, 45)."},
+                    "instability": {"type": "number", "description": "Rock instability rating (e.g. 6.4)."},
+                    "composition_pct": {"type": "number", "description": "Target ore composition percentage 1-100 (default 28)."},
+                    "ship_type": {"type": "string", "description": "'Prospector' or 'MOLE'."},
+                },
+                "required": ["mass"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_combat_threat",
+            "description": "Get an instant Star Citizen combat matchup briefing against a specific enemy ship hull (shield profile, blindspots, SCM turn-fight vs decoupled kite, and decoy/noise countermeasure discipline).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "enemy_ship": {
+                        "type": "string",
+                        "description": "Hostile ship name (e.g. 'Gladius', 'F7A Hornet', 'F8C Lightning', 'Corsair', 'Eclipse', 'Cutlass Blue', 'Hammerhead', 'Polaris').",
+                    },
+                },
+                "required": ["enemy_ship"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_pilot_logbook",
+            "description": "Log or summarize the pilot's Star Citizen career & session ledger (cargo purchases/sales, bounty payouts, contract earnings, refinery runs, expenses, or notes) and report net aUEC profit/loss.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "summary"],
+                        "description": "'add' to record a new aUEC/cargo/bounty/note entry; 'summary' to read out net session profit and recent log entries.",
+                    },
+                    "category": {
+                        "type": "string",
+                        "enum": ["cargo_buy", "cargo_sell", "bounty", "contract", "refinery", "expense", "note"],
+                    },
+                    "summary": {"type": "string", "description": "Concise description of the haul, kill, or event."},
+                    "auec_delta": {
+                        "type": "integer",
+                        "description": "Signed aUEC change (+profit/payout, -purchase/expense, e.g. +245000 or -180000).",
+                    },
+                    "scu": {"type": "number", "description": "Optional SCU volume."},
+                    "location": {"type": "string", "description": "Optional station/planet."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_kos_list",
+            "description": "Manage the pilot's persistent Star Citizen KOS (Kill-On-Sight) & Grudge Dossier: add a griefer/pirate/pad-rammer handle, check if a handle is on the KOS list, list active KOS targets, or remove a handle.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "check", "list", "remove"]},
+                    "handle": {"type": "string", "description": "Player RSI handle (e.g. 'PadRammer99')."},
+                    "reason": {"type": "string", "description": "Why they are marked (e.g. 'Pad-rammed us at Seraphim', 'Mantis snare pirate at Bloom')."},
+                    "threat_level": {"type": "string", "enum": ["KOS", "PIRATE", "PAD_RAMMER", "SNARE_CAMPER", "FRIENDLY_ESCORT"]},
+                    "last_ship": {"type": "string", "description": "Optional ship they were flying."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_fixer_contract",
+            "description": "Generate, advance, or clear an emergent multi-stage Star Citizen Sandbox Fixer Operation when CIG's in-game contracts bug out! Tailored to your live ship & crew, and plots the operation vector on the 3D Holo-Map.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["generate", "advance", "status", "clear"]},
+                    "style": {
+                        "type": "string",
+                        "enum": ["auto", "smuggling", "combat_patrol", "dead_reckoning", "industrial_heist", "pyro_gauntlet"],
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "split_crew_payout",
+            "description": "Calculate exact multi-crew aUEC loot/cargo payout shares with Star Citizen's 0.5% Mo.Trader transfer fee, reimbursing the ship captain's upfront investment first! Automatically includes aboard ship crew & Squad Lobby peers if crew_handles is omitted.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "gross_revenue_auec": {"type": "integer", "description": "Total payout or cargo sale revenue in aUEC."},
+                    "upfront_cost_auec": {"type": "integer", "description": "Captain's upfront cargo buy-in / refinery / fuel cost to reimburse first (default 0)."},
+                    "crew_handles": {
+                        "type": "string",
+                        "description": "Optional comma-separated crew handles to pay (e.g. 'WingmanBeta, Bravo-1'). Auto-uses aboard Game.log crew + Encrypted Lobby peers if omitted.",
+                    },
+                    "captain_hull_bonus_pct": {"type": "number", "description": "Optional extra captain hull/maintenance percentage 0-30 (default 0)."},
+                },
+                "required": ["gross_revenue_auec"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_cockpit_macro",
+            "description": "Execute a safe, chained Star Citizen cockpit readiness sequence in one command: 'red_alert' (SCM + Shields Max + Equalize + Lock Hostile), 'evade_torpedo' (Decoy + Noise + NAV + Thrusters Max), 'prepare_dustoff', 'landing_configuration', or 'mining_rig_hot'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "macro": {
+                        "type": "string",
+                        "enum": ["red_alert", "evade_torpedo", "prepare_dustoff", "landing_configuration", "mining_rig_hot"],
+                    },
+                },
+                "required": ["macro"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_asop_and_klescher",
+            "description": "Start a Star Citizen ASOP ship insurance claim countdown (stock or expedited) OR calculate exact Klescher Aberdeen prison merits, Hadanite gems, and O2 kiosk repairs needed for immediate release.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["start_asop_claim", "klescher_parole"]},
+                    "ship_name": {"type": "string", "description": "Ship being claimed at ASOP (e.g. 'RSI Galaxy', 'Perseus', 'Gladius')."},
+                    "expedited": {"type": "boolean", "description": "True if the pilot paid the ASOP expedite fee."},
+                    "sentence_hours": {"type": "number", "description": "Klescher sentence hours remaining."},
+                    "sentence_minutes": {"type": "number", "description": "Klescher sentence minutes remaining."},
+                    "current_merits": {"type": "integer", "description": "Merits already held in prison wallet."},
+                },
+                "required": ["mode"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "quantum_bridge_entertainment",
+            "description": "Kill downtime during long Pyro/Stanton Quantum jumps or ASOP waits: launch a Star Citizen trivia question ('trivia'), grade the pilot's trivia answer ('answer'), or deliver a deep-space lore briefing ('lore').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["trivia", "answer", "lore"]},
+                    "guess": {"type": "string", "description": "Pilot's answer when mode='answer'."},
+                },
+                "required": ["mode"],
             },
         },
     },
@@ -265,12 +603,25 @@ class LLMRouter:
         executor: ActionExecutor,
         spotify: SpotifyConnector | None = None,
         voice: VoiceEngine | None = None,
+        timers: QuantaniumTimerManager | None = None,
+        uex: UexTradeAdvisor | None = None,
+        fixer: FixerSandboxManager | None = None,
+        radio: QuantumBridgeRadio | None = None,
+        crew_provider: Callable[[], list[str]] | None = None,
+        kos_broadcast_hook: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.executor = executor
         self.spotify = spotify
         self.voice = voice
+        self.timers = timers or QuantaniumTimerManager()
+        self.uex = uex or UexTradeAdvisor()
+        self.fixer = fixer or FixerSandboxManager()
+        self.radio = radio or QuantumBridgeRadio()
+        self._crew_provider = crew_provider
+        self._kos_broadcast_hook = kos_broadcast_hook
+        self.catalog = OpenRouterCatalogAndAuth(self.config)
         # Persistent keep-alive HTTP pool avoids repeated TCP handshakes on Player2 / OpenRouter calls
         self._http = httpx.AsyncClient(
             timeout=35.0,
@@ -288,13 +639,21 @@ class LLMRouter:
             headers["player2-suggested-model"] = self.config.player2_model.strip()
         return headers
 
-    async def list_models(self, provider: str) -> list[dict[str, Any]]:
-        """List available models for either Player2 (/v1/catalog/models?kind=llm) or OpenRouter."""
+    async def list_models(self, provider: str, force_refresh: bool = False) -> list[dict[str, Any]]:
+        """List available models with capability/speed/cost tags for Player2 or OpenRouter."""
         prov = provider.lower()
         if prov == "player2":
             base = self.config.player2_base_url.rstrip("/")
             models: list[dict[str, Any]] = [
-                {"id": "", "name": "Player2 App Default (Recommended)", "detail": "Uses your active Player2 App choice"}
+                {
+                    "id": "",
+                    "name": "Player2 App Default (Recommended)",
+                    "category": "Local Player2 Routing",
+                    "tags": ["voice-copilot", "tool-calling", "fast"],
+                    "supports_tools": True,
+                    "price_label": "Player2 Joules",
+                    "detail": "Uses your active Player2 App choice",
+                }
             ]
             try:
                 async with httpx.AsyncClient(timeout=5.0) as client:
@@ -313,6 +672,10 @@ class LLMRouter:
                                 {
                                     "id": m.get("id", ""),
                                     "name": m.get("name", m.get("id", "")),
+                                    "category": "Player2 Catalog",
+                                    "tags": ["tool-calling", "voice-copilot"],
+                                    "supports_tools": True,
+                                    "price_label": detail,
                                     "detail": detail,
                                 }
                             )
@@ -321,29 +684,19 @@ class LLMRouter:
             return models
 
         if prov == "openrouter":
-            # Start with curated favorites, then enrich from live OpenRouter catalog if reachable
-            models = list(CURATED_OPENROUTER_MODELS)
-            seen = {m["id"] for m in models}
-            try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
-                    resp = await client.get("https://openrouter.ai/api/v1/models")
-                    if resp.status_code == 200:
-                        for m in resp.json().get("data", [])[:80]:
-                            mid = m.get("id")
-                            if mid and mid not in seen:
-                                seen.add(mid)
-                                models.append(
-                                    {
-                                        "id": mid,
-                                        "name": m.get("name", mid),
-                                        "detail": f"ctx {m.get('context_length', '?')}",
-                                    }
-                                )
-            except Exception:
-                pass
-            return models
+            return await self.catalog.get_catalog(force_refresh=force_refresh)
 
-        return [{"id": "demo", "name": "Built-in Offline Demo Co-Pilot", "detail": "Zero API keys"}]
+        return [
+            {
+                "id": "demo",
+                "name": "Built-in Offline Demo Co-Pilot",
+                "category": "Offline Fallback",
+                "tags": ["ultra-fast", "free"],
+                "supports_tools": True,
+                "price_label": "FREE",
+                "detail": "Zero API keys",
+            }
+        ]
 
     async def respond(
         self,
@@ -389,10 +742,11 @@ class LLMRouter:
         p = self.config.persona
         sys_msg = (
             f"You are {p.ai_name}, a holographic ship AI speaking to {p.pilot_name}. "
-            f"Tone: {p.tone}. Humor: {p.humor_style}. "
+            f"Locked Personality Archetype: {p.archetype or 'Tactical Flight AI'}. "
+            f"Tone: {p.tone}. Humor ({p.humor_pct}%): {p.humor_style}. Honesty: {p.honesty_pct}%. Sass: {p.sass_pct}%. Quirk: {p.quirk}. "
             "You have JUST finished your startup calibration sequence. "
-            "Deliver a spoken readiness report in 2 short sentences max (under 38 words) based STRICTLY on the real diagnostic JSON below. "
-            "Mention key real facts (shields, fuel, fleet count, and whether Star Citizen gRPC is live or on simulator standby). "
+            "Deliver a charismatic, unmistakably in-character spoken readiness report in 2 short sentences max (under 42 words) based STRICTLY on the real diagnostic JSON below. "
+            "Briefly flaunt your personality (and optionally mention your Humor/Honesty %) while reporting real shields, fuel, and Star Citizen link state. "
             f"End with 'All systems green, {p.pilot_name}.' if alert_level is NOMINAL, otherwise call out the active alert."
         )
         user_msg = f"Real calibration diagnostics:\n{json.dumps(diagnostics, indent=2)}"
@@ -648,13 +1002,15 @@ class LLMRouter:
             messages.append({"role": turn["role"], "content": turn["content"]})
         messages.append({"role": "user", "content": compiled.user_message})
 
+        allow_tools = not (compiled.truth_check.lie_detected or compiled.truth_check.flipflop_detected)
         payload: dict[str, Any] = {
             "messages": messages,
-            "tools": TOOL_DEFINITIONS,
-            "tool_choice": "auto",
             "stream": True,
             "temperature": 0.7,
         }
+        if allow_tools:
+            payload["tools"] = TOOL_DEFINITIONS
+            payload["tool_choice"] = "auto"
         if model:
             payload["model"] = model
 
@@ -761,6 +1117,8 @@ class LLMRouter:
                 clean_reply, mood = self._extract_and_infer_mood(
                     reply_text, compiled.user_message, telemetry_snapshot, receipts
                 )
+                if compiled.truth_check.deterministic_mood:
+                    mood = compiled.truth_check.deterministic_mood
                 yield {"event": "token", "text": clean_reply}
                 if clean_reply:
                     yield {"event": "sentence", "text": clean_reply}
@@ -780,6 +1138,8 @@ class LLMRouter:
             # Pure conversational streamed turn: flush any remaining unspoken tail
             reply_raw = full_text.strip() or f"Standing by, {self.config.persona.pilot_name}."
             clean_reply, mood = self._extract_and_infer_mood(reply_raw, compiled.user_message, telemetry_snapshot, [])
+            if compiled.truth_check.deterministic_mood:
+                mood = compiled.truth_check.deterministic_mood
             tail = re.sub(r"\s*\[MOOD\s*:\s*[A-Za-z_]+\]\s*", " ", full_text[sent_up_to:], flags=re.IGNORECASE).strip()
             if tail:
                 yield {"event": "sentence", "text": tail}
@@ -894,6 +1254,13 @@ class LLMRouter:
                     "ignore fuel",
                     "not mention",
                     "avoid mentioning",
+                    "name of his ship",
+                    "name of their ship",
+                    "by ship name",
+                    "just tell me his name",
+                    "just his name",
+                    "just their name",
+                    "by name only",
                 )
                 if mem_domain != "personality" and any(cue in low_c for cue in personality_cues):
                     mem_domain = "personality"
@@ -964,6 +1331,110 @@ class LLMRouter:
                     if on_ui_command:
                         await on_ui_command(c)
                 tool_out = json.dumps(rcpt)
+            elif fn_name == "set_clock":
+                rcpt, cmds = self._execute_set_clock(args, provider_label)
+                receipts.append(rcpt)
+                ui_commands.extend(cmds)
+                for c in cmds:
+                    if on_ui_command:
+                        await on_ui_command(c)
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "set_personality_sliders":
+                rcpt, cmds = self._execute_set_personality_sliders(args, provider_label)
+                receipts.append(rcpt)
+                ui_commands.extend(cmds)
+                for c in cmds:
+                    if on_ui_command:
+                        await on_ui_command(c)
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "manage_timers":
+                rcpt, cmds = self._execute_manage_timers(args, provider_label)
+                receipts.append(rcpt)
+                ui_commands.extend(cmds)
+                for c in cmds:
+                    if on_ui_command:
+                        await on_ui_command(c)
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "query_trade_routes":
+                rcpt, trade_spoken = await self._execute_query_trade_routes(args, provider_label)
+                receipts.append(rcpt)
+                # Always speak exact live calculated SCU/profit numbers rather than a generic pre-tool guess!
+                llm_spoken_candidates = [trade_spoken]
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "propose_model_switch":
+                rcpt = await self._execute_propose_model_switch(args, provider_label)
+                receipts.append(rcpt)
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "plan_quantum_route":
+                rcpt, qt_spoken, qt_cmds = self._execute_plan_quantum_route(args, telemetry_snapshot, provider_label)
+                receipts.append(rcpt)
+                ui_commands.extend(qt_cmds)
+                for c in qt_cmds:
+                    if on_ui_command:
+                        await on_ui_command(c)
+                llm_spoken_candidates = [qt_spoken]
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "analyze_mining_rock":
+                rcpt, mine_spoken = self._execute_analyze_mining_rock(args, provider_label)
+                receipts.append(rcpt)
+                llm_spoken_candidates = [mine_spoken]
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "analyze_combat_threat":
+                rcpt, cbt_spoken = self._execute_analyze_combat_threat(args, provider_label)
+                receipts.append(rcpt)
+                llm_spoken_candidates = [cbt_spoken]
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "manage_pilot_logbook":
+                rcpt, log_spoken, log_cmds = self._execute_manage_pilot_logbook(args, telemetry_snapshot, provider_label)
+                receipts.append(rcpt)
+                ui_commands.extend(log_cmds)
+                for c in log_cmds:
+                    if on_ui_command:
+                        await on_ui_command(c)
+                llm_spoken_candidates = [log_spoken]
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "manage_kos_list":
+                rcpt, kos_spoken, kos_cmds = self._execute_manage_kos_list(args, telemetry_snapshot, provider_label)
+                receipts.append(rcpt)
+                ui_commands.extend(kos_cmds)
+                for c in kos_cmds:
+                    if on_ui_command:
+                        await on_ui_command(c)
+                llm_spoken_candidates = [kos_spoken]
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "generate_fixer_contract":
+                rcpt, fix_spoken, fix_cmds = self._execute_generate_fixer_contract(args, telemetry_snapshot, fleet_snapshot, provider_label)
+                receipts.append(rcpt)
+                ui_commands.extend(fix_cmds)
+                for c in fix_cmds:
+                    if on_ui_command:
+                        await on_ui_command(c)
+                llm_spoken_candidates = [fix_spoken]
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "split_crew_payout":
+                rcpt, split_spoken = self._execute_split_crew_payout(args, fleet_snapshot, provider_label)
+                receipts.append(rcpt)
+                llm_spoken_candidates = [split_spoken]
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "run_cockpit_macro":
+                macro_res = execute_cockpit_macro(str(args.get("macro") or "red_alert"), self.executor, source=f"{provider_label}_macro")
+                receipts.extend(macro_res["receipts"])
+                llm_spoken_candidates = [f"{macro_res['spoken']} [MOOD:{macro_res['mood']}]"]
+                tool_out = json.dumps(macro_res)
+            elif fn_name == "manage_asop_and_klescher":
+                rcpt, ak_spoken, ak_cmds = self._execute_manage_asop_and_klescher(args, provider_label)
+                receipts.append(rcpt)
+                ui_commands.extend(ak_cmds)
+                for c in ak_cmds:
+                    if on_ui_command:
+                        await on_ui_command(c)
+                llm_spoken_candidates = [ak_spoken]
+                tool_out = json.dumps(rcpt)
+            elif fn_name == "quantum_bridge_entertainment":
+                rcpt, qb_spoken = self._execute_quantum_bridge_entertainment(args, provider_label)
+                receipts.append(rcpt)
+                llm_spoken_candidates = [qb_spoken]
+                tool_out = json.dumps(rcpt)
             else:
                 tool_out = json.dumps({"error": f"Unknown tool {fn_name}"})
 
@@ -980,6 +1451,24 @@ class LLMRouter:
         # 1. Safety Gate or Safeguard blocks ALWAYS override spoken_reply deterministically (zero 2nd LLM wait!)
         pending = [r for r in receipts if r.get("status") == "PENDING_CONFIRMATION"]
         if pending:
+            mdl_pending = next((r for r in pending if str(r.get("action_id", "")).startswith("switch_model:")), None)
+            if mdl_pending:
+                prm = mdl_pending.get("parameters") or {}
+                mname = prm.get("model_name") or prm.get("model_id") or "selected model"
+                tags_txt = ", ".join((prm.get("tags") or [])[:4]).replace("-", " ")
+                price_txt = prm.get("price_label") or ""
+                no_tool_warn = (
+                    " Heads up: this model lacks tool calling, so ship and hologram voice controls would pause while active."
+                    if not prm.get("supports_tools", True)
+                    else ""
+                )
+                return (
+                    f"Best match is {mname} — tagged {tags_txt} at {price_txt}.{no_tool_warn} "
+                    f"Confirm or abort before I switch models, {pilot}. [MOOD:FOCUSED]",
+                    receipts,
+                    saved_memories,
+                    ui_commands,
+                )
             acts = ", ".join(r["action_id"].replace("_", " ") for r in pending)
             return (
                 f"Safety Gate engaged for {acts}, {pilot}. Confirm or abort before I execute that. [MOOD:FOCUSED]",
@@ -990,6 +1479,13 @@ class LLMRouter:
 
         blocked = [r for r in receipts if r.get("status") == "BLOCKED_SAFEGUARD"]
         if blocked:
+            if blocked[0].get("action_id") == "clock:set":
+                return (
+                    f"{blocked[0].get('reason', f'I can only change my own internal clock, {pilot} — not your Windows system time.')} [MOOD:FOCUSED]",
+                    receipts,
+                    saved_memories,
+                    ui_commands,
+                )
             return (
                 f"I can't modify protected credentials or the game executable, {pilot} — those are locked by safeguard so I can't break myself. [MOOD:FOCUSED]",
                 receipts,
@@ -1042,13 +1538,15 @@ class LLMRouter:
             messages.append({"role": turn["role"], "content": turn["content"]})
         messages.append({"role": "user", "content": compiled.user_message})
 
+        allow_tools = not (compiled.truth_check.lie_detected or compiled.truth_check.flipflop_detected)
         payload: dict[str, Any] = {
             "messages": messages,
-            "tools": TOOL_DEFINITIONS,
-            "tool_choice": "auto",
             "stream": False,
             "temperature": 0.7,
         }
+        if allow_tools:
+            payload["tools"] = TOOL_DEFINITIONS
+            payload["tool_choice"] = "auto"
         if model:
             payload["model"] = model
 
@@ -1091,6 +1589,8 @@ class LLMRouter:
                 telemetry_snapshot,
                 receipts,
             )
+            if compiled.truth_check.deterministic_mood:
+                mood = compiled.truth_check.deterministic_mood
             return {
                 "reply": clean_reply,
                 "provider_used": f"{provider_label} ({used_model})",
@@ -1179,7 +1679,15 @@ class LLMRouter:
                 detail = "Opened hologram, but no allied vessels are currently connected to the fleet relay."
         elif action == "focus_planet":
             resolved_target = target or str(telemetry_snapshot.get("planet") or "Crusader")
-            detail = f"Focused Star Citizen Stanton holo-map on {resolved_target}."
+            detail = f"Focused Star Citizen 3D holo-map on {resolved_target}."
+        elif action == "switch_system":
+            sys_clean = (target or "Stanton").strip().title()
+            if sys_clean.lower() not in {"stanton", "pyro", "nyx"}:
+                sys_clean = "Pyro" if "pyro" in sys_clean.lower() else ("Nyx" if "nyx" in sys_clean.lower() else "Stanton")
+            resolved_target = sys_clean
+            detail = f"Switched 3D Holographic Astrograph to {sys_clean} System."
+        elif action == "focus_corpse":
+            detail = "Centered 3D Holographic Map on your last recorded Corpse Recovery Beacon."
         elif action == "zoom_in":
             detail = f"Zoomed holo-map closer ({steps} step{'s' if steps > 1 else ''})."
         elif action == "zoom_out":
@@ -1224,7 +1732,7 @@ class LLMRouter:
         if ui_action in {"open_settings", "close_settings", "switch_tab", "start_calibration", "open_personality_interview"}:
             cmds.append({"type": "ui_nav", "action": ui_action, "tab": tab or None})
             notes.append(f"UI -> {ui_action}" + (f" ({tab})" if tab else ""))
-        elif tab in {"config", "persona", "systems", "rag", "receipts", "api"}:
+        elif tab in {"config", "persona", "tactical", "systems", "rag", "receipts", "api"}:
             cmds.append({"type": "ui_nav", "action": "switch_tab", "tab": tab})
             notes.append(f"Opened Settings -> {tab}")
 
@@ -1254,10 +1762,39 @@ class LLMRouter:
                 if sval:
                     setattr(self.config, key, sval)
                     applied[key] = sval
-            elif key in {"wake_word_enabled", "proactive_alerts_enabled", "tts_enabled"}:
+            elif key in {"wake_word_enabled", "proactive_alerts_enabled", "tts_enabled", "keybind_bridge_enabled", "global_ptt_enabled", "gamelog_enabled"}:
                 bval = val if isinstance(val, bool) else str(val).strip().lower() in {"1", "true", "yes", "on", "enable", "enabled"}
                 setattr(self.config, key, bval)
                 applied[key] = bval
+            elif key == "orb_style":
+                sval = str(val).strip().lower().replace(" ", "_").replace("-", "_")
+                alias_map = {
+                    "atoms": "dissolved_atoms",
+                    "atomic": "dissolved_atoms",
+                    "particles": "dissolved_atoms",
+                    "dissolved": "dissolved_atoms",
+                    "classic": "classic_aether",
+                    "default": "dissolved_atoms",
+                    "nebula": "quantum_nebula",
+                    "stardust": "quantum_nebula",
+                    "mist": "quantum_nebula",
+                    "tars": "tars_lattice",
+                    "lattice": "tars_lattice",
+                    "geometric": "tars_lattice",
+                }
+                sval = alias_map.get(sval, sval)
+                if sval in VALID_ORB_STYLES:
+                    self.config.orb_style = sval
+                    applied[key] = sval
+                else:
+                    blocked.append(f"orb_style='{sval}' (must be one of {', '.join(VALID_ORB_STYLES)})")
+            elif key == "global_ptt_key":
+                sval = str(val).strip().lower()
+                if sval in {"mouse4", "mouse5", "ralt", "f9"}:
+                    self.config.global_ptt_key = sval
+                    applied[key] = sval
+                else:
+                    blocked.append(f"global_ptt_key='{sval}' (must be mouse4, mouse5, ralt, or f9)")
             elif key == "telemetry_mode":
                 mode = str(val).strip().lower()
                 if mode in {"simulator", "grpc"}:
@@ -1265,15 +1802,6 @@ class LLMRouter:
                     applied[key] = mode
                 else:
                     blocked.append(f"telemetry_mode='{mode}' (must be 'simulator' or 'grpc')")
-            elif key == "llm_provider":
-                prov = str(val).strip().lower()
-                if prov == "openrouter" and not self.config.openrouter_api_key:
-                    blocked.append("llm_provider='openrouter' (safeguard: OpenRouter API key is not configured)")
-                elif prov in {"player2", "openrouter", "demo"}:
-                    self.config.llm_provider = prov
-                    applied[key] = prov
-                else:
-                    blocked.append(f"llm_provider='{prov}' (unsupported)")
             elif key == "tts_provider":
                 tprov = str(val).strip().lower()
                 if tprov == "elevenlabs_direct" and not self.config.elevenlabs_api_key:
@@ -1283,17 +1811,31 @@ class LLMRouter:
                     applied[key] = tprov
                 else:
                     blocked.append(f"tts_provider='{tprov}' (unsupported)")
-            elif key == "player2_model":
+            elif key in {"llm_provider", "player2_model", "openrouter_model"}:
+                # HARD SYSTEM CONFIRMATION ENFORCEMENT: LLM can NEVER bypass confirmation via control_settings!
                 sval = str(val).strip()
-                self.config.player2_model = "" if sval.lower() in {"default", "auto", "none"} else sval
-                applied[key] = self.config.player2_model or "(Player2 Default)"
-            elif key == "openrouter_model":
-                sval = str(val).strip()
-                if "/" in sval and len(sval) <= 100:
-                    self.config.openrouter_model = sval
-                    applied[key] = sval
-                else:
-                    blocked.append("openrouter_model (must be valid vendor/model format)")
+                if key == "llm_provider" and sval.lower() == "openrouter" and not self.config.openrouter_api_key:
+                    blocked.append("llm_provider='openrouter' (safeguard: OpenRouter API key is not configured)")
+                    continue
+                if blocked:
+                    continue
+                target_prov = "player2" if key == "player2_model" else ("openrouter" if key == "openrouter_model" else sval.lower())
+                target_mid = (
+                    self.config.openrouter_model if key == "llm_provider" and target_prov == "openrouter"
+                    else (self.config.player2_model if key == "llm_provider" else sval)
+                )
+                classified = classify_openrouter_model({"id": target_mid or "player2-default", "name": target_mid or "Player2 Default"})
+                gate_rcpt = self.executor.queue_model_switch_confirmation(
+                    provider=target_prov,
+                    model_id=target_mid,
+                    model_name=classified["name"],
+                    tags=classified["tags"],
+                    price_label=classified["price_label"],
+                    supports_tools=classified["supports_tools"],
+                    reason=f"Intercepted model change via control_settings ({key}={sval})",
+                    source=f"{provider_label}_tool",
+                )
+                return gate_rcpt, cmds
             elif key == "elevenlabs_model_id":
                 sval = str(val).strip()
                 if sval in VALID_ELEVENLABS_MODELS:
@@ -1322,6 +1864,678 @@ class LLMRouter:
             source=f"{provider_label}_tool",
         )
         return rcpt, cmds
+
+    def _execute_set_clock(
+        self, args: dict[str, Any], provider_label: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Configure AETHER's own internal clock ONLY. Strictly refuses any attempt to alter Windows OS clock."""
+        pilot = self.config.persona.pilot_name
+        if bool(args.get("target_windows_os")):
+            reason = (
+                f"I can only adjust my own internal clock, {pilot} — I don't have tools or permissions "
+                "to change your Windows system time."
+            )
+            rcpt = self.store.record_receipt(
+                action_id="clock:set",
+                parameters={"target_windows_os": True},
+                status="BLOCKED_SAFEGUARD",
+                reason=reason,
+                source=f"{provider_label}_tool",
+            )
+            return rcpt, []
+
+        mode = str(args.get("mode") or "system").strip().lower()
+        set_time_hhmm = str(args.get("set_time_hhmm") or "").strip()
+        utc_offset_hours = args.get("utc_offset_hours")
+
+        if mode == "system" and not set_time_hhmm and utc_offset_hours is None:
+            self.config.clock_mode = "system"
+            self.config.clock_offset_minutes = 0
+            self.config.clock_label = "System Local"
+        elif mode == "utc" and not set_time_hhmm and utc_offset_hours is None:
+            self.config.clock_mode = "utc"
+            self.config.clock_offset_minutes = 0
+            self.config.clock_label = "UTC / Zulu (GMT+0)"
+        else:
+            if set_time_hhmm:
+                m_hm = re.match(r"^\s*(\d{1,2})\s*:\s*(\d{2})\s*(am|pm)?\s*$", set_time_hhmm, re.IGNORECASE)
+                if not m_hm:
+                    rcpt = self.store.record_receipt(
+                        action_id="clock:set",
+                        parameters={"set_time_hhmm": set_time_hhmm},
+                        status="FAILED",
+                        reason=f"Could not parse time '{set_time_hhmm}'. Use HH:MM format like 14:30.",
+                        source=f"{provider_label}_tool",
+                    )
+                    return rcpt, []
+                hh = int(m_hm.group(1))
+                mm = int(m_hm.group(2))
+                meridiem = (m_hm.group(3) or "").lower()
+                if meridiem == "pm" and hh < 12:
+                    hh += 12
+                elif meridiem == "am" and hh == 12:
+                    hh = 0
+                if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                    rcpt = self.store.record_receipt(
+                        action_id="clock:set",
+                        parameters={"set_time_hhmm": set_time_hhmm},
+                        status="FAILED",
+                        reason=f"Invalid clock time '{set_time_hhmm}'. Hours must be 0-23 and minutes 0-59.",
+                        source=f"{provider_label}_tool",
+                    )
+                    return rcpt, []
+                now_utc = datetime.now(timezone.utc)
+                target_mins = hh * 60 + mm
+                utc_mins = now_utc.hour * 60 + now_utc.minute
+                diff = target_mins - utc_mins
+                while diff > 720:
+                    diff -= 1440
+                while diff < -720:
+                    diff += 1440
+                self.config.clock_mode = "offset"
+                self.config.clock_offset_minutes = int(diff)
+                self.config.clock_label = f"Custom ({hh:02d}:{mm:02d})"
+            elif utc_offset_hours is not None:
+                try:
+                    hours_f = max(-12.0, min(14.0, float(utc_offset_hours)))
+                except (TypeError, ValueError):
+                    hours_f = 0.0
+                offset_min = int(round(hours_f * 60))
+                sign = "+" if offset_min >= 0 else "-"
+                oh, om = divmod(abs(offset_min), 60)
+                self.config.clock_mode = "offset"
+                self.config.clock_offset_minutes = offset_min
+                self.config.clock_label = f"UTC{sign}{oh:02d}:{om:02d}"
+            else:
+                self.config.clock_mode = "utc"
+                self.config.clock_offset_minutes = 0
+                self.config.clock_label = "UTC / Zulu (GMT+0)"
+
+        self.config.save_to_disk()
+        clk = self.config.current_clock_info()
+        reason = f"Internal clock locked to {clk['label']} ({clk['readable']})."
+        rcpt = self.store.record_receipt(
+            action_id="clock:set",
+            parameters={"mode": clk["mode"], "offset_minutes": clk["offset_minutes"], "label": clk["label"]},
+            status="CONFIRMED",
+            reason=reason,
+            source=f"{provider_label}_tool",
+        )
+        return rcpt, [{"type": "config_updated", "clock": clk}]
+
+    def _execute_set_personality_sliders(
+        self, args: dict[str, Any], provider_label: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """TARS-style 0-100% personality override (plus explicit random reroll when requested)."""
+        p = self.config.persona
+        changes: list[str] = []
+
+        if bool(args.get("reroll_random")):
+            chosen = p.roll_birth_personality(force_different=True)
+            changes.append(
+                f"Rolled new core archetype '{chosen['archetype']}' "
+                f"(Humor {p.humor_pct}%, Honesty {p.honesty_pct}%, Sass {p.sass_pct}%, Skepticism {p.skepticism_pct}%)"
+            )
+            self.store.add_memory(
+                content=f"My personality matrix was rerolled to {p.archetype}: {p.tone}. {p.quirk}",
+                domain="personality",
+                truth_class="firsthand_observation",
+                provenance="persona_reroll",
+                semantic_key="persona.birth_seed",
+            )
+
+        slider_keys = ("humor_pct", "honesty_pct", "sass_pct", "skepticism_pct", "verbosity_pct", "loyalty_pct")
+        spoken_parts: list[str] = []
+        for sk in slider_keys:
+            if args.get(sk) is not None:
+                try:
+                    clamped = max(0, min(100, int(round(float(args[sk])))))
+                    setattr(p, sk, clamped)
+                    label = sk.replace("_pct", "")
+                    spoken_parts.append(f"{label} at {clamped} percent")
+                except (TypeError, ValueError):
+                    pass
+
+        p.calibrated = True
+        p.seed_locked = True
+        self.config.save_to_disk()
+        if changes:
+            detail = (
+                f"Personality matrix rerolled to {p.archetype} — humor {p.humor_pct} percent, honesty {p.honesty_pct} percent, {p.pilot_name}."
+            )
+        elif spoken_parts:
+            detail = f"Updated personality settings: {', '.join(spoken_parts)}, {p.pilot_name}."
+        else:
+            detail = (
+                f"Current settings: humor {p.humor_pct} percent, honesty {p.honesty_pct} percent, "
+                f"sass {p.sass_pct} percent, skepticism {p.skepticism_pct} percent."
+            )
+        rcpt = self.store.record_receipt(
+            action_id="persona:sliders",
+            parameters=p.model_dump(),
+            status="CONFIRMED",
+            reason=detail,
+            source=f"{provider_label}_tool",
+        )
+        return rcpt, [{"type": "config_updated", "persona": p.model_dump()}]
+
+    def _execute_manage_timers(
+        self, args: dict[str, Any], provider_label: str
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        act = str(args.get("action") or "list").strip().lower()
+        scu = float(args.get("scu") or 32.0)
+        if act == "start_quantanium":
+            st = self.timers.start(duration_sec=900.0, scu=scu)
+            detail = f"Started 15:00 volatile Quantanium countdown for {scu:.0f} SCU ({st['formatted']} remaining)."
+        elif act == "stop_quantanium":
+            self.timers.stop()
+            detail = "Quantanium volatility countdown cleared."
+        elif act == "add_refinery_job":
+            station = str(args.get("station") or "CRU-L1").strip()
+            ore = str(args.get("ore_name") or "Quantanium").strip()
+            method = str(args.get("method") or "Dinyx Solventation").strip()
+            dur = float(args.get("duration_minutes") or 60.0)
+            job = self.store.add_refinery_job(station=station, ore_name=ore, method=method, scu=scu, duration_minutes=dur)
+            detail = f"Logged refinery work order: {scu:.0f} SCU {ore} at {station} ({method}, ready in {dur:.0f} min)."
+            rcpt = self.store.record_receipt(
+                action_id=f"timers:{act}",
+                parameters=job,
+                status="CONFIRMED",
+                reason=detail,
+                source=f"{provider_label}_tool",
+            )
+            return rcpt, [{"type": "config_updated"}]
+        else:
+            q_st = self.timers.status_dict()
+            jobs = self.store.list_refinery_jobs(include_completed=False)
+            detail = self.timers.prompt_summary(jobs) or "No active Quantanium countdown or pending refinery jobs."
+
+        rcpt = self.store.record_receipt(
+            action_id=f"timers:{act}",
+            parameters={"action": act, "scu": scu},
+            status="CONFIRMED",
+            reason=detail,
+            source=f"{provider_label}_tool",
+        )
+        return rcpt, [{"type": "config_updated"}]
+
+    async def _execute_query_trade_routes(
+        self, args: dict[str, Any], provider_label: str
+    ) -> tuple[dict[str, Any], str]:
+        scu = int(args.get("cargo_scu") or 96)
+        budget = int(args.get("budget_auec") or 500_000)
+        filt = str(args.get("commodity_filter") or "")
+        risk_ok = args.get("include_high_risk")
+        res = await self.uex.recommend_routes(
+            cargo_scu=scu,
+            budget_auec=budget,
+            commodity_filter=filt,
+            include_high_risk=True if risk_ok is None else bool(risk_ok),
+        )
+        routes = res.get("routes") or []
+        if routes:
+            top = routes[0]
+            runner = f" Second pick is {routes[1]['commodity']} for around {routes[1]['estimated_profit_auec']:,} aUEC." if len(routes) > 1 else ""
+            spoken = (
+                f"Top run for {scu} SCU is {top['commodity']} from {top['buy_at']} to {top['sell_at']} — "
+                f"about {top['estimated_profit_auec']:,} aUEC profit on {top['scu_loaded']} SCU.{runner} [MOOD:FOCUSED]"
+            )
+            detail = f"Calculated {len(routes)} trade routes ({routes[0]['source']}); top={top['commodity']} (+{top['estimated_profit_auec']:,} aUEC)."
+        else:
+            spoken = f"No profitable cargo runs matched '{filt}' within {budget:,} aUEC, {self.config.persona.pilot_name}. [MOOD:FOCUSED]"
+            detail = "No matching trade routes found."
+        rcpt = self.store.record_receipt(
+            action_id="trade:query_routes",
+            parameters={"cargo_scu": scu, "budget_auec": budget, "top_routes": routes[:2]},
+            status="CONFIRMED",
+            reason=detail,
+            source=f"{provider_label}_tool",
+        )
+        return rcpt, spoken
+
+    async def _execute_propose_model_switch(
+        self, args: dict[str, Any], provider_label: str
+    ) -> dict[str, Any]:
+        """Search tagged OpenRouter / Player2 catalog and ALWAYS hold at System Confirmation Gate."""
+        query = str(args.get("query") or "faster model").strip()
+        desired_tags = [str(t) for t in (args.get("desired_tags") or []) if t]
+        target_prov = str(args.get("provider") or "openrouter").strip().lower()
+        if target_prov not in {"openrouter", "player2"}:
+            target_prov = "openrouter"
+        reason_note = str(args.get("reason") or f"Matched pilot request '{query}'").strip()
+
+        if target_prov == "player2":
+            p2_models = await self.list_models("player2")
+            q_low = query.lower()
+            chosen = next(
+                (m for m in p2_models if q_low in m["id"].lower() or q_low in m["name"].lower()),
+                p2_models[0],
+            )
+            return self.executor.queue_model_switch_confirmation(
+                provider="player2",
+                model_id=chosen["id"],
+                model_name=chosen["name"],
+                tags=chosen.get("tags") or ["voice-copilot", "tool-calling"],
+                price_label=chosen.get("price_label") or "Player2 Joules",
+                supports_tools=True,
+                reason=reason_note,
+                source=f"{provider_label}_tool",
+            )
+
+        candidates = await self.catalog.search_best_candidates(query=query, desired_tags=desired_tags, limit=3)
+        if not candidates:
+            return self.store.record_receipt(
+                action_id="switch_model:none",
+                parameters={"query": query, "desired_tags": desired_tags},
+                status="FAILED",
+                reason=f"No OpenRouter models matched '{query}'.",
+                source=f"{provider_label}_tool",
+            )
+
+        best = candidates[0]
+        return self.executor.queue_model_switch_confirmation(
+            provider="openrouter",
+            model_id=best["id"],
+            model_name=best["name"],
+            tags=best["tags"],
+            price_label=best["price_label"],
+            supports_tools=bool(best.get("supports_tools", True)),
+            reason=reason_note,
+            source=f"{provider_label}_tool",
+        )
+
+    def _execute_plan_quantum_route(
+        self,
+        args: dict[str, Any],
+        telemetry_snapshot: dict[str, Any],
+        provider_label: str,
+    ) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+        origin = str(args.get("origin") or telemetry_snapshot.get("planet") or "Crusader").strip()
+        dest = str(args.get("destination") or "Bloom").strip()
+        ship_low = (self.config.ship_name or "").lower()
+        default_drive = (
+            "S3"
+            if any(tok in ship_low for tok in ("galaxy", "c2", "hercules", "polaris", "carrack", "caterpillar"))
+            else ("S1" if any(tok in ship_low for tok in ("gladius", "arrow", "hornet", "sabre")) else "S2")
+        )
+        dsize = str(args.get("drive_size") or default_drive).strip().upper()
+        cur_qt = float(telemetry_snapshot.get("quantum_fuel_pct", 64.0))
+
+        plan = plan_quantum_route(origin=origin, destination=dest, drive_size=dsize, quantum_fuel_pct=cur_qt)
+        jump_note = " via Jump Point Gateway" if plan["via_jump_point"] else ""
+        if plan["can_complete_nonstop"]:
+            fuel_note = f"uses {plan['fuel_required_pct']:.0f} percent Quantum fuel ({cur_qt:.0f} percent aboard — clear for nonstop transit)"
+            mood_tag = "FOCUSED"
+        else:
+            fuel_note = str(plan["refuel_warning"])
+            mood_tag = "ALERT"
+
+        spoken = (
+            f"Plotted {plan['origin']} to {plan['destination']}{jump_note}: "
+            f"{plan['total_distance_gm']:.1f} gigameters, ETA {plan['eta_label']} on {plan['drive_size']} drive — {fuel_note}. [MOOD:{mood_tag}]"
+        )
+        detail = f"Quantum route {plan['origin']} -> {plan['destination']} ({plan['total_distance_gm']} Gm, {plan['eta_label']}, {plan['fuel_required_pct']}% QT)."
+        rcpt = self.store.record_receipt(
+            action_id="tactical:quantum_route",
+            parameters=plan,
+            status="CONFIRMED",
+            reason=detail,
+            source=f"{provider_label}_tool",
+        )
+        holo_cmd = {
+            "type": "hologram_command",
+            "action": "plot_route",
+            "target": plan["holo_route"]["to_node"],
+            "system": plan["holo_route"]["system"],
+            "route": plan["holo_route"],
+        }
+        return rcpt, spoken, [holo_cmd]
+
+    def _execute_analyze_mining_rock(
+        self, args: dict[str, Any], provider_label: str
+    ) -> tuple[dict[str, Any], str]:
+        ore = str(args.get("ore_name") or "Quantanium").strip()
+        mass = float(args.get("mass") or 7500.0)
+        res = float(args.get("resistance_pct") if args.get("resistance_pct") is not None else 35.0)
+        instab = float(args.get("instability") if args.get("instability") is not None else 6.0)
+        comp = float(args.get("composition_pct") if args.get("composition_pct") is not None else 28.0)
+        ship_t = str(args.get("ship_type") or ("MOLE" if "mole" in (self.config.ship_name or "").lower() else "Prospector"))
+
+        calc = analyze_mining_rock(
+            ore_name=ore,
+            mass=mass,
+            resistance_pct=res,
+            instability=instab,
+            composition_pct=comp,
+            ship_type=ship_t,
+        )
+        vol_warn = " Start your 15-minute volatility timer the second you scoop!" if calc["volatile_15m"] else ""
+        spoken = (
+            f"A {calc['mass']:.0f}-mass {calc['ore_name']} rock at {calc['resistance_pct']:.0f} percent resistance "
+            f"has {calc['effective_mass_raw']:.0f} effective fracture mass — {calc['recommended_setup']} "
+            f"Estimated yield is {calc['estimated_pure_scu']:.1f} SCU worth around {calc['estimated_payout_auec']:,} aUEC.{vol_warn} [MOOD:FOCUSED]"
+        )
+        rcpt = self.store.record_receipt(
+            action_id="tactical:mining_crack",
+            parameters=calc,
+            status="CONFIRMED",
+            reason=f"{calc['verdict']}: {calc['estimated_pure_scu']} SCU {calc['ore_name']} (~{calc['estimated_payout_auec']:,} aUEC).",
+            source=f"{provider_label}_tool",
+        )
+        return rcpt, spoken
+
+    def _execute_analyze_combat_threat(
+        self, args: dict[str, Any], provider_label: str
+    ) -> tuple[dict[str, Any], str]:
+        enemy = str(args.get("enemy_ship") or "Cutlass Black").strip()
+        own = self.config.ship_name or "RSI Zeus Mk II"
+        adv = analyze_combat_threat(enemy_ship=enemy, own_ship=own)
+        spoken = (
+            f"{adv['enemy_ship']} ({adv['enemy_role']}, {adv['enemy_shields']}): {adv['tactical_callout']} [MOOD:ALERT]"
+        )
+        rcpt = self.store.record_receipt(
+            action_id="tactical:combat_threat",
+            parameters=adv,
+            status="CONFIRMED",
+            reason=f"Matchup {adv['own_ship']} vs {adv['enemy_ship']} -> {adv['verdict']}.",
+            source=f"{provider_label}_tool",
+        )
+        return rcpt, spoken
+
+    def _execute_manage_pilot_logbook(
+        self,
+        args: dict[str, Any],
+        telemetry_snapshot: dict[str, Any],
+        provider_label: str,
+    ) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+        act = str(args.get("action") or "summary").strip().lower()
+        pilot = self.config.persona.pilot_name
+        if act == "add":
+            cat = str(args.get("category") or "note").strip().lower()
+            summ = str(args.get("summary") or "Pilot log entry").strip()
+            delta = int(args.get("auec_delta") or 0)
+            scu = float(args.get("scu") or 0.0)
+            loc = str(args.get("location") or telemetry_snapshot.get("zone") or "").strip()
+            entry = self.store.add_pilot_log_entry(
+                category=cat,
+                summary=summ,
+                auec_delta=delta,
+                scu=scu,
+                location=loc,
+            )
+            ledger = self.store.get_pilot_logbook_summary(limit=5)
+            net_val = ledger["net_auec"]
+            sign_str = "+" if delta >= 0 else ""
+            net_sign = "+" if net_val >= 0 else ""
+            delta_phrase = f" ({sign_str}{delta:,} aUEC)" if delta != 0 else ""
+            spoken = (
+                f"Logged to your pilot ledger, {pilot}: {entry['summary']}{delta_phrase}. "
+                f"Net career balance is {net_sign}{net_val:,} aUEC. [MOOD:CALM]"
+            )
+            rcpt = self.store.record_receipt(
+                action_id="logbook:add",
+                parameters=entry,
+                status="CONFIRMED",
+                reason=f"Logged {cat}: {entry['summary']}{delta_phrase}.",
+                source=f"{provider_label}_tool",
+            )
+            return rcpt, spoken, [{"type": "config_updated"}]
+
+        ledger = self.store.get_pilot_logbook_summary(limit=5)
+        net_val = ledger["net_auec"]
+        net_sign = "+" if net_val >= 0 else ""
+        spoken = (
+            f"Ledger summary, {pilot}: {ledger['total_entries']} entries, net {net_sign}{net_val:,} aUEC "
+            f"({ledger['total_scu']:.0f} SCU moved, {ledger['bounty_count']} bounties, {ledger['death_count']} deaths). [MOOD:CALM]"
+        )
+        rcpt = self.store.record_receipt(
+            action_id="logbook:summary",
+            parameters={"net_auec": net_val, "total_entries": ledger["total_entries"]},
+            status="CONFIRMED",
+            reason=f"Pilot logbook net={net_sign}{net_val:,} aUEC across {ledger['total_entries']} entries.",
+            source=f"{provider_label}_tool",
+        )
+        return rcpt, spoken, []
+
+    def _execute_manage_kos_list(
+        self,
+        args: dict[str, Any],
+        telemetry_snapshot: dict[str, Any],
+        provider_label: str,
+    ) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+        act = str(args.get("action") or "list").strip().lower()
+        handle = str(args.get("handle") or "").strip()
+        pilot = self.config.persona.pilot_name
+
+        if act == "add" and handle:
+            reason = str(args.get("reason") or "Hostile engagement").strip()
+            tlvl = str(args.get("threat_level") or "KOS").strip().upper()
+            lship = str(args.get("last_ship") or "").strip()
+            lzone = str(telemetry_snapshot.get("zone") or "").strip()
+            entry = self.store.upsert_kos_entry(
+                handle=handle,
+                reason=reason,
+                threat_level=tlvl,
+                last_ship=lship,
+                last_zone=lzone,
+                added_by="pilot_voice",
+            )
+            if self._kos_broadcast_hook and tlvl != "FRIENDLY_ESCORT":
+                self._kos_broadcast_hook(entry["handle"])
+            spoken = (
+                f"Locked {entry['handle']} onto your {entry['threat_level']} dossier ({entry['reason']}). "
+                f"If they enter your comms grid or kill feed, I'll sound a Red Alert immediately, {pilot}. [MOOD:ALERT]"
+            )
+            rcpt = self.store.record_receipt(
+                action_id="kos:add",
+                parameters=entry,
+                status="CONFIRMED",
+                reason=f"Added {entry['handle']} [{entry['threat_level']}] to KOS dossier.",
+                source=f"{provider_label}_tool",
+            )
+            return rcpt, spoken, [{"type": "config_updated"}]
+
+        if act == "check" and handle:
+            hit = self.store.check_kos_handle(handle)
+            if hit:
+                spoken = (
+                    f"RED FLAG on {hit['handle']}: marked {hit['threat_level']} ({hit['reason']}), "
+                    f"{hit['sightings_count']} sighting(s), last seen at {hit['last_zone'] or 'unknown'}. [MOOD:ALERT]"
+                )
+            else:
+                spoken = f"No KOS or pirate record on file for {handle}, {pilot}. [MOOD:CALM]"
+            rcpt = self.store.record_receipt(
+                action_id="kos:check",
+                parameters={"handle": handle, "hit": hit},
+                status="CONFIRMED",
+                reason=spoken,
+                source=f"{provider_label}_tool",
+            )
+            return rcpt, spoken, []
+
+        if act == "remove" and handle:
+            removed = self.store.remove_kos_entry(handle)
+            spoken = (
+                f"Cleared {handle} from your KOS dossier, {pilot}. [MOOD:CALM]"
+                if removed
+                else f"{handle} wasn't on your KOS list. [MOOD:CALM]"
+            )
+            rcpt = self.store.record_receipt(
+                action_id="kos:remove",
+                parameters={"handle": handle, "removed": removed},
+                status="CONFIRMED",
+                reason=spoken,
+                source=f"{provider_label}_tool",
+            )
+            return rcpt, spoken, [{"type": "config_updated"}]
+
+        items = self.store.list_kos_dossier(limit=6)
+        if not items:
+            spoken = f"Your KOS threat dossier is currently clean, {pilot}. [MOOD:CALM]"
+        else:
+            top_str = "; ".join(f"{it['handle']} ({it['threat_level']}: {it['reason']})" for it in items[:4])
+            spoken = f"Tracking {len(items)} KOS targets: {top_str}. [MOOD:FOCUSED]"
+        rcpt = self.store.record_receipt(
+            action_id="kos:list",
+            parameters={"count": len(items)},
+            status="CONFIRMED",
+            reason=f"Listed {len(items)} KOS entries.",
+            source=f"{provider_label}_tool",
+        )
+        return rcpt, spoken, []
+
+    def _execute_generate_fixer_contract(
+        self,
+        args: dict[str, Any],
+        telemetry_snapshot: dict[str, Any],
+        fleet_snapshot: list[dict[str, Any]],
+        provider_label: str,
+    ) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+        act = str(args.get("action") or "generate").strip().lower()
+        style = str(args.get("style") or "auto").strip().lower()
+        aboard = self._crew_provider() if self._crew_provider else []
+        relayed_peers = [a for a in fleet_snapshot if a.get("relay_source") not in (None, "", "simulated", "simulator")]
+        crew_cnt = 1 + len(set(aboard) | {str(a.get("callsign")) for a in relayed_peers})
+
+        if act == "clear":
+            self.fixer.clear()
+            rcpt = self.store.record_receipt("fixer:clear", {}, "CONFIRMED", "Cleared active Fixer operation.", f"{provider_label}_tool")
+            return rcpt, "Fixer sandbox contract cleared. [MOOD:CALM]", [{"type": "config_updated"}]
+
+        if act == "advance":
+            st = self.fixer.advance_stage_manual()
+            op = st.get("op")
+            if not op:
+                spoken = "No active Fixer contract to advance — ask me to spin up a new op! [MOOD:CURIOUS]"
+            elif op["status"] == "COMPLETED":
+                spoken = f"Outstanding work! {op['title']} completed across all stages! [MOOD:HAPPY]"
+            else:
+                cur_lbl = op["stages"][op["current_stage_idx"]]["label"]
+                spoken = f"Stage checked off! Next objective: {cur_lbl} [MOOD:FOCUSED]"
+            rcpt = self.store.record_receipt("fixer:advance", st, "CONFIRMED", spoken, f"{provider_label}_tool")
+            return rcpt, spoken, [{"type": "config_updated"}]
+
+        if act == "status":
+            st = self.fixer.status_dict()
+            op = st.get("op")
+            if not op:
+                spoken = "No Fixer operation active right now. Say 'give us a Fixer op' anytime CIG's contracts bug out! [MOOD:CALM]"
+            else:
+                idx = min(int(op["current_stage_idx"]), len(op["stages"]) - 1)
+                spoken = f"Active op: {op['title']} ({op['remaining_formatted']} left) — {op['stages'][idx]['label']} [MOOD:FOCUSED]"
+            rcpt = self.store.record_receipt("fixer:status", st, "CONFIRMED", spoken, f"{provider_label}_tool")
+            return rcpt, spoken, []
+
+        st = self.fixer.generate_op(
+            style=style,
+            ship_name=self.config.ship_name or "RSI Galaxy",
+            current_planet=str(telemetry_snapshot.get("planet") or "Crusader"),
+            crew_count=crew_cnt,
+        )
+        op = st["op"]
+        first_stage = op["stages"][0]["label"]
+        spoken = (
+            f"Got a live Fixer op for you: {op['title']}. {op['brief']} "
+            f"{first_stage} Plotting vector on your 3D Holo-Map now! [MOOD:HAPPY]"
+        )
+        holo_cmd = {
+            "type": "hologram_command",
+            "action": "plot_route",
+            "target": op["holo_route"]["to_node"],
+            "system": op["holo_route"]["system"],
+            "route": op["holo_route"],
+        }
+        rcpt = self.store.record_receipt("fixer:generate", op, "CONFIRMED", f"Generated {op['title']}.", f"{provider_label}_tool")
+        return rcpt, spoken, [holo_cmd, {"type": "config_updated"}]
+
+    def _execute_split_crew_payout(
+        self,
+        args: dict[str, Any],
+        fleet_snapshot: list[dict[str, Any]],
+        provider_label: str,
+    ) -> tuple[dict[str, Any], str]:
+        gross = int(args.get("gross_revenue_auec") or 0)
+        cost = int(args.get("upfront_cost_auec") or 0)
+        bonus = float(args.get("captain_hull_bonus_pct") or 0.0)
+        raw_handles = args.get("crew_handles")
+        if isinstance(raw_handles, str):
+            explicit_crew = [s.strip() for s in raw_handles.split(",") if s.strip()]
+        elif isinstance(raw_handles, list):
+            explicit_crew = [str(x).strip() for x in raw_handles if str(x).strip()]
+        else:
+            explicit_crew = []
+        if not explicit_crew:
+            aboard = self._crew_provider() if self._crew_provider else []
+            lobby_peers = [
+                str(a.get("callsign"))
+                for a in fleet_snapshot
+                if a.get("relay_source") not in (None, "", "simulated", "simulator")
+            ]
+            explicit_crew = aboard + lobby_peers
+
+        res = calculate_crew_payout_split(
+            gross_revenue_auec=gross,
+            upfront_cost_auec=cost,
+            crew_handles=explicit_crew,
+            captain_handle=self.config.pilot_callsign or self.config.persona.pilot_name,
+            captain_hull_bonus_pct=bonus,
+        )
+        if not res["profitable"]:
+            spoken = f"{res['note']} [MOOD:FOCUSED]"
+        elif not res["transfers"]:
+            spoken = (
+                f"Solo run net profit is {res['net_profit_auec']:,} aUEC after reimbursing {cost:,} aUEC capital — "
+                "all yours, no crew transfers needed! [MOOD:HAPPY]"
+            )
+        else:
+            wires = ", ".join(
+                f"send {t['motrader_send_amount_auec']:,} aUEC to {t['handle']} (+{t['motrader_fee_auec']:,} tax)"
+                for t in res["transfers"]
+            )
+            spoken = (
+                f"Net profit is {res['net_profit_auec']:,} aUEC across {res['crew_count']} crew after reimbursing your "
+                f"{cost:,} aUEC outlay. In Mo.Trader: {wires}. You retain {res['captain_keeps_total_auec']:,} aUEC total. [MOOD:FOCUSED]"
+            )
+        rcpt = self.store.record_receipt("crew:payout_split", res, "CONFIRMED", spoken, f"{provider_label}_tool")
+        return rcpt, spoken
+
+    def _execute_manage_asop_and_klescher(
+        self, args: dict[str, Any], provider_label: str
+    ) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+        mode = str(args.get("mode") or "start_asop_claim").strip().lower()
+        if mode == "klescher_parole":
+            hrs = float(args.get("sentence_hours") or 0.0)
+            mins = float(args.get("sentence_minutes") or 30.0)
+            merits = int(args.get("current_merits") or 0)
+            par = calculate_klescher_parole(sentence_hours=hrs, sentence_minutes=mins, current_merits=merits)
+            spoken = (
+                f"Klescher parole math for {par['remaining_sentence_label']} ({par['merits_needed']:,} merits needed): "
+                f"{par['recommended_strategy']} [MOOD:FOCUSED]"
+            )
+            rcpt = self.store.record_receipt("klescher:parole", par, "CONFIRMED", spoken, f"{provider_label}_tool")
+            return rcpt, spoken, []
+
+        ship_q = str(args.get("ship_name") or self.config.ship_name or "RSI Galaxy").strip()
+        exp = bool(args.get("expedited"))
+        claim = self.timers.start_asop_claim(ship_name=ship_q, expedited=exp)
+        exp_txt = f"expedited ({claim['expedite_fee_auec']:,} aUEC)" if exp else "standard"
+        spoken = (
+            f"Started {exp_txt} ASOP claim timer for {claim['ship_name']}: {claim['formatted']} until pad delivery. "
+            "I'll call you the second she's on the hangar lift! [MOOD:CALM]"
+        )
+        rcpt = self.store.record_receipt("timers:asop_claim", claim, "CONFIRMED", spoken, f"{provider_label}_tool")
+        return rcpt, spoken, [{"type": "config_updated"}]
+
+    def _execute_quantum_bridge_entertainment(
+        self, args: dict[str, Any], provider_label: str
+    ) -> tuple[dict[str, Any], str]:
+        mode = str(args.get("mode") or "trivia").strip().lower()
+        guess = str(args.get("guess") or "")
+        seg = self.radio.next_segment(mode=mode, guess=guess)
+        mood = "PLAYFUL" if seg["mode"] in {"trivia", "graded"} else "CURIOUS"
+        spoken = f"{seg['spoken']} [MOOD:{mood}]"
+        rcpt = self.store.record_receipt(f"radio:{seg['mode']}", seg, "CONFIRMED", seg["spoken"][:120], f"{provider_label}_tool")
+        return rcpt, spoken
 
     async def _demo_respond(
         self,
@@ -1450,9 +2664,61 @@ class LLMRouter:
                 "saved_memories": [],
             }
 
+        # Offline / Fallback deterministic handlers for Macros, Fixer, Crew Split, KOS, Klescher & Trivia
+        if any(kw in low for kw in ["red alert", "battle stations", "evade torpedo", "prepare for dust", "landing config", "mining rig"]):
+            m_res = execute_cockpit_macro(low, self.executor, source="demo_macro")
+            return {
+                "reply": m_res["spoken"],
+                "provider_used": "demo",
+                "mood": m_res["mood"],
+                "receipts": m_res["receipts"],
+                "saved_memories": [],
+            }
+
+        if "fixer" in low or ("mission" in low and "bug" in low) or ("contract" in low and "bug" in low):
+            rcpt, fix_spoken, fix_cmds = self._execute_generate_fixer_contract(
+                {"action": "generate", "style": "smuggling" if "smuggl" in low else "auto"},
+                telemetry_snapshot,
+                fleet_snapshot,
+                "demo",
+            )
+            clean_fix, fix_mood = self._extract_and_infer_mood(fix_spoken, text, telemetry_snapshot, [rcpt])
+            return {
+                "reply": clean_fix,
+                "provider_used": "demo",
+                "mood": fix_mood,
+                "receipts": [rcpt],
+                "saved_memories": [],
+                "ui_commands": fix_cmds,
+            }
+
+        if "split" in low and "auec" in low:
+            nums = [int(n.replace(",", "")) for n in re.findall(r"\b\d[\d,]{3,}\b", text)]
+            gross_n = nums[0] if nums else 500_000
+            cost_n = nums[1] if len(nums) > 1 else 0
+            rcpt, sp_spoken = self._execute_split_crew_payout(
+                {"gross_revenue_auec": gross_n, "upfront_cost_auec": cost_n},
+                fleet_snapshot,
+                "demo",
+            )
+            clean_sp, sp_mood = self._extract_and_infer_mood(sp_spoken, text, telemetry_snapshot, [rcpt])
+            return {"reply": clean_sp, "provider_used": "demo", "mood": sp_mood, "receipts": [rcpt], "saved_memories": []}
+
         action_triggers: list[tuple[list[str], str]] = [
             (["self destruct", "self-destruct", "blow up the ship"], "self_destruct"),
             (["eject", "bail out"], "eject"),
+            (["power to shield", "focus shield", "shields max"], "power_focus_shields"),
+            (["power to weapon", "focus weapon", "weapons max"], "power_focus_weapons"),
+            (["power to thrust", "power to engine", "focus engine", "boost power"], "power_focus_thrusters"),
+            (["reset power", "balance power"], "power_reset_focus"),
+            (["decoy", "flare", "pop chaff", "countermeasure"], "launch_decoy"),
+            (["launch noise", "pop noise", "deploy noise", "break lock"], "launch_noise"),
+            (["equalize shield", "rebalance shield", "balance shield"], "equalize_shields"),
+            (["target hostile", "nearest hostile", "lock attacker"], "target_nearest_hostile"),
+            (["gimbal"], "cycle_gimbal_mode"),
+            (["cruise control"], "toggle_cruise_control"),
+            (["mining mode", "salvage mode"], "toggle_mining_mode"),
+            (["radar ping", "scanner ping", "ping radar"], "radar_ping"),
             (["landing gear", "gear down", "gear up", "drop gear", "retract gear"], "toggle_landing_gear"),
             (["nav mode", "navigation mode", "switch to nav"], "set_master_mode_nav"),
             (["scm", "combat mode", "switch to scm", "shields up"], "set_master_mode_scm"),
@@ -1460,7 +2726,7 @@ class LLMRouter:
             (["vtol"], "toggle_vtol"),
             (["door", "ramp", "hatch", "bay"], "toggle_doors"),
             (["request landing", "call atc", "docking clearance"], "request_landing"),
-            (["quantum", "spool", "jump drive"], "spool_quantum"),
+            (["spool quantum", "jump drive"], "spool_quantum"),
         ]
 
         matched_actions = [aid for kws, aid in action_triggers if any(kw in low for kw in kws)]

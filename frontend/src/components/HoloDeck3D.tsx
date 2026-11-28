@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { Crosshair, Minus, Plus, RotateCcw } from "lucide-react";
-import { AllyShipState, ShipTelemetry } from "../types";
+import { Crosshair, Minus, Navigation, Plus, RotateCcw, Skull, X } from "lucide-react";
+import { AllyShipState, DeathMarker, HoloRouteDescriptor, ShipTelemetry } from "../types";
+
+export type StarSystemKey = "Stanton" | "Pyro" | "Nyx";
 
 export interface HologramCommand {
   id: number;
@@ -11,13 +13,18 @@ export interface HologramCommand {
     | "focus_self"
     | "focus_ally"
     | "focus_planet"
+    | "switch_system"
+    | "focus_corpse"
+    | "plot_route"
     | "zoom_in"
     | "zoom_out"
     | "reset_view"
     | "set_view_mode";
   target?: string;
+  system?: string;
   steps?: number;
   view_mode?: "fleet" | "ship";
+  route?: HoloRouteDescriptor;
 }
 
 interface HoloDeck3DProps {
@@ -27,6 +34,8 @@ interface HoloDeck3DProps {
   onSelectAlly: (ally: AllyShipState) => void;
   shipName?: string;
   holoCommand?: HologramCommand | null;
+  lastDeath?: DeathMarker | null;
+  localShard?: string;
 }
 
 interface MoonDef {
@@ -41,73 +50,261 @@ interface MoonDef {
 
 interface PlanetDef {
   name: string;
+  subtitle?: string;
   orbit: number;
   angle: number;
   size: number;
   primary: number;
   rim: number;
   gasBands?: boolean;
+  asteroidBelt?: boolean;
+  isJumpGate?: boolean;
   moons: MoonDef[];
 }
 
-// Star Citizen — Stanton System Celestial Catalog (Planets + Authentic Moons)
-const STANTON_PLANETS: PlanetDef[] = [
-  {
-    name: "Hurston",
-    orbit: 5.4,
-    angle: 0.45,
-    size: 0.62,
-    primary: 0xb45309,
-    rim: 0xfbbf24,
-    moons: [
-      { name: "Arial", orbit: 1.15, angle: 0.5, speed: 0.32, size: 0.12, color: 0xf59e0b },
-      { name: "Aberdeen", orbit: 1.52, angle: 2.1, speed: 0.24, size: 0.14, color: 0xd97706 },
-      { name: "Magda", orbit: 1.9, angle: 3.9, speed: 0.19, size: 0.12, color: 0x38bdf8 },
-      { name: "Ita", orbit: 2.26, angle: 5.4, speed: 0.15, size: 0.13, color: 0x5eead4 },
-    ],
-  },
-  {
-    name: "Crusader",
-    orbit: 9.4,
-    angle: 2.15,
-    size: 0.96,
-    primary: 0x0d9488,
-    rim: 0x5eead4,
-    gasBands: true,
-    moons: [
-      { name: "Cellin", orbit: 1.55, angle: 0.8, speed: 0.28, size: 0.14, color: 0x99f6e4 },
-      { name: "Daymar", orbit: 2.02, angle: 2.7, speed: 0.21, size: 0.16, color: 0xfcd34d },
-      { name: "Yela", orbit: 2.55, angle: 4.9, speed: 0.16, size: 0.15, color: 0x67e8f9, ring: true },
-    ],
-  },
-  {
-    name: "ArcCorp",
-    orbit: 13.6,
-    angle: 4.0,
-    size: 0.68,
-    primary: 0xbe123c,
-    rim: 0xfb7185,
-    moons: [
-      { name: "Lyria", orbit: 1.25, angle: 1.4, speed: 0.26, size: 0.13, color: 0x7dd3fc },
-      { name: "Wala", orbit: 1.72, angle: 4.2, speed: 0.19, size: 0.14, color: 0x5eead4 },
-    ],
-  },
-  {
-    name: "MicroTech",
-    orbit: 18.0,
-    angle: 5.42,
-    size: 0.76,
-    primary: 0x0284c7,
-    rim: 0xa5f3fc,
-    moons: [
-      { name: "Calliope", orbit: 1.32, angle: 0.3, speed: 0.25, size: 0.13, color: 0xbae6fd },
-      { name: "Clio", orbit: 1.78, angle: 2.5, speed: 0.19, size: 0.14, color: 0x67e8f9 },
-      { name: "Euterpe", orbit: 2.22, angle: 4.7, speed: 0.15, size: 0.12, color: 0xcffafe },
-    ],
-  },
-];
+interface StarSystemDef {
+  key: StarSystemKey;
+  starName: string;
+  spectral: string;
+  starPrimary: number;
+  starRim: number;
+  starSize: number;
+  bodies: PlanetDef[];
+}
 
-// Futuristic Holographic Fresnel Shell Shader (shares visual DNA with the AETHER Orb)
+// Multi-System Star Citizen 4.x Celestial & Jump Point Catalog (Stanton + Pyro + Nyx)
+const STAR_SYSTEMS: Record<StarSystemKey, StarSystemDef> = {
+  Stanton: {
+    key: "Stanton",
+    starName: "STANTON",
+    spectral: "G2V MAIN SEQ",
+    starPrimary: 0xf59e0b,
+    starRim: 0xfef08a,
+    starSize: 1.18,
+    bodies: [
+      {
+        name: "Hurston",
+        subtitle: "LORVILLE · 4 MOONS",
+        orbit: 5.4,
+        angle: 0.45,
+        size: 0.62,
+        primary: 0xb45309,
+        rim: 0xfbbf24,
+        moons: [
+          { name: "Arial", orbit: 1.15, angle: 0.5, speed: 0.32, size: 0.12, color: 0xf59e0b },
+          { name: "Aberdeen", orbit: 1.52, angle: 2.1, speed: 0.24, size: 0.14, color: 0xd97706 },
+          { name: "Magda", orbit: 1.9, angle: 3.9, speed: 0.19, size: 0.12, color: 0x38bdf8 },
+          { name: "Ita", orbit: 2.26, angle: 5.4, speed: 0.15, size: 0.13, color: 0x5eead4 },
+        ],
+      },
+      {
+        name: "Crusader",
+        subtitle: "ORISON · 3 MOONS",
+        orbit: 9.4,
+        angle: 2.15,
+        size: 0.96,
+        primary: 0x0d9488,
+        rim: 0x5eead4,
+        gasBands: true,
+        moons: [
+          { name: "Cellin", orbit: 1.55, angle: 0.8, speed: 0.28, size: 0.14, color: 0x99f6e4 },
+          { name: "Daymar", orbit: 2.02, angle: 2.7, speed: 0.21, size: 0.16, color: 0xfcd34d },
+          { name: "Yela", orbit: 2.55, angle: 4.9, speed: 0.16, size: 0.15, color: 0x67e8f9, ring: true },
+        ],
+      },
+      {
+        name: "ArcCorp",
+        subtitle: "AREA18 · 2 MOONS",
+        orbit: 13.6,
+        angle: 4.0,
+        size: 0.68,
+        primary: 0xbe123c,
+        rim: 0xfb7185,
+        moons: [
+          { name: "Lyria", orbit: 1.25, angle: 1.4, speed: 0.26, size: 0.13, color: 0x7dd3fc },
+          { name: "Wala", orbit: 1.72, angle: 4.2, speed: 0.19, size: 0.14, color: 0x5eead4 },
+        ],
+      },
+      {
+        name: "MicroTech",
+        subtitle: "NEW BABBAGE · 3 MOONS",
+        orbit: 18.0,
+        angle: 5.42,
+        size: 0.76,
+        primary: 0x0284c7,
+        rim: 0xa5f3fc,
+        moons: [
+          { name: "Calliope", orbit: 1.32, angle: 0.3, speed: 0.25, size: 0.13, color: 0xbae6fd },
+          { name: "Clio", orbit: 1.78, angle: 2.5, speed: 0.19, size: 0.14, color: 0x67e8f9 },
+          { name: "Euterpe", orbit: 2.22, angle: 4.7, speed: 0.15, size: 0.12, color: 0xcffafe },
+        ],
+      },
+      {
+        name: "Pyro Gateway",
+        subtitle: "JUMP POINT -> PYRO",
+        orbit: 21.2,
+        angle: -0.78,
+        size: 0.55,
+        primary: 0x9333ea,
+        rim: 0xe9d5ff,
+        isJumpGate: true,
+        moons: [],
+      },
+    ],
+  },
+  Pyro: {
+    key: "Pyro",
+    starName: "PYRO",
+    spectral: "M-TYPE FLARE DWARF",
+    starPrimary: 0xdc2626,
+    starRim: 0xfdba74,
+    starSize: 1.34,
+    bodies: [
+      {
+        name: "Pyro I",
+        subtitle: "SCORCHED CORE",
+        orbit: 4.5,
+        angle: 0.45,
+        size: 0.48,
+        primary: 0x991b1b,
+        rim: 0xf97316,
+        moons: [],
+      },
+      {
+        name: "Monox",
+        subtitle: "CHECKMATE STATION",
+        orbit: 7.6,
+        angle: 1.55,
+        size: 0.58,
+        primary: 0xb45309,
+        rim: 0xfde68a,
+        moons: [],
+      },
+      {
+        name: "Bloom",
+        subtitle: "ORBITUARY · PYRO III",
+        orbit: 11.0,
+        angle: -0.58,
+        size: 0.72,
+        primary: 0x0f766e,
+        rim: 0x6ee7b7,
+        moons: [],
+      },
+      {
+        name: "Stanton Gateway",
+        subtitle: "JUMP POINT -> STANTON",
+        orbit: 13.8,
+        angle: 2.48,
+        size: 0.55,
+        primary: 0x9333ea,
+        rim: 0xe9d5ff,
+        isJumpGate: true,
+        moons: [],
+      },
+      {
+        name: "Pyro V",
+        subtitle: "GAS GIANT · 6 MOONS",
+        orbit: 16.4,
+        angle: 3.92,
+        size: 1.04,
+        primary: 0x15803d,
+        rim: 0xbef264,
+        gasBands: true,
+        moons: [
+          { name: "Pyro IV", orbit: 2.75, angle: 0.2, speed: 0.14, size: 0.2, color: 0xfbbf24 },
+          { name: "Ignis", orbit: 1.45, angle: 1.1, speed: 0.31, size: 0.12, color: 0xfb923c },
+          { name: "Vatra", orbit: 1.72, angle: 2.2, speed: 0.26, size: 0.13, color: 0x38bdf8 },
+          { name: "Adir", orbit: 1.98, angle: 3.4, speed: 0.22, size: 0.12, color: 0xa7f3d0 },
+          { name: "Fairo", orbit: 2.22, angle: 4.5, speed: 0.18, size: 0.13, color: 0xfca5a5 },
+          { name: "Fuego", orbit: 2.46, angle: 5.5, speed: 0.16, size: 0.12, color: 0xfdba74 },
+        ],
+      },
+      {
+        name: "Terminus",
+        subtitle: "RUIN STATION · PYRO VI",
+        orbit: 20.6,
+        angle: -1.24,
+        size: 0.66,
+        primary: 0x334155,
+        rim: 0xf87171,
+        moons: [],
+      },
+      {
+        name: "Nyx Gateway",
+        subtitle: "JUMP POINT -> NYX",
+        orbit: 22.2,
+        angle: 2.02,
+        size: 0.52,
+        primary: 0x7e22ce,
+        rim: 0xd8b4fe,
+        isJumpGate: true,
+        moons: [],
+      },
+    ],
+  },
+  Nyx: {
+    key: "Nyx",
+    starName: "NYX",
+    spectral: "F-TYPE WHITE STAR",
+    starPrimary: 0x0284c7,
+    starRim: 0xe0f2fe,
+    starSize: 1.14,
+    bodies: [
+      {
+        name: "Glaciem Ring",
+        subtitle: "DENSE MINING BELT",
+        orbit: 9.2,
+        angle: -0.45,
+        size: 0.44,
+        primary: 0x0891b2,
+        rim: 0x67e8f9,
+        asteroidBelt: true,
+        moons: [],
+      },
+      {
+        name: "Pyro Gateway",
+        subtitle: "JUMP POINT -> PYRO",
+        orbit: 12.6,
+        angle: 2.38,
+        size: 0.52,
+        primary: 0x9333ea,
+        rim: 0xe9d5ff,
+        isJumpGate: true,
+        moons: [],
+      },
+      {
+        name: "Delamar",
+        subtitle: "LEVSKI FREEPORT",
+        orbit: 15.8,
+        angle: -1.12,
+        size: 0.56,
+        primary: 0x475569,
+        rim: 0xbae6fd,
+        moons: [],
+      },
+    ],
+  },
+};
+
+function inferSystemForPlanet(rawName: string): StarSystemKey | null {
+  const low = (rawName || "").trim().toLowerCase();
+  if (!low) return null;
+  if (low === "stanton") return "Stanton";
+  if (low === "pyro" || low.includes("checkmate") || low.includes("orbituary") || low.includes("ruin")) return "Pyro";
+  if (low === "nyx" || low.includes("levski") || low.includes("delamar") || low.includes("glaciem")) return "Nyx";
+  for (const sysKey of ["Stanton", "Pyro", "Nyx"] as StarSystemKey[]) {
+    for (const b of STAR_SYSTEMS[sysKey].bodies) {
+      if (b.name.toLowerCase() === low || low.includes(b.name.toLowerCase())) {
+        return sysKey;
+      }
+      if (b.moons.some((m) => m.name.toLowerCase() === low || low.includes(m.name.toLowerCase()))) {
+        return sysKey;
+      }
+    }
+  }
+  return null;
+}
+
 const HOLO_PLANET_VERT = /* glsl */ `
 varying vec3 vNormalView;
 varying vec3 vViewDir;
@@ -138,7 +335,6 @@ void main() {
   float fresnel = pow(1.0 - ndv, 2.35);
   float innerGlow = pow(1.0 - ndv, 1.25) * 0.28;
 
-  // Fine horizontal holographic scan bands + subtle pole-to-pole sweep pulse
   float latScan = sin(vLocalPos.y * 34.0 - uTime * 1.4) * 0.5 + 0.5;
   float bandWave = uBands > 0.5 ? (sin(vLocalPos.y * 12.0 + sin(vLocalPos.x * 4.0 + uTime * 0.4)) * 0.5 + 0.5) : 0.0;
   float sweep = smoothstep(0.92, 1.0, sin(vLocalPos.y * 2.2 - uTime * 0.95));
@@ -151,7 +347,6 @@ void main() {
 }
 `;
 
-// Build a dotted latitude/longitude holographic point sphere (signature AETHER orb lattice)
 function createDottedGlobe(radius: number, colorHex: number, latRings: number, dotSize: number, opacity: number): THREE.Points {
   const pts: number[] = [];
   for (let li = 1; li < latRings; li++) {
@@ -177,7 +372,6 @@ function createDottedGlobe(radius: number, colorHex: number, latRings: number, d
   return new THREE.Points(geo, mat);
 }
 
-// Build a smooth glowing circle line in XZ plane
 function createOrbitLine(radius: number, colorHex: number, opacity: number, segments = 128): THREE.LineLoop {
   const pts: number[] = [];
   for (let i = 0; i < segments; i++) {
@@ -200,17 +394,12 @@ interface ProjectedLabel {
   id: string;
   text: string;
   sub?: string;
-  kind: "star" | "planet" | "moon" | "self" | "ally" | "alert";
+  kind: "star" | "planet" | "moon" | "self" | "ally" | "alert" | "gate" | "corpse";
   x: number;
   y: number;
   visible: boolean;
 }
 
-/**
- * Full-Viewport Futuristic Star Citizen 3D Holographic Command & Control (C2) Deck.
- * Shares AETHER's bioluminescent GLSL Fresnel & dotted-globe aesthetic with full
- * voice-controlled camera focus (own ship grid, connected friends, Stanton planets/moons) & progressive zoom.
- */
 export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   ship,
   fleet,
@@ -218,18 +407,21 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   onSelectAlly,
   shipName,
   holoCommand,
+  lastDeath,
+  localShard,
 }) => {
   const [viewMode, setViewMode] = useState<"fleet" | "ship">("fleet");
+  const [activeSystem, setActiveSystem] = useState<StarSystemKey>(() => inferSystemForPlanet(ship.planet) || "Stanton");
+  const [activeRoute, setActiveRoute] = useState<HoloRouteDescriptor | null>(null);
   const [focusLabel, setFocusLabel] = useState<string>("STANTON SYSTEM OVERVIEW");
   const [zoomBand, setZoomBand] = useState<string>("SYSTEM");
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
 
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const dataRef = useRef({ ship, fleet, viewMode, selectedAlly, shipName });
+  const dataRef = useRef({ ship, fleet, viewMode, selectedAlly, shipName, activeSystem, activeRoute, lastDeath });
 
-  // Camera Director state shared between React commands, mouse drag/wheel, and Three.js rAF loop
   const camCtrlRef = useRef({
-    focusMode: "system" as "system" | "self" | "ally" | "planet" | "moon",
+    focusMode: "system" as "system" | "self" | "ally" | "planet" | "moon" | "corpse",
     focusKey: "Stanton",
     desiredDist: 25.0,
     currentDist: 25.0,
@@ -244,10 +436,10 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   });
 
   useEffect(() => {
-    dataRef.current = { ship, fleet, viewMode, selectedAlly, shipName };
-  }, [ship, fleet, viewMode, selectedAlly, shipName]);
+    dataRef.current = { ship, fleet, viewMode, selectedAlly, shipName, activeSystem, activeRoute, lastDeath };
+  }, [ship, fleet, viewMode, selectedAlly, shipName, activeSystem, activeRoute, lastDeath]);
 
-  // Execute voice/LLM Hologram Director commands smoothly
+  // Execute voice/LLM & UI Hologram Director commands smoothly across Stanton, Pyro, and Nyx
   useEffect(() => {
     if (!holoCommand) return;
     const ctrl = camCtrlRef.current;
@@ -255,7 +447,50 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
 
     if (holoCommand.action === "set_view_mode") {
       setViewMode(holoCommand.view_mode === "ship" ? "ship" : "fleet");
-      setFocusLabel(holoCommand.view_mode === "ship" ? "OWN SHIP TACTICAL WIREFRAME" : "STANTON SYSTEM OVERVIEW");
+      setFocusLabel(
+        holoCommand.view_mode === "ship" ? "OWN SHIP TACTICAL WIREFRAME" : `${dataRef.current.activeSystem.toUpperCase()} SYSTEM OVERVIEW`
+      );
+      return;
+    }
+
+    if (holoCommand.action === "switch_system") {
+      const nextSys = inferSystemForPlanet(holoCommand.target || holoCommand.system || "Stanton") || "Stanton";
+      setViewMode("fleet");
+      setActiveSystem(nextSys);
+      ctrl.focusMode = "system";
+      ctrl.focusKey = nextSys;
+      ctrl.desiredDist = 25.5;
+      ctrl.desiredPitch = 0.56;
+      setFocusLabel(`${nextSys.toUpperCase()} SYSTEM OVERVIEW`);
+      return;
+    }
+
+    if (holoCommand.action === "plot_route" && holoCommand.route) {
+      const rt = holoCommand.route;
+      const rtSys = (inferSystemForPlanet(rt.system) || "Stanton") as StarSystemKey;
+      setViewMode("fleet");
+      setActiveSystem(rtSys);
+      setActiveRoute(rt);
+      ctrl.focusMode = "system";
+      ctrl.focusKey = rtSys;
+      ctrl.desiredDist = 24.5;
+      ctrl.desiredPitch = 0.6;
+      setFocusLabel(`QUANTUM VECTOR · ${rt.from_node.toUpperCase()} -> ${rt.to_node.toUpperCase()} (${rt.distance_gm} GM)`);
+      return;
+    }
+
+    if (holoCommand.action === "focus_corpse") {
+      const dm = dataRef.current.lastDeath;
+      if (dm) {
+        const dSys = inferSystemForPlanet(dm.planet) || "Stanton";
+        setViewMode("fleet");
+        setActiveSystem(dSys);
+        ctrl.focusMode = "corpse";
+        ctrl.focusKey = dm.planet;
+        ctrl.desiredDist = 5.4;
+        ctrl.desiredPitch = 0.58;
+        setFocusLabel(`CORPSE BEACON · ${dm.zone.toUpperCase()}`);
+      }
       return;
     }
 
@@ -270,8 +505,8 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       ctrl.desiredDist = Math.min(38.0, ctrl.desiredDist * Math.pow(1.68, steps));
       if (ctrl.desiredDist >= 22.0 && ctrl.focusMode !== "system") {
         ctrl.focusMode = "system";
-        ctrl.focusKey = "Stanton";
-        setFocusLabel("STANTON SYSTEM OVERVIEW");
+        ctrl.focusKey = dataRef.current.activeSystem;
+        setFocusLabel(`${dataRef.current.activeSystem.toUpperCase()} SYSTEM OVERVIEW`);
       }
       return;
     }
@@ -279,15 +514,17 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     if (holoCommand.action === "reset_view") {
       setViewMode("fleet");
       ctrl.focusMode = "system";
-      ctrl.focusKey = "Stanton";
+      ctrl.focusKey = dataRef.current.activeSystem;
       ctrl.desiredDist = 25.0;
       ctrl.desiredPitch = 0.56;
-      setFocusLabel("STANTON SYSTEM OVERVIEW");
+      setFocusLabel(`${dataRef.current.activeSystem.toUpperCase()} SYSTEM OVERVIEW`);
       return;
     }
 
     if (holoCommand.action === "focus_self") {
+      const ownSys = inferSystemForPlanet(dataRef.current.ship.planet) || "Stanton";
       setViewMode("fleet");
+      setActiveSystem(ownSys);
       ctrl.focusMode = "self";
       ctrl.focusKey = "SELF";
       ctrl.desiredDist = 4.2;
@@ -310,6 +547,8 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         all[0];
 
       if (found) {
+        const allySys = inferSystemForPlanet(found.planet) || "Stanton";
+        setActiveSystem(allySys);
         onSelectAlly(found);
         ctrl.focusMode = "ally";
         ctrl.focusKey = found.callsign;
@@ -322,25 +561,51 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
 
     if (holoCommand.action === "focus_planet") {
       setViewMode("fleet");
-      const rawT = (holoCommand.target || "Crusader").trim().toLowerCase();
-      if (rawT === "stanton" || rawT === "star" || rawT === "system") {
+      const rawT = (holoCommand.target || "Crusader").trim();
+      const lowT = rawT.toLowerCase();
+      if (lowT === "stanton" || lowT === "pyro" || lowT === "nyx") {
+        const sysName = (lowT.charAt(0).toUpperCase() + lowT.slice(1)) as StarSystemKey;
+        setActiveSystem(sysName);
         ctrl.focusMode = "system";
-        ctrl.focusKey = "Stanton";
-        ctrl.desiredDist = 24.0;
-        setFocusLabel("STANTON SYSTEM OVERVIEW");
+        ctrl.focusKey = sysName;
+        ctrl.desiredDist = 24.5;
+        setFocusLabel(`${sysName.toUpperCase()} SYSTEM OVERVIEW`);
         return;
       }
-      const pMatch = STANTON_PLANETS.find((p) => p.name.toLowerCase() === rawT || rawT.includes(p.name.toLowerCase()));
+
+      const aliasMap: Record<string, string> = {
+        checkmate: "Monox",
+        "checkmate station": "Monox",
+        orbituary: "Bloom",
+        "ruin station": "Terminus",
+        ruin: "Terminus",
+        levski: "Delamar",
+        orison: "Crusader",
+        lorville: "Hurston",
+        area18: "ArcCorp",
+        "new babbage": "MicroTech",
+      };
+      const canonical = aliasMap[lowT] || rawT;
+      const targetSys = inferSystemForPlanet(canonical) || dataRef.current.activeSystem;
+      setActiveSystem(targetSys);
+      const sysDef = STAR_SYSTEMS[targetSys];
+
+      const pMatch = sysDef.bodies.find(
+        (p) => p.name.toLowerCase() === canonical.toLowerCase() || canonical.toLowerCase().includes(p.name.toLowerCase())
+      );
       if (pMatch) {
         ctrl.focusMode = "planet";
         ctrl.focusKey = pMatch.name;
         ctrl.desiredDist = 6.2;
         ctrl.desiredPitch = 0.52;
-        setFocusLabel(`PLANET ORBIT · ${pMatch.name.toUpperCase()}`);
+        setFocusLabel(`${pMatch.isJumpGate ? "JUMP GATEWAY" : "ORBIT"} · ${pMatch.name.toUpperCase()} (${targetSys.toUpperCase()})`);
         return;
       }
-      for (const p of STANTON_PLANETS) {
-        const mMatch = p.moons.find((m) => m.name.toLowerCase() === rawT || rawT.includes(m.name.toLowerCase()));
+
+      for (const p of sysDef.bodies) {
+        const mMatch = p.moons.find(
+          (m) => m.name.toLowerCase() === canonical.toLowerCase() || canonical.toLowerCase().includes(m.name.toLowerCase())
+        );
         if (mMatch) {
           ctrl.focusMode = "moon";
           ctrl.focusKey = mMatch.name;
@@ -353,19 +618,31 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     }
   }, [holoCommand]);
 
-  // Quick helper actions for manual UI controls
+  const switchSystemManual = (sys: StarSystemKey) => {
+    setViewMode("fleet");
+    setActiveSystem(sys);
+    const ctrl = camCtrlRef.current;
+    ctrl.focusMode = "system";
+    ctrl.focusKey = sys;
+    ctrl.desiredDist = 25.0;
+    ctrl.desiredPitch = 0.56;
+    setFocusLabel(`${sys.toUpperCase()} SYSTEM OVERVIEW`);
+  };
+
   const quickZoom = (factor: number) => {
     const ctrl = camCtrlRef.current;
     ctrl.desiredDist = Math.max(2.3, Math.min(38.0, ctrl.desiredDist * factor));
     if (ctrl.desiredDist >= 23.0 && ctrl.focusMode !== "system") {
       ctrl.focusMode = "system";
-      ctrl.focusKey = "Stanton";
-      setFocusLabel("STANTON SYSTEM OVERVIEW");
+      ctrl.focusKey = activeSystem;
+      setFocusLabel(`${activeSystem.toUpperCase()} SYSTEM OVERVIEW`);
     }
   };
 
   const quickFocusSelf = () => {
+    const ownSys = inferSystemForPlanet(ship.planet) || "Stanton";
     setViewMode("fleet");
+    setActiveSystem(ownSys);
     const ctrl = camCtrlRef.current;
     ctrl.focusMode = "self";
     ctrl.focusKey = "SELF";
@@ -375,8 +652,10 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   };
 
   const quickFocusAlly = (ally: AllyShipState) => {
+    const allySys = inferSystemForPlanet(ally.planet) || "Stanton";
     onSelectAlly(ally);
     setViewMode("fleet");
+    setActiveSystem(allySys);
     const ctrl = camCtrlRef.current;
     ctrl.focusMode = "ally";
     ctrl.focusKey = ally.callsign;
@@ -389,10 +668,10 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     setViewMode("fleet");
     const ctrl = camCtrlRef.current;
     ctrl.focusMode = "system";
-    ctrl.focusKey = "Stanton";
+    ctrl.focusKey = activeSystem;
     ctrl.desiredDist = 25.0;
     ctrl.desiredPitch = 0.56;
-    setFocusLabel("STANTON SYSTEM OVERVIEW");
+    setFocusLabel(`${activeSystem.toUpperCase()} SYSTEM OVERVIEW`);
   };
 
   useEffect(() => {
@@ -414,7 +693,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     const fleetGroup = new THREE.Group();
     scene.add(fleetGroup);
 
-    // === 1. FUTURISTIC POLAR TACTICAL HOLOGRAPHIC FLOOR GRID ===
+    // === 1. POLAR TACTICAL HOLOGRAPHIC FLOOR GRID ===
     const floorY = -2.1;
     const gridGroup = new THREE.Group();
     gridGroup.position.y = floorY;
@@ -423,15 +702,20 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     for (const r of [3.5, 7.5, 11.5, 15.8, 20.5, 25.5]) {
       gridGroup.add(createOrbitLine(r, 0x14b8a6, r === 20.5 ? 0.16 : 0.085, 128));
     }
-    // 12 radial azimuth bearing lines
     const spokePositions: number[] = [];
     for (let i = 0; i < 12; i++) {
       const a = (i / 12) * Math.PI * 2;
-      spokePositions.push(Math.cos(a) * 2.2, 0, Math.sin(a) * 2.2);
-      spokePositions.push(Math.cos(a) * 25.5, 0, Math.sin(a) * 25.5);
+      spokePositions.push(Math.cos(a) * 2.2, 0, Math.sin(a) * 25.5);
     }
+    const radialPts: number[] = [];
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      radialPts.push(Math.cos(a) * 2.2, 0, Math.sin(a) * 2.2);
+      radialPts.push(Math.cos(a) * 25.5, 0, Math.sin(a) * 25.5);
+    }
+    void spokePositions;
     const spokeGeo = new THREE.BufferGeometry();
-    spokeGeo.setAttribute("position", new THREE.Float32BufferAttribute(spokePositions, 3));
+    spokeGeo.setAttribute("position", new THREE.Float32BufferAttribute(radialPts, 3));
     gridGroup.add(
       new THREE.LineSegments(
         spokeGeo,
@@ -445,8 +729,8 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       )
     );
 
-    // Subtle deep-space ambient teal dust field
-    const dustCount = 340;
+    // Subtle deep-space ambient dust field
+    const dustCount = 360;
     const dustPos = new Float32Array(dustCount * 3);
     for (let i = 0; i < dustCount; i++) {
       const r = 4 + Math.random() * 34;
@@ -471,23 +755,48 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       )
     );
 
-    // === 2. STANTON STAR (FUTURISTIC DUAL FRESNEL + CORONA LATTICE + ASTROLABE RINGS) ===
+    // === 2. PRE-BUILT MULTI-SYSTEM ASTROGRAPHS (STANTON, PYRO, NYX — 0ms SWITCHING!) ===
     const planetShaders: Array<{ uTime: { value: number } }> = [];
-    const starGroup = new THREE.Group();
-    fleetGroup.add(starGroup);
+    const planetSpinners: THREE.Object3D[] = [];
+    const gateSpinners: THREE.Object3D[] = [];
 
-    const starUniforms = {
-      uTime: { value: 0 },
-      uPrimary: { value: new THREE.Color(0xf59e0b) },
-      uRim: { value: new THREE.Color(0xfef08a) },
-      uBands: { value: 1.0 },
-      uOpacity: { value: 0.96 },
+    type SystemSceneBundle = {
+      group: THREE.Group;
+      planetPositions: Record<string, THREE.Vector3>;
+      moonPositions: Record<string, THREE.Vector3>;
+      moonUpdaters: Array<{
+        name: string;
+        parentPos: THREE.Vector3;
+        orbit: number;
+        baseAngle: number;
+        speed: number;
+        group: THREE.Group;
+      }>;
     };
-    planetShaders.push(starUniforms);
 
-    starGroup.add(
-      new THREE.Mesh(
-        new THREE.SphereGeometry(1.18, 48, 48),
+    const systemBundles = {} as Record<StarSystemKey, SystemSceneBundle>;
+
+    (["Stanton", "Pyro", "Nyx"] as StarSystemKey[]).forEach((sysKey) => {
+      const sysDef = STAR_SYSTEMS[sysKey];
+      const sysGroup = new THREE.Group();
+      fleetGroup.add(sysGroup);
+
+      const pPositions: Record<string, THREE.Vector3> = { [sysKey]: new THREE.Vector3(0, 0, 0) };
+      const mPositions: Record<string, THREE.Vector3> = {};
+      const mUpdaters: SystemSceneBundle["moonUpdaters"] = [];
+
+      // Central Star
+      const starUniforms = {
+        uTime: { value: 0 },
+        uPrimary: { value: new THREE.Color(sysDef.starPrimary) },
+        uRim: { value: new THREE.Color(sysDef.starRim) },
+        uBands: { value: 1.0 },
+        uOpacity: { value: 0.96 },
+      };
+      planetShaders.push(starUniforms);
+
+      const starMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(sysDef.starSize, 44, 44),
         new THREE.ShaderMaterial({
           uniforms: starUniforms,
           vertexShader: HOLO_PLANET_VERT,
@@ -497,159 +806,230 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           blending: THREE.AdditiveBlending,
           side: THREE.DoubleSide,
         })
-      )
-    );
-    const starDots = createDottedGlobe(0.92, 0xfef08a, 14, 0.055, 0.85);
-    starGroup.add(starDots);
-
-    const starRing1 = createOrbitLine(1.75, 0xfde68a, 0.34, 96);
-    starRing1.rotation.x = 0.28;
-    const starRing2 = createOrbitLine(2.1, 0x5eead4, 0.18, 96);
-    starRing2.rotation.z = -0.35;
-    starGroup.add(starRing1, starRing2);
-
-    // === 3. STANTON PLANETS + 12 AUTHENTIC MOONS (AETHER ORB SHADER DNA) ===
-    const planetPositions: Record<string, THREE.Vector3> = { Stanton: new THREE.Vector3(0, 0, 0) };
-    const moonPositions: Record<string, THREE.Vector3> = {};
-    const planetSpinners: THREE.Object3D[] = [];
-    const moonUpdaters: Array<{
-      name: string;
-      parentPos: THREE.Vector3;
-      orbit: number;
-      baseAngle: number;
-      speed: number;
-      group: THREE.Group;
-    }> = [];
-
-    STANTON_PLANETS.forEach((p) => {
-      // Main Stanton orbital track
-      fleetGroup.add(createOrbitLine(p.orbit, 0x2dd4bf, 0.16, 160));
-
-      const px = Math.cos(p.angle) * p.orbit;
-      const pz = Math.sin(p.angle) * p.orbit;
-      const pVec = new THREE.Vector3(px, 0, pz);
-      planetPositions[p.name] = pVec;
-
-      const pGroup = new THREE.Group();
-      pGroup.position.copy(pVec);
-      fleetGroup.add(pGroup);
-
-      // Fresnel translucent scan-shell (matches AETHER orb glow!)
-      const u = {
-        uTime: { value: 0 },
-        uPrimary: { value: new THREE.Color(p.primary) },
-        uRim: { value: new THREE.Color(p.rim) },
-        uBands: { value: p.gasBands ? 1.0 : 0.0 },
-        uOpacity: { value: 0.92 },
-      };
-      planetShaders.push(u);
-
-      const shell = new THREE.Mesh(
-        new THREE.SphereGeometry(p.size, 44, 44),
-        new THREE.ShaderMaterial({
-          uniforms: u,
-          vertexShader: HOLO_PLANET_VERT,
-          fragmentShader: HOLO_PLANET_FRAG,
-          transparent: true,
-          depthWrite: false,
-          blending: THREE.AdditiveBlending,
-          side: THREE.DoubleSide,
-        })
       );
-      pGroup.add(shell);
+      sysGroup.add(starMesh);
 
-      // Inner dotted meridian lattice sphere (identical aesthetic to AETHER orb core!)
-      const dottedCore = createDottedGlobe(p.size * 0.78, p.rim, 12, 0.042, 0.78);
-      pGroup.add(dottedCore);
-      planetSpinners.push(dottedCore);
+      const starDots = createDottedGlobe(sysDef.starSize * 0.78, sysDef.starRim, 14, 0.055, 0.85);
+      sysGroup.add(starDots);
+      planetSpinners.push(starDots);
 
-      // Futuristic tilted equatorial holo-reticle ring
-      const eqRing = createOrbitLine(p.size * 1.38, p.rim, 0.42, 72);
-      eqRing.rotation.x = p.gasBands ? 0.18 : 0.08;
-      pGroup.add(eqRing);
+      const sRing1 = createOrbitLine(sysDef.starSize * 1.48, sysDef.starRim, 0.34, 96);
+      sRing1.rotation.x = 0.28;
+      const sRing2 = createOrbitLine(sysDef.starSize * 1.78, sysKey === "Pyro" ? 0xf97316 : 0x5eead4, 0.2, 96);
+      sRing2.rotation.z = -0.35;
+      sysGroup.add(sRing1, sRing2);
+      gateSpinners.push(sRing1);
 
-      if (p.gasBands) {
-        const gasRing = createOrbitLine(p.size * 1.68, 0x5eead4, 0.22, 84);
-        gasRing.rotation.x = -0.14;
-        pGroup.add(gasRing);
-      }
+      // Planets, Asteroid Belts & Jump Point Wormhole Gateways
+      sysDef.bodies.forEach((p) => {
+        const orbitColor = p.isJumpGate ? 0xa855f7 : sysKey === "Pyro" ? 0xf97316 : 0x2dd4bf;
+        sysGroup.add(createOrbitLine(p.orbit, orbitColor, p.asteroidBelt ? 0.38 : 0.16, 160));
+        if (p.asteroidBelt) {
+          sysGroup.add(createOrbitLine(p.orbit - 0.35, 0x67e8f9, 0.2, 140));
+          sysGroup.add(createOrbitLine(p.orbit + 0.35, 0x67e8f9, 0.2, 140));
+        }
 
-      // Holographic drop-stem down to floor grid + base anchor ring
-      const stemGeo = new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(0, -p.size * 1.05, 0),
-        new THREE.Vector3(0, floorY, 0),
-      ]);
-      pGroup.add(
-        new THREE.Line(
-          stemGeo,
-          new THREE.LineBasicMaterial({
-            color: p.rim,
-            transparent: true,
-            opacity: 0.22,
-            depthWrite: false,
-            blending: THREE.AdditiveBlending,
-          })
-        )
-      );
-      const baseRing = createOrbitLine(p.size * 0.72, p.rim, 0.24, 48);
-      baseRing.position.y = floorY;
-      pGroup.add(baseRing);
+        const px = Math.cos(p.angle) * p.orbit;
+        const pz = Math.sin(p.angle) * p.orbit;
+        const pVec = new THREE.Vector3(px, 0, pz);
+        pPositions[p.name] = pVec;
 
-      // Orbiting Star Citizen Moons
-      p.moons.forEach((m) => {
-        const mTrack = createOrbitLine(m.orbit, 0x5eead4, 0.11, 72);
-        pGroup.add(mTrack);
+        const pGroup = new THREE.Group();
+        pGroup.position.copy(pVec);
+        sysGroup.add(pGroup);
 
-        const mGroup = new THREE.Group();
-        fleetGroup.add(mGroup);
-
-        const mu = {
-          uTime: { value: 0 },
-          uPrimary: { value: new THREE.Color(m.color) },
-          uRim: { value: new THREE.Color(0xe0f2fe) },
-          uBands: { value: 0.0 },
-          uOpacity: { value: 0.85 },
-        };
-        planetShaders.push(mu);
-
-        mGroup.add(
-          new THREE.Mesh(
-            new THREE.SphereGeometry(m.size, 24, 24),
-            new THREE.ShaderMaterial({
-              uniforms: mu,
-              vertexShader: HOLO_PLANET_VERT,
-              fragmentShader: HOLO_PLANET_FRAG,
+        if (p.isJumpGate) {
+          // Futuristic Jump Point Wormhole Portal Ring
+          const torusOuter = new THREE.Mesh(
+            new THREE.TorusGeometry(p.size * 1.05, 0.045, 16, 64),
+            new THREE.MeshBasicMaterial({
+              color: 0xc084fc,
               transparent: true,
+              opacity: 0.88,
+              blending: THREE.AdditiveBlending,
+            })
+          );
+          torusOuter.rotation.y = -p.angle + Math.PI / 2;
+          const torusInner = new THREE.Mesh(
+            new THREE.TorusGeometry(p.size * 0.68, 0.03, 14, 48),
+            new THREE.MeshBasicMaterial({
+              color: 0x5eead4,
+              transparent: true,
+              opacity: 0.85,
+              blending: THREE.AdditiveBlending,
+            })
+          );
+          pGroup.add(torusOuter, torusInner);
+          gateSpinners.push(torusInner);
+        } else {
+          const u = {
+            uTime: { value: 0 },
+            uPrimary: { value: new THREE.Color(p.primary) },
+            uRim: { value: new THREE.Color(p.rim) },
+            uBands: { value: p.gasBands ? 1.0 : 0.0 },
+            uOpacity: { value: 0.92 },
+          };
+          planetShaders.push(u);
+
+          pGroup.add(
+            new THREE.Mesh(
+              new THREE.SphereGeometry(p.size, 40, 40),
+              new THREE.ShaderMaterial({
+                uniforms: u,
+                vertexShader: HOLO_PLANET_VERT,
+                fragmentShader: HOLO_PLANET_FRAG,
+                transparent: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending,
+                side: THREE.DoubleSide,
+              })
+            )
+          );
+
+          const dottedCore = createDottedGlobe(p.size * 0.78, p.rim, 12, 0.042, 0.78);
+          pGroup.add(dottedCore);
+          planetSpinners.push(dottedCore);
+
+          const eqRing = createOrbitLine(p.size * 1.38, p.rim, 0.42, 72);
+          eqRing.rotation.x = p.gasBands ? 0.18 : 0.08;
+          pGroup.add(eqRing);
+
+          if (p.gasBands) {
+            const gasRing = createOrbitLine(p.size * 1.68, 0x5eead4, 0.22, 84);
+            gasRing.rotation.x = -0.14;
+            pGroup.add(gasRing);
+          }
+        }
+
+        // Drop-stem down to floor grid
+        const stemGeo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, -p.size * 1.05, 0),
+          new THREE.Vector3(0, floorY, 0),
+        ]);
+        pGroup.add(
+          new THREE.Line(
+            stemGeo,
+            new THREE.LineBasicMaterial({
+              color: p.rim,
+              transparent: true,
+              opacity: 0.22,
               depthWrite: false,
               blending: THREE.AdditiveBlending,
-              side: THREE.DoubleSide,
             })
           )
         );
-        mGroup.add(createDottedGlobe(m.size * 0.82, m.color, 7, 0.025, 0.75));
-        if (m.ring) {
-          // Yela's iconic icy asteroid belt ring
-          const yelaBelt = createOrbitLine(m.size * 2.15, 0x67e8f9, 0.45, 56);
-          yelaBelt.rotation.x = 0.25;
-          mGroup.add(yelaBelt);
-        }
+        const baseRing = createOrbitLine(p.size * 0.72, p.rim, 0.24, 48);
+        baseRing.position.y = floorY;
+        pGroup.add(baseRing);
 
-        const mx = pVec.x + Math.cos(m.angle) * m.orbit;
-        const mz = pVec.z + Math.sin(m.angle) * m.orbit;
-        mGroup.position.set(mx, 0, mz);
-        moonPositions[m.name] = new THREE.Vector3(mx, 0, mz);
-        moonUpdaters.push({
-          name: m.name,
-          parentPos: pVec,
-          orbit: m.orbit,
-          baseAngle: m.angle,
-          speed: m.speed,
-          group: mGroup,
+        // Moons
+        p.moons.forEach((m) => {
+          pGroup.add(createOrbitLine(m.orbit, 0x5eead4, 0.11, 72));
+          const mGroup = new THREE.Group();
+          sysGroup.add(mGroup);
+
+          const mu = {
+            uTime: { value: 0 },
+            uPrimary: { value: new THREE.Color(m.color) },
+            uRim: { value: new THREE.Color(0xe0f2fe) },
+            uBands: { value: 0.0 },
+            uOpacity: { value: 0.85 },
+          };
+          planetShaders.push(mu);
+
+          mGroup.add(
+            new THREE.Mesh(
+              new THREE.SphereGeometry(m.size, 24, 24),
+              new THREE.ShaderMaterial({
+                uniforms: mu,
+                vertexShader: HOLO_PLANET_VERT,
+                fragmentShader: HOLO_PLANET_FRAG,
+                transparent: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending,
+                side: THREE.DoubleSide,
+              })
+            )
+          );
+          mGroup.add(createDottedGlobe(m.size * 0.82, m.color, 7, 0.025, 0.75));
+          if (m.ring) {
+            const yelaBelt = createOrbitLine(m.size * 2.15, 0x67e8f9, 0.45, 56);
+            yelaBelt.rotation.x = 0.25;
+            mGroup.add(yelaBelt);
+          }
+
+          const mx = pVec.x + Math.cos(m.angle) * m.orbit;
+          const mz = pVec.z + Math.sin(m.angle) * m.orbit;
+          mGroup.position.set(mx, 0, mz);
+          mPositions[m.name] = new THREE.Vector3(mx, 0, mz);
+          mUpdaters.push({
+            name: m.name,
+            parentPos: pVec,
+            orbit: m.orbit,
+            baseAngle: m.angle,
+            speed: m.speed,
+            group: mGroup,
+          });
         });
       });
+
+      systemBundles[sysKey] = {
+        group: sysGroup,
+        planetPositions: pPositions,
+        moonPositions: mPositions,
+        moonUpdaters: mUpdaters,
+      };
     });
 
-    // === 4. OWN-SHIP LIVE HOLOGRAPHIC BEACON + LOCAL TACTICAL GRID ===
+    // === 3. ANIMATED 3D QUANTUM ROUTE VECTOR ARC + TRAVELLING PULSES ===
+    const routeGroup = new THREE.Group();
+    routeGroup.visible = false;
+    fleetGroup.add(routeGroup);
+
+    const routeLineGeo = new THREE.BufferGeometry();
+    const routeLineMat = new THREE.LineBasicMaterial({
+      color: 0x2dd4bf,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const routeLine = new THREE.Line(routeLineGeo, routeLineMat);
+    routeGroup.add(routeLine);
+
+    const routePulses = [0, 1, 2].map(() => {
+      const pulse = new THREE.Mesh(
+        new THREE.SphereGeometry(0.16, 16, 16),
+        new THREE.MeshBasicMaterial({
+          color: 0x99f6e4,
+          transparent: true,
+          opacity: 0.95,
+          blending: THREE.AdditiveBlending,
+        })
+      );
+      routeGroup.add(pulse);
+      return pulse;
+    });
+    let cachedRouteKey = "";
+    let cachedCurve: THREE.QuadraticBezierCurve3 | null = null;
+
+    // === 4. BLACK-BOX CORPSE RECOVERY BEACON ===
+    const corpseGroup = new THREE.Group();
+    corpseGroup.visible = false;
+    const corpseCore = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.26, 0),
+      new THREE.MeshBasicMaterial({
+        color: 0xef4444,
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    const corpseRing = createOrbitLine(0.55, 0xf87171, 0.8, 48);
+    corpseGroup.add(corpseCore, corpseRing);
+    fleetGroup.add(corpseGroup);
+
+    // === 5. OWN-SHIP LIVE HOLOGRAPHIC BEACON ===
     const ownGroup = new THREE.Group();
     fleetGroup.add(ownGroup);
 
@@ -665,7 +1045,6 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     ownBeacon.rotation.x = Math.PI / 2;
     ownGroup.add(ownBeacon);
 
-    // Local precision range rings around own ship (super crisp when zoomed in on "where are we?")
     const ownGridRing1 = createOrbitLine(0.58, 0x5eead4, 0.55, 64);
     const ownGridRing2 = createOrbitLine(1.15, 0x2dd4bf, 0.26, 64);
     const ownCrossGeo = new THREE.BufferGeometry().setFromPoints([
@@ -674,25 +1053,21 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       new THREE.Vector3(0, 0, -1.3),
       new THREE.Vector3(0, 0, 1.3),
     ]);
-    const ownCross = new THREE.LineSegments(
-      ownCrossGeo,
-      new THREE.LineBasicMaterial({
-        color: 0x2dd4bf,
-        transparent: true,
-        opacity: 0.28,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      })
-    );
-    ownGroup.add(ownGridRing1, ownGridRing2, ownCross);
-
-    const ownStemGeo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(0, 0, 0),
-      new THREE.Vector3(0, floorY, 0),
-    ]);
     ownGroup.add(
+      ownGridRing1,
+      ownGridRing2,
+      new THREE.LineSegments(
+        ownCrossGeo,
+        new THREE.LineBasicMaterial({
+          color: 0x2dd4bf,
+          transparent: true,
+          opacity: 0.28,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        })
+      ),
       new THREE.Line(
-        ownStemGeo,
+        new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, floorY, 0)]),
         new THREE.LineBasicMaterial({
           color: 0x5eead4,
           transparent: true,
@@ -703,7 +1078,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       )
     );
 
-    // === 5. PULSING HOLOGRAPHIC TARGET LOCK-ON RETICLE ===
+    // === 6. TARGET LOCK RETICLE & ALLIED SHIPS ===
     const lockReticle = new THREE.Group();
     const lockOuter = createOrbitLine(0.75, 0x5eead4, 0.8, 64);
     const lockInner = createOrbitLine(0.46, 0x99f6e4, 0.65, 48);
@@ -711,13 +1086,12 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     lockReticle.visible = false;
     fleetGroup.add(lockReticle);
 
-    // === 6. CONNECTED FRIENDS / ALLIED SHIPS ===
     const allyNodes = new Map<
       string,
       { group: THREE.Group; core: THREE.Mesh; ring: THREE.LineLoop; outerRing: THREE.LineLoop }
     >();
 
-    // === 7. OWN-SHIP 3D TACTICAL WIREFRAME VIEW (UPGRADED FRESNEL + DOTTED) ===
+    // === 7. OWN-SHIP 3D TACTICAL WIREFRAME VIEW ===
     const shipGroup = new THREE.Group();
     shipGroup.visible = false;
     scene.add(shipGroup);
@@ -802,7 +1176,15 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       animId = requestAnimationFrame(animate);
       frameCount++;
       const t = clock.getElapsedTime();
-      const { ship: s, fleet: f, viewMode: mode, shipName: sName } = dataRef.current;
+      const {
+        ship: s,
+        fleet: f,
+        viewMode: mode,
+        shipName: sName,
+        activeSystem: curSys,
+        activeRoute: rt,
+        lastDeath: deathMk,
+      } = dataRef.current;
       const ctrl = camCtrlRef.current;
 
       fleetGroup.visible = mode === "fleet";
@@ -813,15 +1195,23 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       });
 
       if (mode === "fleet") {
-        // Gentle orbital rotation of star, dotted cores, and Stanton moons
-        starDots.rotation.y += 0.004;
-        starRing1.rotation.z += 0.0025;
-        starRing2.rotation.y -= 0.003;
-        planetSpinners.forEach((sp) => {
-          sp.rotation.y += 0.0045;
+        (["Stanton", "Pyro", "Nyx"] as StarSystemKey[]).forEach((sk) => {
+          systemBundles[sk].group.visible = sk === curSys;
         });
 
-        moonUpdaters.forEach((m) => {
+        const bundle = systemBundles[curSys];
+        const sysDef = STAR_SYSTEMS[curSys];
+        const planetPositions = bundle.planetPositions;
+        const moonPositions = bundle.moonPositions;
+
+        planetSpinners.forEach((sp) => {
+          sp.rotation.y += 0.0042;
+        });
+        gateSpinners.forEach((gs) => {
+          gs.rotation.z += 0.012;
+        });
+
+        bundle.moonUpdaters.forEach((m) => {
           const a = m.baseAngle + t * m.speed * 0.25;
           const mx = m.parentPos.x + Math.cos(a) * m.orbit;
           const mz = m.parentPos.z + Math.sin(a) * m.orbit;
@@ -830,16 +1220,68 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           moonPositions[m.name].set(mx, 0, mz);
         });
 
-        // Position own ship in its live Star Citizen planet orbit
-        const ownCenter = planetPositions[s.planet] ?? planetPositions.Crusader;
-        const ownAngle = t * 0.18 + 0.9;
-        const ownX = ownCenter.x + Math.cos(ownAngle) * 1.48;
-        const ownZ = ownCenter.z + Math.sin(ownAngle) * 1.48;
-        ownGroup.position.set(ownX, 0.18 + Math.sin(t * 2.0) * 0.05, ownZ);
-        ownBeacon.rotation.z = -ownAngle;
-        ownGridRing1.rotation.y += 0.008;
+        // Update 3D Quantum Route Vector Beam
+        const rtSys = rt ? (inferSystemForPlanet(rt.system) || "Stanton") : null;
+        if (rt && rtSys === curSys) {
+          const pFrom = planetPositions[rt.from_node] || Object.values(planetPositions)[1];
+          const pTo = planetPositions[rt.to_node] || Object.values(planetPositions)[2];
+          if (pFrom && pTo && pFrom !== pTo) {
+            const rKey = `${curSys}:${rt.from_node}->${rt.to_node}:${rt.fuel_ok}`;
+            if (rKey !== cachedRouteKey) {
+              cachedRouteKey = rKey;
+              const mid = pFrom.clone().add(pTo).multiplyScalar(0.5);
+              mid.y = 1.65 + pFrom.distanceTo(pTo) * 0.06;
+              cachedCurve = new THREE.QuadraticBezierCurve3(
+                new THREE.Vector3(pFrom.x, 0.22, pFrom.z),
+                mid,
+                new THREE.Vector3(pTo.x, 0.22, pTo.z)
+              );
+              routeLineGeo.setFromPoints(cachedCurve.getPoints(72));
+              routeLineMat.color.setHex(rt.fuel_ok ? 0x2dd4bf : 0xf59e0b);
+            }
+            routeGroup.visible = true;
+            if (cachedCurve) {
+              routePulses.forEach((pulse, idx) => {
+                const uProg = (t * 0.34 + idx / routePulses.length) % 1.0;
+                pulse.position.copy(cachedCurve!.getPoint(uProg));
+                (pulse.material as THREE.MeshBasicMaterial).color.setHex(rt.fuel_ok ? 0x99f6e4 : 0xfde68a);
+              });
+            }
+          } else {
+            routeGroup.visible = false;
+          }
+        } else {
+          routeGroup.visible = false;
+        }
 
-        // Sync connected friends / allies
+        // Update Black-Box Corpse Recovery Marker
+        const deathSys = deathMk ? (inferSystemForPlanet(deathMk.planet) || "Stanton") : null;
+        if (deathMk && deathSys === curSys) {
+          const dCenter = planetPositions[deathMk.planet] || Object.values(planetPositions)[1];
+          corpseGroup.visible = true;
+          corpseGroup.position.set(dCenter.x - 1.25, 0.38 + Math.sin(t * 3.5) * 0.08, dCenter.z - 1.05);
+          corpseCore.rotation.y += 0.035;
+          corpseRing.scale.setScalar(1.0 + Math.abs(Math.sin(t * 5.0)) * 0.45);
+        } else {
+          corpseGroup.visible = false;
+        }
+
+        // Own ship position (only shown in the system where the pilot actually is!)
+        const ownSys = inferSystemForPlanet(s.planet) || "Stanton";
+        ownGroup.visible = ownSys === curSys;
+        if (ownGroup.visible) {
+          const ownCenter = planetPositions[s.planet] ?? Object.values(planetPositions)[1] ?? new THREE.Vector3(0, 0, 0);
+          const ownAngle = t * 0.18 + 0.9;
+          ownGroup.position.set(
+            ownCenter.x + Math.cos(ownAngle) * 1.48,
+            0.18 + Math.sin(t * 2.0) * 0.05,
+            ownCenter.z + Math.sin(ownAngle) * 1.48
+          );
+          ownBeacon.rotation.z = -ownAngle;
+          ownGridRing1.rotation.y += 0.008;
+        }
+
+        // Connected friends / allies in current system
         const activeCallsigns = new Set(f.map((a) => a.callsign));
         for (const [cs, obj] of allyNodes.entries()) {
           if (!activeCallsigns.has(cs)) {
@@ -880,7 +1322,11 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             allyNodes.set(ally.callsign, entry);
           }
 
-          const center = planetPositions[ally.planet] ?? planetPositions.Crusader;
+          const allySys = inferSystemForPlanet(ally.planet) || "Stanton";
+          entry.group.visible = allySys === curSys;
+          if (!entry.group.visible) return;
+
+          const center = planetPositions[ally.planet] ?? Object.values(planetPositions)[1];
           const rDist = Math.min(2.65, Math.max(1.3, ally.orbit_radius * 0.88));
           const ax = center.x + Math.cos(ally.orbit_angle_rad) * rDist;
           const az = center.z + Math.sin(ally.orbit_angle_rad) * rDist;
@@ -902,13 +1348,18 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           entry.ring.scale.setScalar(pulse);
         });
 
-        // Resolve desired 3D focus target for smooth voice/manual camera fly-to
+        // Smooth camera fly-to target
         const desiredTarget = new THREE.Vector3(0, 0, 0);
-        if (ctrl.focusMode === "self") {
+        if (ctrl.focusMode === "self" && ownGroup.visible) {
           desiredTarget.copy(ownGroup.position);
           lockReticle.visible = true;
           lockReticle.position.copy(ownGroup.position);
           lockReticle.scale.setScalar(1.0 + Math.sin(t * 3.2) * 0.08);
+        } else if (ctrl.focusMode === "corpse" && corpseGroup.visible) {
+          desiredTarget.copy(corpseGroup.position);
+          lockReticle.visible = true;
+          lockReticle.position.copy(corpseGroup.position);
+          lockReticle.scale.setScalar(1.1 + Math.sin(t * 4.0) * 0.12);
         } else if (ctrl.focusMode === "ally" && allyWorldPos[ctrl.focusKey]) {
           desiredTarget.copy(allyWorldPos[ctrl.focusKey]);
           lockReticle.visible = true;
@@ -930,25 +1381,24 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         lockOuter.rotation.y += 0.012;
         lockInner.rotation.y -= 0.018;
 
-        // Subtle ambient drift when hands-off in system overview
         if (!ctrl.dragging && ctrl.focusMode === "system") {
           ctrl.desiredYaw += 0.00055;
         }
 
-        // Smooth camera interpolation (fly-to + progressive zoom)
         ctrl.currentTarget.lerp(desiredTarget, 0.065);
         ctrl.currentDist += (ctrl.desiredDist - ctrl.currentDist) * 0.075;
         ctrl.currentYaw += (ctrl.desiredYaw - ctrl.currentYaw) * 0.09;
         ctrl.currentPitch += (ctrl.desiredPitch - ctrl.currentPitch) * 0.09;
 
         const horiz = Math.cos(ctrl.currentPitch) * ctrl.currentDist;
-        const camX = ctrl.currentTarget.x + Math.sin(ctrl.currentYaw) * horiz;
-        const camY = ctrl.currentTarget.y + Math.sin(ctrl.currentPitch) * ctrl.currentDist;
-        const camZ = ctrl.currentTarget.z + Math.cos(ctrl.currentYaw) * horiz;
-        camera.position.set(camX, camY, camZ);
+        camera.position.set(
+          ctrl.currentTarget.x + Math.sin(ctrl.currentYaw) * horiz,
+          ctrl.currentTarget.y + Math.sin(ctrl.currentPitch) * ctrl.currentDist,
+          ctrl.currentTarget.z + Math.cos(ctrl.currentYaw) * horiz
+        );
         camera.lookAt(ctrl.currentTarget);
 
-        // Project crisp holographic screen-space labels every 3 frames
+        // Project crisp holographic 3D labels
         if (frameCount % 3 === 0) {
           const w = container.clientWidth || window.innerWidth;
           const h = container.clientHeight || window.innerHeight;
@@ -970,10 +1420,19 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             }
           };
 
-          pushLabel("star-stanton", planetPositions.Stanton, "STANTON", "star", "G2V", 1.5);
-          STANTON_PLANETS.forEach((p) => {
-            pushLabel(`p-${p.name}`, planetPositions[p.name], p.name.toUpperCase(), "planet", `${p.moons.length} MOONS`, p.size + 0.42);
-            // Reveal moon labels smoothly when zoomed into local / planetary scale
+          pushLabel(`star-${curSys}`, planetPositions[curSys], sysDef.starName, "star", sysDef.spectral, sysDef.starSize + 0.35);
+          sysDef.bodies.forEach((p) => {
+            const pPos = planetPositions[p.name];
+            if (pPos) {
+              pushLabel(
+                `p-${p.name}`,
+                pPos,
+                p.name.toUpperCase(),
+                p.isJumpGate ? "gate" : "planet",
+                p.subtitle || (p.moons.length ? `${p.moons.length} MOONS` : undefined),
+                p.size + 0.42
+              );
+            }
             if (ctrl.currentDist < 12.5) {
               p.moons.forEach((m) => {
                 const mp = moonPositions[m.name];
@@ -984,8 +1443,14 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             }
           });
 
-          const shortShip = (sName || s.zone).replace(/\s*\([^)]*\)/g, "").trim();
-          pushLabel("own-ship", ownGroup.position, "YOU", "self", shortShip, 0.56);
+          if (ownGroup.visible) {
+            const shortShip = (sName || s.zone).replace(/\s*\([^)]*\)/g, "").trim();
+            pushLabel("own-ship", ownGroup.position, "YOU", "self", shortShip, 0.56);
+          }
+
+          if (corpseGroup.visible && deathMk) {
+            pushLabel("corpse-mk", corpseGroup.position, "CORPSE BEACON", "corpse", deathMk.zone, 0.48);
+          }
 
           f.forEach((ally) => {
             const ap = allyWorldPos[ally.callsign];
@@ -1002,13 +1467,12 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             }
           });
 
-          // Gentle 2D label declutter so nearby ship & planet tags never overlap
           for (let i = 0; i < nextLabels.length; i++) {
             for (let j = i + 1; j < nextLabels.length; j++) {
               const a = nextLabels[i];
               const b = nextLabels[j];
-              if (Math.abs(a.x - b.x) < 92 && Math.abs(a.y - b.y) < 30) {
-                b.y -= 30;
+              if (Math.abs(a.x - b.x) < 110 && Math.abs(a.y - b.y) < 38) {
+                b.y -= 38;
               }
             }
           }
@@ -1020,7 +1484,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
               : ctrl.currentDist < 13.0
                 ? "PLANETARY"
                 : ctrl.currentDist < 26.5
-                  ? "STANTON SYSTEM"
+                  ? `${curSys.toUpperCase()} SYSTEM`
                   : "DEEP SECTOR";
           setZoomBand(band);
         }
@@ -1070,6 +1534,11 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     };
   }, []);
 
+  const sameShard =
+    Boolean(selectedAlly?.shard_id && localShard) && selectedAlly?.shard_id === localShard;
+  const diffShard =
+    Boolean(selectedAlly?.shard_id && localShard) && selectedAlly?.shard_id !== localShard;
+
   return (
     <div className="holo-fullscreen">
       <div ref={mountRef} style={{ width: "100%", height: "100%", cursor: "grab" }} />
@@ -1090,17 +1559,43 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         </div>
       )}
 
-      {/* Whisper-clean top floating ally pills & view toggle */}
+      {/* Multi-System Selector (Stanton | Pyro | Nyx) + Own Grid + Ally Quick-Focus */}
       <div className="holo-top-controls">
-        <button className={`btn ${viewMode === "fleet" ? "active" : ""}`} onClick={quickReset}>
-          Stanton ({fleet.length})
-        </button>
+        {(["Stanton", "Pyro", "Nyx"] as StarSystemKey[]).map((sysKey) => (
+          <button
+            key={sysKey}
+            className={`btn ${viewMode === "fleet" && activeSystem === sysKey ? "active" : ""} ${
+              viewMode === "fleet" && sysKey === "Pyro" && activeSystem === "Pyro" ? "amber" : ""
+            }`}
+            onClick={() => switchSystemManual(sysKey)}
+          >
+            {sysKey}
+          </button>
+        ))}
+
         <button className="btn" onClick={quickFocusSelf} title="Zoom to Your Live Ship Grid">
           <Crosshair size={12} /> My Grid
         </button>
         <button className={`btn ${viewMode === "ship" ? "active" : ""}`} onClick={() => setViewMode("ship")}>
           Own Ship
         </button>
+        {lastDeath && (
+          <button
+            className="btn danger"
+            onClick={() => {
+              const dSys = inferSystemForPlanet(lastDeath.planet) || "Stanton";
+              setViewMode("fleet");
+              setActiveSystem(dSys);
+              camCtrlRef.current.focusMode = "corpse";
+              camCtrlRef.current.focusKey = lastDeath.planet;
+              camCtrlRef.current.desiredDist = 5.2;
+              setFocusLabel(`CORPSE BEACON · ${lastDeath.zone.toUpperCase()}`);
+            }}
+            title={`Jump camera to corpse marker at ${lastDeath.zone}`}
+          >
+            <Skull size={12} /> Corpse
+          </button>
+        )}
         {viewMode === "fleet" &&
           fleet.map((ally) => {
             const isAlert = ally.under_fire || ally.status === "DISTRESS";
@@ -1119,15 +1614,17 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           })}
       </div>
 
-      {/* Minimalist glass tactical telemetry + focus & zoom controls */}
+      {/* Minimalist glass tactical telemetry + focus, Quantum Route & zoom controls */}
       <div className="holo-bottom-hud">
         <div className="hud-glass-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <div>
             <div style={{ fontSize: 9, color: "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
-              SCALE · {zoomBand}
+              {viewMode === "ship" ? "OWN VESSEL · HULL TELEMETRY" : `SCALE · ${zoomBand}`}
             </div>
             <div style={{ fontSize: 11, fontWeight: 600, color: "var(--teal-bright)", marginTop: 2 }}>
-              {focusLabel}
+              {viewMode === "ship"
+                ? `${(shipName || "No Active Vessel").toUpperCase()} · ${(ship.zone || ship.planet || "Space").toUpperCase()}`
+                : focusLabel}
             </div>
           </div>
           {viewMode === "fleet" && (
@@ -1138,17 +1635,55 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
               <button className="btn icon-only" onClick={() => quickZoom(1.58)} title="Zoom Out">
                 <Minus size={12} />
               </button>
-              <button className="btn icon-only" onClick={quickReset} title="Reset Stanton Overview">
+              <button className="btn icon-only" onClick={quickReset} title="Reset System Overview">
                 <RotateCcw size={12} />
               </button>
             </div>
           )}
         </div>
 
+        {activeRoute && viewMode === "fleet" && (
+          <div className="hud-glass-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <div>
+              <div
+                style={{
+                  fontSize: 9,
+                  color: activeRoute.fuel_ok ? "#5eead4" : "#fbbf24",
+                  letterSpacing: "0.14em",
+                  textTransform: "uppercase",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 5,
+                }}
+              >
+                <Navigation size={10} /> QUANTUM ROUTE {activeRoute.via_jump_point ? "· VIA JUMP GATE" : ""}
+              </div>
+              <div style={{ fontSize: 11, fontWeight: 600, color: "#ecfeff", marginTop: 2 }}>
+                {activeRoute.from_node} → {activeRoute.to_node} · {activeRoute.distance_gm} Gm ({activeRoute.eta_label})
+              </div>
+            </div>
+            <button className="btn icon-only" onClick={() => setActiveRoute(null)} title="Clear Plotted Route">
+              <X size={11} />
+            </button>
+          </div>
+        )}
+
         {selectedAlly && viewMode === "fleet" && (
           <div className="hud-glass-card">
-            <div style={{ fontSize: 9.5, color: "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
-              {selectedAlly.squad} Squad · {selectedAlly.status}
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 9.5, color: "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
+                {selectedAlly.squad} Squad · {selectedAlly.status}
+              </span>
+              {sameShard && (
+                <span style={{ fontSize: 8.5, fontWeight: 700, color: "#6ee7b7", letterSpacing: "0.08em" }}>
+                  ● SAME SHARD
+                </span>
+              )}
+              {diffShard && (
+                <span style={{ fontSize: 8.5, fontWeight: 700, color: "#fbbf24", letterSpacing: "0.08em" }}>
+                  ▲ SHARD MISMATCH
+                </span>
+              )}
             </div>
             <div style={{ fontWeight: 600, color: "var(--teal-bright)", marginTop: 3 }}>
               {selectedAlly.callsign} — {selectedAlly.ship_name}
@@ -1162,8 +1697,10 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         <div className="hud-glass-card">
           <div className="metric-row">
             <div className="metric">
-              <span className="metric-label">Mode</span>
-              <span className="metric-val">{ship.master_mode}</span>
+              <span className="metric-label">Mode / Pwr</span>
+              <span className="metric-val">
+                {ship.master_mode} · {(ship.power_allocation || "BAL").slice(0, 3)}
+              </span>
             </div>
             <div className="metric">
               <span className="metric-label">Speed</span>

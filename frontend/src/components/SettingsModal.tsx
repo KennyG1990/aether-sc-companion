@@ -1,19 +1,22 @@
-import React from "react";
+import React, { useEffect } from "react";
 import { X, Power, Sparkles } from "lucide-react";
 import { InspectorPanel } from "./InspectorPanel";
 import {
   AetherConfigData,
   GameLinkStatus,
   HeartbeatState,
+  HoloRouteDescriptor,
   PersonaProfile,
   ShipTelemetry,
   VoiceOption,
 } from "../types";
 
+export type SettingsTabId = "systems" | "tactical" | "rag" | "receipts" | "persona" | "config" | "api";
+
 interface SettingsModalProps {
   visible: boolean;
-  activeTab: "systems" | "rag" | "receipts" | "persona" | "config" | "api";
-  onTabChange: (tab: "systems" | "rag" | "receipts" | "persona" | "config" | "api") => void;
+  activeTab: SettingsTabId;
+  onTabChange: (tab: SettingsTabId) => void;
   ship: ShipTelemetry;
   config: AetherConfigData | null;
   heartbeat: HeartbeatState | null;
@@ -34,6 +37,7 @@ interface SettingsModalProps {
   onPingHeartbeat: () => Promise<void>;
   onRefreshVoices: (providerOverride?: string) => Promise<void>;
   onTestVoice: () => void;
+  onPlotRouteOnHolo: (route: HoloRouteDescriptor) => void;
 }
 
 /**
@@ -65,7 +69,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onPingHeartbeat,
   onRefreshVoices,
   onTestVoice,
+  onPlotRouteOnHolo,
 }) => {
+  useEffect(() => {
+    if (!visible) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [visible, onClose]);
+
   if (!visible) return null;
 
   return (
@@ -77,7 +91,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {(config?.persona?.ai_name || "AETHER").toUpperCase()} // SYSTEM SETTINGS
             </div>
             <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 3 }}>
-              Background RAG, Player2 60s Heartbeat, Voice, Spotify &amp; Ship Telemetry Diagnostics
+              Shipyard, Economy, Hologram, Voice, Hybrid RAG &amp; Telemetry Diagnostics
             </div>
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -129,6 +143,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onPingHeartbeat={onPingHeartbeat}
             onRefreshVoices={onRefreshVoices}
             onTestVoice={onTestVoice}
+            onPlotRouteOnHolo={onPlotRouteOnHolo}
             refreshTick={refreshTick}
           />
         </div>

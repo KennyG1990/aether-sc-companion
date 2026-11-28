@@ -13,6 +13,15 @@ venv/
 node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
+
+# PyInstaller Packaging Output
+build/
+dist/
+*.log
+
+# Rust Backend Build Artifacts
+backend-rs/target/
 
 # Environment & Secrets
 .env

@@ -7,7 +7,15 @@ import time
 import uuid
 from typing import Any
 
-from .models import AllyShipState, IncomingMissileThreat, RadarLockThreat, ShipTelemetry
+from .models import (
+    AllyShipState,
+    IncomingCommCall,
+    IncomingMissileThreat,
+    RadarContact,
+    RadarLockThreat,
+    ScannerSignature,
+    ShipTelemetry,
+)
 
 
 class TelemetrySimulator:
@@ -118,10 +126,11 @@ class TelemetrySimulator:
         else:
             self.ship.under_fire = False
             if self.ship.master_mode == "SCM":
-                self.ship.shields.front = min(100.0, round(self.ship.shields.front + 0.35, 1))
-                self.ship.shields.back = min(100.0, round(self.ship.shields.back + 0.35, 1))
-                self.ship.shields.left = min(100.0, round(self.ship.shields.left + 0.35, 1))
-                self.ship.shields.right = min(100.0, round(self.ship.shields.right + 0.35, 1))
+                regen = 0.65 if self.ship.power_allocation == "SHIELDS" else 0.35
+                self.ship.shields.front = min(100.0, round(self.ship.shields.front + regen, 1))
+                self.ship.shields.back = min(100.0, round(self.ship.shields.back + regen, 1))
+                self.ship.shields.left = min(100.0, round(self.ship.shields.left + regen, 1))
+                self.ship.shields.right = min(100.0, round(self.ship.shields.right + regen, 1))
             else:
                 # NAV mode drops shields gradually per Star Citizen Master Modes
                 self.ship.shields.front = max(0.0, round(self.ship.shields.front - 0.8, 1))
@@ -218,6 +227,75 @@ class TelemetrySimulator:
                 self.ship.master_mode = "NAV"
             self.ship.quantum_spooling = not self.ship.quantum_spooling
             return True, f"Quantum Drive {'SPOOLING' if self.ship.quantum_spooling else 'STANDBY'}."
+        if action_id == "toggle_cruise_control":
+            self.ship.cruise_control = not self.ship.cruise_control
+            return True, f"IFCS Cruise Control {'ENGAGED' if self.ship.cruise_control else 'DISENGAGED'}."
+        if action_id == "power_focus_shields":
+            self.ship.power_allocation = "SHIELDS"
+            return True, "Power Triangle routed to full SHIELDS capacitor."
+        if action_id == "power_focus_weapons":
+            self.ship.power_allocation = "WEAPONS"
+            return True, "Power Triangle routed to full WEAPONS capacitor."
+        if action_id == "power_focus_thrusters":
+            self.ship.power_allocation = "THRUSTERS"
+            return True, "Power Triangle routed to full THRUSTERS boost capacitor."
+        if action_id == "power_reset_focus":
+            self.ship.power_allocation = "BALANCED"
+            return True, "Power Triangle reset to balanced 33/33/33 distribution."
+        if action_id == "launch_decoy":
+            if self.ship.decoy_count <= 0:
+                return False, "Countermeasure decoy magazine empty (0 remaining)."
+            self.ship.decoy_count = max(0, self.ship.decoy_count - 1)
+            spoofed = len(self.ship.incoming_missiles)
+            self.ship.incoming_missiles = []
+            extra = f" Spoofed {spoofed} inbound missile{'s' if spoofed != 1 else ''}!" if spoofed else ""
+            return True, f"Launched decoy flare ({self.ship.decoy_count} remaining).{extra}"
+        if action_id == "launch_noise":
+            if self.ship.noise_count <= 0:
+                return False, "Countermeasure noise magazine empty (0 remaining)."
+            self.ship.noise_count = max(0, self.ship.noise_count - 1)
+            broken = len(self.ship.radar_locks)
+            self.ship.radar_locks = []
+            self._lock_until = 0.0
+            extra = f" Broke {broken} hostile radar lock{'s' if broken != 1 else ''}!" if broken else ""
+            return True, f"Deployed chaff noise cloud ({self.ship.noise_count} remaining).{extra}"
+        if action_id == "equalize_shields":
+            avg = round(
+                (
+                    self.ship.shields.front
+                    + self.ship.shields.back
+                    + self.ship.shields.left
+                    + self.ship.shields.right
+                )
+                / 4.0,
+                1,
+            )
+            self.ship.shields.front = avg
+            self.ship.shields.back = avg
+            self.ship.shields.left = avg
+            self.ship.shields.right = avg
+            return True, f"All four shield quadrants equalized at {avg:.0f}%."
+        if action_id == "target_nearest_hostile":
+            if self.ship.radar_locks:
+                tgt = self.ship.radar_locks[0].source_name
+                return True, f"Weapons computer locked onto attacker {tgt}."
+            if self.ship.radar_contacts:
+                hostiles = [c for c in self.ship.radar_contacts if c.hostile]
+                tgt = hostiles[0].label if hostiles else self.ship.radar_contacts[0].label
+                return True, f"Target locked: {tgt}."
+            return True, "Cycled hostile target acquisition — sector clear of active contacts."
+        if action_id == "cycle_gimbal_mode":
+            modes = ["AUTO", "FIXED", "TARGET_LOCK"]
+            idx = modes.index(self.ship.gimbal_mode) if self.ship.gimbal_mode in modes else 0
+            self.ship.gimbal_mode = modes[(idx + 1) % len(modes)]
+            return True, f"Weapon gimbal mode switched to {self.ship.gimbal_mode}."
+        if action_id == "toggle_mining_mode":
+            if self.ship.master_mode != "SCM":
+                self.ship.master_mode = "SCM"
+            self.ship.mining_mode = not self.ship.mining_mode
+            return True, f"Industrial Mining/Salvage mode {'ONLINE' if self.ship.mining_mode else 'OFFLINE'}."
+        if action_id == "radar_ping":
+            return True, f"Active 360-degree radar ping transmitted across {self.ship.zone} ({len(self.ship.scanner_signatures)} signatures)."
         if action_id == "eject":
             self.ship.vitals.locomotion = "EVA"
             return True, "Pilot confirmed emergency ejection. Canopy blown; pilot in EVA."
@@ -273,6 +351,59 @@ class TelemetrySimulator:
                 )
             ]
             return "Simulated incoming IR missile launched from five o'clock low (3.2 km, 680 m/s)."
+        if scenario == "mining_scan":
+            self.ship.scanner_signatures = [
+                ScannerSignature(
+                    scan_id=f"scn_{uuid.uuid4().hex[:6]}",
+                    kind="QUANTANIUM",
+                    label="Quantanium Asteroid Cluster (RS 3400)",
+                    ore_name="Quantanium",
+                    bearing_clock="twelve o'clock",
+                    distance_m=1420.0,
+                    mass=6850.0,
+                    instability=6.8,
+                    overcharge_pct=0.0,
+                )
+            ]
+            return "Simulated scanner ping: high-value Quantanium deposit detected dead ahead (1.4 km)."
+        if scenario == "mining_overcharge":
+            self.ship.scanner_signatures = [
+                ScannerSignature(
+                    scan_id=f"scn_{uuid.uuid4().hex[:6]}",
+                    kind="QUANTANIUM",
+                    label="Volatile Quantanium Rock",
+                    ore_name="Quantanium",
+                    bearing_clock="twelve o'clock",
+                    distance_m=95.0,
+                    mass=7200.0,
+                    instability=8.9,
+                    overcharge_pct=92.0,
+                )
+            ]
+            return "Simulated mining laser overcharge warning (92% red zone — explosion imminent!)."
+        if scenario == "enemy_radar":
+            self.ship.radar_contacts = [
+                RadarContact(
+                    contact_id=f"rad_{uuid.uuid4().hex[:6]}",
+                    label="Hostile Cutlass Black",
+                    ship_name="Drake Cutlass Black",
+                    hostile=True,
+                    bearing_clock="two o'clock",
+                    distance_m=3900.0,
+                    speed_mps=235.0,
+                )
+            ]
+            return "Simulated hostile radar contact: Drake Cutlass Black at two o'clock (3.9 km)."
+        if scenario == "incoming_call":
+            self.ship.incoming_calls = [
+                IncomingCommCall(
+                    call_id=f"call_{uuid.uuid4().hex[:6]}",
+                    caller_name="Steve",
+                    caller_type="PLAYER",
+                    channel="Direct Hail",
+                )
+            ]
+            return "Simulated incoming comm hail from Steve."
         if scenario == "ally_critical":
             kestrel = self.allies.get("Kestrel")
             if kestrel:
@@ -290,6 +421,9 @@ class TelemetrySimulator:
             self.ship.under_fire = False
             self.ship.radar_locks = []
             self.ship.incoming_missiles = []
+            self.ship.radar_contacts = []
+            self.ship.scanner_signatures = []
+            self.ship.incoming_calls = []
             self.ship.master_mode = "SCM"
             self.ship.quantum_spooling = False
             self.ship.in_quantum = False

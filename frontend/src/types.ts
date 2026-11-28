@@ -37,7 +37,14 @@ export interface ShipTelemetry {
   vtol_enabled: boolean;
   doors_open: boolean;
   quantum_spooling: boolean;
+  in_quantum?: boolean;
   flight_assist: boolean;
+  cruise_control?: boolean;
+  mining_mode?: boolean;
+  power_allocation?: string;
+  gimbal_mode?: string;
+  decoy_count?: number;
+  noise_count?: number;
   under_fire: boolean;
   alert_level: "NOMINAL" | "CAUTION" | "COMBAT" | string;
   vitals: PlayerVitals;
@@ -59,8 +66,28 @@ export interface AllyShipState {
   fuel_pct: number;
   status: string;
   under_fire: boolean;
+  shard_id?: string;
   last_seen: number;
   relay_source: string;
+}
+
+export interface HoloRouteDescriptor {
+  system: "Stanton" | "Pyro" | "Nyx" | string;
+  from_node: string;
+  to_node: string;
+  distance_gm: number;
+  eta_label: string;
+  via_jump_point: boolean;
+  fuel_ok: boolean;
+}
+
+export interface DeathMarker {
+  planet: string;
+  zone: string;
+  raw_zone?: string;
+  killer: string;
+  weapon?: string;
+  timestamp: number;
 }
 
 export interface TelemetryEvent {
@@ -73,7 +100,11 @@ export interface TelemetryEvent {
 
 export interface PendingConfirmation {
   token: string;
+  kind?: "destructive" | "model_switch" | string;
   action_id: string;
+  display_label?: string;
+  detail_badge?: string;
+  parameters?: Record<string, any>;
   created_at: number;
 }
 
@@ -123,6 +154,11 @@ export interface LLMModelOption {
   id: string;
   name: string;
   detail: string;
+  category?: string;
+  tags?: string[];
+  supports_tools?: boolean;
+  price_label?: string;
+  context_length?: number;
 }
 
 export interface HeartbeatState {
@@ -148,9 +184,13 @@ export interface Player2Status {
   mcp_server: string | null;
 }
 
+export type OrbStyle = "dissolved_atoms" | "classic_aether" | "quantum_nebula" | "tars_lattice";
+
 export interface PersonaProfile {
   ai_name: string;
   pilot_name: string;
+  archetype?: string;
+  quirk?: string;
   tone: string;
   verbosity: string;
   question_style: string;
@@ -158,6 +198,13 @@ export interface PersonaProfile {
   custom_rules: string;
   persona_summary: string;
   calibrated: boolean;
+  seed_locked?: boolean;
+  humor_pct?: number;
+  honesty_pct?: number;
+  sass_pct?: number;
+  skepticism_pct?: number;
+  verbosity_pct?: number;
+  loyalty_pct?: number;
 }
 
 export interface CalibrationStep {
@@ -201,7 +248,43 @@ export interface GameLinkStatus {
   override?: string | null;
 }
 
+export interface ClockInfo {
+  mode: string;
+  offset_minutes: number;
+  label: string;
+  iso: string;
+  readable: string;
+  time_12h: string;
+  time_24h: string;
+  epoch: number;
+}
+
+export interface HosasDeviceInfo {
+  name: string;
+  vendor_id: string;
+  product_id: string;
+  is_vkb: boolean;
+  button_count: number;
+}
+
+export interface HosasStatus {
+  supported: boolean;
+  listener_running: boolean;
+  device_count: number;
+  devices: HosasDeviceInfo[];
+  bound_ptt_device: string;
+  bound_ptt_button: number;
+  last_pressed?: {
+    device_name: string;
+    button: number;
+    pressed: boolean;
+  } | null;
+}
+
 export interface AetherConfigData {
+  engine?: string;
+  overlay_visible?: boolean;
+  hosas?: HosasStatus;
   llm_provider: string;
   player2_base_url: string;
   player2_mcp_url: string;
@@ -224,8 +307,63 @@ export interface AetherConfigData {
   wake_word_enabled: boolean;
   pilot_callsign: string;
   ship_name: string;
+  orb_style?: OrbStyle;
+  gamelog_enabled?: boolean;
+  keybind_bridge_enabled?: boolean;
+  global_ptt_enabled?: boolean;
+  global_ptt_key?: string;
+  show_launcher_on_startup?: boolean;
   persona: PersonaProfile;
   game_link?: GameLinkStatus;
+  gamelog?: {
+    available: boolean;
+    path: string;
+    pilot_handle: string;
+    detected_shard?: string;
+    shard_label?: string;
+    detected_build?: string;
+    detected_ship: string;
+    detected_planet: string;
+    detected_zone: string;
+    in_quantum?: boolean;
+    last_death?: DeathMarker | null;
+    events_parsed: number;
+  };
+  keybinds?: {
+    xml_found: boolean;
+    xml_path: string;
+    profile_name: string;
+    devices: string[];
+    custom_rebinds_count: number;
+    kb_unbound_hosas_only_count: number;
+    ptt_key: string;
+    ptt_conflicts: string[];
+    bindings: Array<{
+      action_id: string;
+      label?: string;
+      supported: boolean;
+      dispatchable: boolean;
+      source: string;
+      combo: string;
+      key_label: string;
+      hosas_bindings: string[];
+      sc_action: string;
+    }>;
+  };
+  timers?: {
+    quantanium: { active: boolean; remaining_sec: number; formatted: string; scu: number };
+    refinery_jobs: Array<{
+      id: string;
+      station: string;
+      ore_name: string;
+      method: string;
+      scu: number;
+      remaining_sec: number;
+      ready: boolean;
+    }>;
+  };
+  clock?: ClockInfo;
+  codex_count?: number;
   mood?: string;
   grpc_status?: {
     target: string;
@@ -234,4 +372,280 @@ export interface AetherConfigData {
     last_error: string | null;
   };
   player2_status?: Player2Status;
+}
+
+export interface LauncherPingResult {
+  ok: boolean;
+  provider: string;
+  model: string;
+  latency_ms: number;
+  status_code?: number;
+  reply_preview?: string;
+  detail: string;
+  joules?: number | null;
+  client_version?: string | null;
+}
+
+export interface LauncherPreflightData {
+  version: string;
+  is_frozen_exe: boolean;
+  exe_path: string;
+  data_dir: string;
+  db_path: string;
+  show_launcher_on_startup: boolean;
+  desktop_shortcut_exists: boolean;
+  desktop_shortcut_path: string;
+  start_menu_shortcut_exists: boolean;
+  spa_dist_ready: boolean;
+  api_doc_ready: boolean;
+  codex_count: number;
+  install?: {
+    recommended_install_dir: string;
+    installed_dir: string;
+    installed_exe_path: string;
+    installed_exe_exists: boolean;
+    running_from_install_dir: boolean;
+    portable_data_active: boolean;
+    source_exe_ready: boolean;
+    source_exe_path: string;
+    appdata_vault_dir: string;
+  };
+  star_citizen: {
+    game_link: GameLinkStatus;
+    gamelog: AetherConfigData["gamelog"];
+    keybinds: AetherConfigData["keybinds"];
+  };
+  ai_provider: {
+    active: string;
+    player2_base_url: string;
+    player2_model: string;
+    player2_online: boolean;
+    player2_joules: number | null;
+    player2_version: string | null;
+    openrouter_key_set: boolean;
+    openrouter_model: string;
+  };
+  voice: {
+    tts_provider: string;
+    tts_enabled: boolean;
+    elevenlabs_voice_id: string;
+    elevenlabs_key_set: boolean;
+  };
+}
+
+export interface ShopListing {
+  terminal_id: number;
+  terminal_name: string;
+  location_name: string;
+  planet: string;
+  system: string;
+  price_auec: number;
+}
+
+export interface ComponentStats {
+  burst_dps: number;
+  sustained_dps: number;
+  alpha_damage: number;
+  rpm: number;
+  projectile_speed: number;
+  range_m: number;
+  ammo_capacity: number;
+  shield_hp: number;
+  shield_regen: number;
+  downed_delay_s: number;
+  qt_speed_mms: number;
+  qt_spool_s: number;
+  qt_fuel_scu_gm: number;
+  travel_10gm_s: number;
+  power_gen: number;
+  cooling_gen: number;
+}
+
+export interface ShipComponentItem {
+  uuid: string;
+  slug: string;
+  name: string;
+  category: string;
+  sub_type: string;
+  size: number;
+  grade: string;
+  class_name: string;
+  manufacturer: string;
+  stats: ComponentStats;
+  shops: ShopListing[];
+  lowest_price_auec: number;
+}
+
+export interface ShipHardpointSlot {
+  group_id: string;
+  label: string;
+  category: string;
+  count: number;
+  max_size: number;
+  anchor_3d: [number, number, number];
+  callout_side: string;
+  stock_item: ShipComponentItem | null;
+  equipped_item: ShipComponentItem | null;
+  modified: boolean;
+  best_upgrade: ShipComponentItem | null;
+  local_upgrade: ShipComponentItem | null;
+  upgrade_note: string;
+}
+
+export interface ShipAggregateStats {
+  total_burst_dps: number;
+  shield_hp: number;
+  shield_regen: number;
+  qt_speed_mms: number;
+  qt_10gm_s: number;
+  power_gen: number;
+  cooling_gen: number;
+}
+
+export interface ShipSpecData {
+  slug: string;
+  name: string;
+  class_name: string;
+  manufacturer: string;
+  role: string;
+  chassis_archetype: string;
+  dimensions: [number, number, number];
+  hull_hp: number;
+  scm_mps: number;
+  nav_max_mps: number;
+  cargo_scu: number;
+  crew_max: number;
+  source: string;
+  slot_groups: ShipHardpointSlot[];
+  base_totals: ShipAggregateStats;
+  current_totals: ShipAggregateStats;
+  modified_slots: number;
+  available_ships: string[];
+}
+
+export interface ShoppingListItem {
+  id: string;
+  ship_slug: string;
+  ship_name: string;
+  slot_group: string;
+  item_uuid: string;
+  item_name: string;
+  category: string;
+  sub_type: string;
+  size: number;
+  quantity: number;
+  unit_price_auec: number;
+  total_price_auec: number;
+  planet: string;
+  shop_name: string;
+  notes: string;
+  remind_on_arrival: boolean;
+  remind_at_epoch: number | null;
+  purchased: boolean;
+  created_at: number;
+}
+
+export interface ShipyardCommand {
+  id: number;
+  action: string;
+  ship_name?: string;
+  focus_slot?: string;
+  tab?: "upgrades" | "catalog";
+  filter?: {
+    category?: string;
+    sub_type?: string;
+    planet?: string;
+    max_size?: number | null;
+    query?: string;
+  };
+  open_cart?: boolean;
+  refresh?: boolean;
+}
+
+// === v0.5.1 Extended Shipyard Telemetry & 3-Layer Hangar Profiles ===
+export interface HangarShipSummary {
+  ship_slug: string;
+  ship_name: string;
+  slots_modified: number;
+  updated_at?: number;
+}
+
+export interface VehicleCatalogEntry {
+  slug: string;
+  name: string;
+  manufacturer: string;
+  role: string;
+  size: string;
+}
+
+export interface ComponentStats {
+  missile_damage?: number;
+  missile_signal?: string;
+  missile_lock_s?: number;
+  mining_power?: number;
+  mining_range_m?: number;
+  mining_resistance_mod?: number;
+  mining_instability_mod?: number;
+  power_draw?: number;
+  em_sig?: number;
+  ir_sig?: number;
+}
+
+export interface ShipHardpointSlot {
+  installed_item?: ShipComponentItem | null;
+  has_custom_installed?: boolean;
+  has_planned_swap?: boolean;
+  min_size?: number;
+  exact_size_only?: boolean;
+}
+
+export interface HangarShipEntry {
+  ship_slug: string;
+  ship_name: string;
+  nickname?: string;
+  status: "ACTIVE" | "STORED" | "DESTROYED" | "CLAIMING" | "UNKNOWN" | string;
+  claimed: boolean;
+  location: string;
+  destroyed_at?: number | null;
+  destroyed_age_sec?: number | null;
+  destroyed_zone?: string;
+  destroyed_reason?: string;
+  claim_started_at?: number | null;
+  claim_ready_at?: number | null;
+  claim_remaining_sec?: number;
+  claim_formatted?: string;
+  claim_expedited?: boolean;
+  hardpoint_summary?: string;
+  slots_modified?: number;
+}
+
+export interface ShipAggregateStats {
+  total_sustained_dps?: number;
+  total_alpha_damage?: number;
+  missile_damage_total?: number;
+  qt_max_range_gm?: number;
+  power_draw_est?: number;
+  em_signature?: number;
+  ir_signature?: number;
+  pip_speeds?: number[];
+  pip_mismatch_warning?: string | null;
+}
+
+export interface ShipSpecData {
+  pitch_deg_s?: number;
+  yaw_deg_s?: number;
+  roll_deg_s?: number;
+  h2_fuel_capacity?: number;
+  qt_fuel_capacity?: number;
+  qt_base_range_m?: number;
+  base_ir?: number;
+  base_em?: number;
+  installed_totals?: ShipAggregateStats;
+  installed_slots?: number;
+  planned_slots?: number;
+  saved_hangar_ships?: HangarShipSummary[];
+  owned_hangar_ships?: HangarShipEntry[];
+  hangar_status?: HangarShipEntry | null;
+  hardpoint_envelope?: string;
+  all_ships_catalog?: VehicleCatalogEntry[];
 }

@@ -59,6 +59,66 @@ ACTION_REGISTRY: dict[str, ActionDefinition] = {
         description="Toggle Quantum Drive spooling (requires NAV mode).",
         category="flight",
     ),
+    "toggle_cruise_control": ActionDefinition(
+        id="toggle_cruise_control",
+        description="Toggle IFCS Cruise Control to maintain forward thruster speed.",
+        category="flight",
+    ),
+    "power_focus_shields": ActionDefinition(
+        id="power_focus_shields",
+        description="Maximize Engineering / Power Triangle capacitor allocation to Shields.",
+        category="engineering",
+    ),
+    "power_focus_weapons": ActionDefinition(
+        id="power_focus_weapons",
+        description="Maximize Engineering / Power Triangle capacitor allocation to Weapons.",
+        category="engineering",
+    ),
+    "power_focus_thrusters": ActionDefinition(
+        id="power_focus_thrusters",
+        description="Maximize Engineering / Power Triangle capacitor allocation to Thrusters/Engines.",
+        category="engineering",
+    ),
+    "power_reset_focus": ActionDefinition(
+        id="power_reset_focus",
+        description="Reset Engineering / Power Triangle capacitor allocation to balanced 33/33/33.",
+        category="engineering",
+    ),
+    "launch_decoy": ActionDefinition(
+        id="launch_decoy",
+        description="Launch countermeasure decoy flare burst to spoof incoming IR/EM missiles.",
+        category="combat",
+    ),
+    "launch_noise": ActionDefinition(
+        id="launch_noise",
+        description="Deploy countermeasure chaff/noise field to break hostile radar locks.",
+        category="combat",
+    ),
+    "equalize_shields": ActionDefinition(
+        id="equalize_shields",
+        description="Equalize and rebalance shield energy across all four shield quadrants.",
+        category="combat",
+    ),
+    "target_nearest_hostile": ActionDefinition(
+        id="target_nearest_hostile",
+        description="Lock onto the nearest hostile radar contact or active attacker.",
+        category="combat",
+    ),
+    "cycle_gimbal_mode": ActionDefinition(
+        id="cycle_gimbal_mode",
+        description="Cycle weapon gimbal tracking mode (Auto / Fixed / Target-Lock).",
+        category="combat",
+    ),
+    "toggle_mining_mode": ActionDefinition(
+        id="toggle_mining_mode",
+        description="Toggle Mining / Salvage industrial operator mode.",
+        category="industrial",
+    ),
+    "radar_ping": ActionDefinition(
+        id="radar_ping",
+        description="Emit an active 360-degree radar and resource scanner ping.",
+        category="industrial",
+    ),
     "eject": ActionDefinition(
         id="eject",
         description="Emergency pilot ejection seat activation.",
@@ -81,9 +141,63 @@ class ActionExecutor:
         self.store = store
         self.pending_confirmations: dict[str, dict[str, Any]] = {}
         self._dispatch_handler: Callable[[str, dict[str, Any]], tuple[bool, str]] | None = None
+        self._model_switch_handler: Callable[[dict[str, Any]], tuple[bool, str]] | None = None
 
     def set_dispatch_handler(self, handler: Callable[[str, dict[str, Any]], tuple[bool, str]]) -> None:
         self._dispatch_handler = handler
+
+    def set_model_switch_handler(self, handler: Callable[[dict[str, Any]], tuple[bool, str]]) -> None:
+        self._model_switch_handler = handler
+
+    def queue_model_switch_confirmation(
+        self,
+        *,
+        provider: str,
+        model_id: str,
+        model_name: str,
+        tags: list[str],
+        price_label: str,
+        supports_tools: bool = True,
+        reason: str = "",
+        source: str = "llm_tool",
+    ) -> dict[str, Any]:
+        """HARD SYSTEM CONFIRMATION GATE: Holds any AI-proposed LLM switch until explicit human approval."""
+        token = f"confirm_mdl_{uuid.uuid4().hex[:6]}"
+        params = {
+            "provider": provider,
+            "model_id": model_id,
+            "model_name": model_name,
+            "tags": tags,
+            "price_label": price_label,
+            "supports_tools": supports_tools,
+            "reason": reason,
+        }
+        badge = " · ".join(p for p in (", ".join(tags[:4]), price_label) if p)
+        self.pending_confirmations[token] = {
+            "token": token,
+            "kind": "model_switch",
+            "action_id": f"switch_model:{model_id}",
+            "display_label": f"Switch Model → {model_name}",
+            "detail_badge": badge,
+            "parameters": params,
+            "created_at": time.time(),
+        }
+        receipt = self.store.record_receipt(
+            action_id=f"switch_model:{model_id}",
+            parameters={**params, "confirmation_token": token},
+            status="PENDING_CONFIRMATION",
+            reason=(
+                f"System Confirmation Gate held switch to {model_name} ({model_id}) [{badge}]. "
+                "Explicit pilot confirmation required."
+            ),
+            source=source,
+        )
+        receipt["confirmation_token"] = token
+        return receipt
+
+    def get_latest_pending(self) -> dict[str, Any] | None:
+        active = self.list_pending()
+        return active[-1] if active else None
 
     def list_triggerable_actions(self) -> list[dict[str, Any]]:
         return [
@@ -160,6 +274,33 @@ class ActionExecutor:
                 status="REJECTED",
                 reason="Confirmation token expired or not found.",
                 source="pilot_confirmation",
+            )
+        if pending.get("kind") == "model_switch":
+            params = pending["parameters"]
+            mname = params.get("model_name") or params.get("model_id")
+            if not approve:
+                return self.store.record_receipt(
+                    action_id=pending["action_id"],
+                    parameters=params,
+                    status="REJECTED",
+                    reason=f"Cancelled model switch to {mname}. Keeping current active model.",
+                    source="pilot_confirmation",
+                )
+            if self._model_switch_handler is None:
+                return self.store.record_receipt(
+                    action_id=pending["action_id"],
+                    parameters=params,
+                    status="FAILED",
+                    reason="No model switch handler attached.",
+                    source="pilot_confirmation",
+                )
+            ok, detail = self._model_switch_handler(params)
+            return self.store.record_receipt(
+                action_id=pending["action_id"],
+                parameters=params,
+                status="CONFIRMED" if ok else "FAILED",
+                reason=detail,
+                source="pilot_confirmed",
             )
         if not approve:
             return self.store.record_receipt(

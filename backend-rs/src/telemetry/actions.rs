@@ -1,0 +1,304 @@
+//! Transition Authority: 22-Action Registry, Destructive + Model-Switch Safety Confirmation Gate & Receipts.
+
+use crate::config::AetherConfig;
+use crate::rag::store::MemoryStore;
+use crate::telemetry::keybinds::ActionMapsProfile;
+use crate::telemetry::simulator::TelemetrySimulator;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+fn now_epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn is_registered_action(action_id: &str) -> bool {
+    matches!(
+        action_id,
+        "toggle_landing_gear"
+            | "set_master_mode_scm"
+            | "set_master_mode_nav"
+            | "toggle_lights"
+            | "toggle_vtol"
+            | "toggle_doors"
+            | "request_landing"
+            | "spool_quantum"
+            | "toggle_cruise_control"
+            | "power_focus_shields"
+            | "power_focus_weapons"
+            | "power_focus_thrusters"
+            | "power_reset_focus"
+            | "launch_decoy"
+            | "launch_noise"
+            | "equalize_shields"
+            | "target_nearest_hostile"
+            | "cycle_gimbal_mode"
+            | "toggle_mining_mode"
+            | "radar_ping"
+            | "eject"
+            | "self_destruct"
+    )
+}
+
+pub fn is_destructive_action(action_id: &str) -> bool {
+    matches!(action_id, "eject" | "self_destruct")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingConfirmation {
+    pub token: String,
+    pub kind: String,
+    pub action_id: String,
+    pub display_label: String,
+    pub detail_badge: String,
+    pub parameters: Value,
+    pub created_at: f64,
+}
+
+pub struct ActionExecutor {
+    store: Arc<MemoryStore>,
+    pending: Mutex<HashMap<String, PendingConfirmation>>,
+}
+
+impl ActionExecutor {
+    pub fn new(store: Arc<MemoryStore>) -> Self {
+        Self {
+            store,
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn list_pending(&self) -> Vec<PendingConfirmation> {
+        let now = now_epoch();
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| now - v.created_at <= 120.0);
+        let mut items: Vec<PendingConfirmation> = guard.values().cloned().collect();
+        items.sort_by(|a, b| a.created_at.partial_cmp(&b.created_at).unwrap_or(std::cmp::Ordering::Equal));
+        items
+    }
+
+    pub fn get_latest_pending(&self) -> Option<PendingConfirmation> {
+        self.list_pending().into_iter().last()
+    }
+
+    pub fn queue_model_switch_confirmation(
+        &self,
+        provider: &str,
+        model_id: &str,
+        model_name: &str,
+        tags: &[String],
+        price_label: &str,
+        supports_tools: bool,
+        reason: &str,
+        source: &str,
+    ) -> Value {
+        let token = format!("confirm_mdl_{}", &Uuid::new_v4().simple().to_string()[..6]);
+        let params = json!({
+            "provider": provider,
+            "model_id": model_id,
+            "model_name": model_name,
+            "tags": tags,
+            "price_label": price_label,
+            "supports_tools": supports_tools,
+            "reason": reason,
+        });
+        let tag_str = tags.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+        let badge = [tag_str, price_label.to_string()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let entry = PendingConfirmation {
+            token: token.clone(),
+            kind: "model_switch".into(),
+            action_id: format!("switch_model:{model_id}"),
+            display_label: format!("Switch Model -> {model_name}"),
+            detail_badge: badge.clone(),
+            parameters: params.clone(),
+            created_at: now_epoch(),
+        };
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), entry);
+
+        let mut p_with_tok = params;
+        if let Some(obj) = p_with_tok.as_object_mut() {
+            obj.insert("confirmation_token".into(), json!(token));
+        }
+        let mut rcpt = self.store.record_receipt(
+            &format!("switch_model:{model_id}"),
+            &p_with_tok,
+            "PENDING_CONFIRMATION",
+            &format!("System Confirmation Gate held switch to {model_name} ({model_id}) [{badge}]. Explicit pilot confirmation required."),
+            source,
+        );
+        if let Some(obj) = rcpt.as_object_mut() {
+            obj.insert("confirmation_token".into(), json!(token));
+        }
+        rcpt
+    }
+
+    pub fn execute_ship_action(
+        &self,
+        action_id: &str,
+        parameters: Value,
+        source: &str,
+        confirmed: bool,
+        sim: &Mutex<TelemetrySimulator>,
+        keybinds: &Mutex<ActionMapsProfile>,
+        keybind_bridge_enabled: bool,
+    ) -> Value {
+        if !is_registered_action(action_id) {
+            return self.store.record_receipt(
+                action_id,
+                &parameters,
+                "REJECTED",
+                &format!("Unknown or unregistered action '{action_id}'. Transition Authority refused execution."),
+                source,
+            );
+        }
+
+        if is_destructive_action(action_id) && !confirmed {
+            let token = format!("confirm_{}", &Uuid::new_v4().simple().to_string()[..6]);
+            let entry = PendingConfirmation {
+                token: token.clone(),
+                kind: "destructive".into(),
+                action_id: action_id.to_string(),
+                display_label: action_id.replace('_', " "),
+                detail_badge: "DESTRUCTIVE SAFETY GATE".into(),
+                parameters: parameters.clone(),
+                created_at: now_epoch(),
+            };
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(token.clone(), entry);
+
+            let mut p_with_tok = parameters;
+            if let Some(obj) = p_with_tok.as_object_mut() {
+                obj.insert("confirmation_token".into(), json!(token));
+            }
+            let mut rcpt = self.store.record_receipt(
+                action_id,
+                &p_with_tok,
+                "PENDING_CONFIRMATION",
+                &format!("Safety Gate held destructive action '{action_id}'. Explicit pilot confirmation required."),
+                source,
+            );
+            if let Some(obj) = rcpt.as_object_mut() {
+                obj.insert("confirmation_token".into(), json!(token));
+            }
+            return rcpt;
+        }
+
+        let kb = keybinds.lock().unwrap_or_else(|e| e.into_inner());
+        let (ok, detail) = sim
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dispatch_game_action(action_id, keybind_bridge_enabled, &kb);
+        self.store.record_receipt(
+            action_id,
+            &parameters,
+            if ok { "CONFIRMED" } else { "FAILED" },
+            &detail,
+            source,
+        )
+    }
+
+    pub fn confirm_pending(
+        &self,
+        token: &str,
+        approve: bool,
+        cfg: &Mutex<AetherConfig>,
+        sim: &Mutex<TelemetrySimulator>,
+        keybinds: &Mutex<ActionMapsProfile>,
+    ) -> Value {
+        let resolved_tok = if token == "latest" || token.is_empty() {
+            self.get_latest_pending()
+                .map(|p| p.token)
+                .unwrap_or_else(|| token.to_string())
+        } else {
+            token.to_string()
+        };
+
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resolved_tok);
+
+        let Some(p) = pending else {
+            return self.store.record_receipt(
+                "unknown",
+                &json!({"confirmation_token": token}),
+                "REJECTED",
+                "Confirmation token expired or not found.",
+                "pilot_confirmation",
+            );
+        };
+
+        if p.kind == "model_switch" {
+            let mname = p.parameters["model_name"]
+                .as_str()
+                .or_else(|| p.parameters["model_id"].as_str())
+                .unwrap_or("requested model");
+            if !approve {
+                return self.store.record_receipt(
+                    &p.action_id,
+                    &p.parameters,
+                    "REJECTED",
+                    &format!("Cancelled model switch to {mname}. Keeping current active model."),
+                    "pilot_confirmation",
+                );
+            }
+            let prov = p.parameters["provider"].as_str().unwrap_or("openrouter");
+            let mid = p.parameters["model_id"].as_str().unwrap_or("");
+            {
+                let mut c = cfg.lock().unwrap_or_else(|e| e.into_inner());
+                c.llm_provider = prov.to_string();
+                if prov == "openrouter" && !mid.is_empty() {
+                    c.openrouter_model = mid.to_string();
+                } else if prov == "player2" && !mid.is_empty() {
+                    c.player2_model = mid.to_string();
+                }
+                c.save_to_disk();
+            }
+            let msg = format!("Confirmed! Switched active AI engine to {mname} ({mid}).");
+            return self.store.record_receipt(
+                &p.action_id,
+                &p.parameters,
+                "CONFIRMED",
+                &msg,
+                "pilot_confirmed",
+            );
+        }
+
+        if !approve {
+            return self.store.record_receipt(
+                &p.action_id,
+                &p.parameters,
+                "REJECTED",
+                "Pilot cancelled destructive action at Safety Gate.",
+                "pilot_confirmation",
+            );
+        }
+
+        let kb_enabled = cfg.lock().unwrap_or_else(|e| e.into_inner()).keybind_bridge_enabled;
+        self.execute_ship_action(
+            &p.action_id,
+            p.parameters,
+            "pilot_confirmed",
+            true,
+            sim,
+            keybinds,
+            kb_enabled,
+        )
+    }
+}

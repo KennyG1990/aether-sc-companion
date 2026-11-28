@@ -43,6 +43,36 @@ class IncomingMissileThreat(BaseModel):
     eta_sec: float = 3.8
 
 
+class RadarContact(BaseModel):
+    contact_id: str = "rad_1"
+    label: str = "Hostile Cutlass Black"
+    ship_name: str = "Drake Cutlass Black"
+    hostile: bool = True
+    bearing_clock: str = "two o'clock"
+    distance_m: float = 3800.0
+    speed_mps: float = 220.0
+
+
+class ScannerSignature(BaseModel):
+    scan_id: str = "scn_1"
+    kind: str = "MINING_DEPOSIT"  # MINING_DEPOSIT | QUANTANIUM | SALVAGE_PANELS | GEM_CLUSTER | DERELICT
+    label: str = "Quantanium Asteroid Cluster"
+    ore_name: str = "Quantanium"
+    bearing_clock: str = "twelve o'clock"
+    distance_m: float = 1450.0
+    mass: float = 6800.0
+    instability: float = 6.4
+    overcharge_pct: float = 0.0  # > 80 triggers mining overcharge warning!
+    volatile_timer_sec: float | None = None
+
+
+class IncomingCommCall(BaseModel):
+    call_id: str = "call_1"
+    caller_name: str = "Steve"
+    caller_type: str = "PLAYER"  # PLAYER | ATC | NPC | DISTRESS_BEACON
+    channel: str = "Direct Hail"
+
+
 class ShipTelemetry(BaseModel):
     timestamp: float = Field(default_factory=time.time)
     source: str = "simulator"  # simulator | grpc_live
@@ -68,9 +98,18 @@ class ShipTelemetry(BaseModel):
     quantum_spooling: bool = False
     in_quantum: bool = False
     flight_assist: bool = True
+    cruise_control: bool = False
+    mining_mode: bool = False
+    power_allocation: str = "BALANCED"  # BALANCED | SHIELDS | WEAPONS | THRUSTERS
+    gimbal_mode: str = "AUTO"  # AUTO | FIXED | TARGET_LOCK
+    decoy_count: int = 48
+    noise_count: int = 24
     under_fire: bool = False
     radar_locks: list[RadarLockThreat] = Field(default_factory=list)
     incoming_missiles: list[IncomingMissileThreat] = Field(default_factory=list)
+    radar_contacts: list[RadarContact] = Field(default_factory=list)
+    scanner_signatures: list[ScannerSignature] = Field(default_factory=list)
+    incoming_calls: list[IncomingCommCall] = Field(default_factory=list)
     alert_level: str = "NOMINAL"  # NOMINAL | CAUTION | COMBAT
     vitals: PlayerVitals = Field(default_factory=PlayerVitals)
 
@@ -101,6 +140,7 @@ class AllyShipState(BaseModel):
     incoming_missile: bool = False
     incapacitated: bool = False
     shard_id: str = ""
+    kos_alert_handle: str = ""
     last_seen: float = Field(default_factory=time.time)
     relay_source: str = "simulated"
 
