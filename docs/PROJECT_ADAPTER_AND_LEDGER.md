@@ -83,13 +83,13 @@ IMPLEMENT:
 VALIDATE:
 - Isolated `:8786` capture & teardown: `0` console/page/HTTP errors; `:8786` & `:8785` freed (`LISTEN_8786=0`, `LISTEN_8785=0`).
 - Local static hype-site verification on `http://127.0.0.1:8799/` (`BROWSER_HOST_FACTS`, `final_step_591.png` inspected via `read_file`): `desktopScrollWidth=1265` (`desktopOverflowPx=0`, `0` overlaps), `mobileScrollWidth=375` (`mobileOverflowPx=0`), all 4 HUD tabs (`416x260` loaded), all 4 filter pills (`combat=3, trade=4, sandbox=2, all=9`), `SPEC-912` Lie Detector sim mood shift (`NOMINAL -> COMBAT -> NOMINAL`), `0` console/page/HTTP `>=400` errors; `:8799` cleaned up (`LISTEN_8799=0`).
-- Rust regression suite (`cargo test`), public-repo privacy gate (`0` hits), `dev -> main` fast-forward promotion, GitHub Pre-Release `v0.9.5-alpha` (`dist\AETHER.exe` + `.sha256`), and live GitHub Pages (`main:/docs`) deployment verification executed cleanly on promotion.
+- Rust regression suite (`cargo test`: `45 passed; 0 failed`), public-repo privacy gate (`0` hits), `dev -> main` fast-forward promotion, GitHub Pre-Release `v0.9.5-alpha` & public Latest Release `v0.9.5` (`isPrerelease: false`, `dist\AETHER.exe` `17,164,800` bytes + `.sha256`), and live GitHub Pages (`main:/docs`, `HTTP 200`) verified cleanly.
 
 REVIEW:
-- All authorized deliverables (`LICENSE`, `README.md`, 4 clean screenshots, interactive `docs/index.html`, `dev -> main`, `v0.9.5-alpha` pre-release, GitHub Pages) `done (evidenced)` and privacy-verified.
+- All authorized deliverables (`LICENSE`, `README.md` with `/releases/latest/download/AETHER.exe`, 4 clean screenshots, interactive `docs/index.html`, `dev -> main`, `v0.9.5` public Latest Release, GitHub Pages) `done (evidenced)` and privacy-verified.
 
 CLOSE:
-- Ready to promote `dev -> main`, publish `v0.9.5-alpha`, enable GitHub Pages, and hand user an actionable launch playbook. Suggested commit title: `docs(launch): add GPL-3.0 license, overhaul v0.9.5 README, and launch holographic GitHub Pages site`
+- Published `v0.9.5` as public Latest GitHub Release (`--latest`, `isPrerelease: false`) alongside live GitHub Pages (`https://kennyg1990.github.io/aether-sc-companion/`) while keeping local branch on `dev`. Suggested commit title: `release(v0.9.5): promote v0.9.5 to public Latest GitHub Release and wire direct EXE download links`
 
 AAR:
 - Triggers: Initial capture of Tactical & Log tab needed fresh clean screenshot using fictional handles (`ValkyrieTwo, NovaSix`) to avoid exposing personal test handle from an earlier screenshot; pre-stage review of `docs/index.html` caught 4 literal Markdown backticks inside HTML headings/cards.
