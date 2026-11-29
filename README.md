@@ -6,13 +6,13 @@
 
 ### *Your ship has a hull. Give it a mind.*
 
-[![Release v0.9.5-alpha](https://img.shields.io/badge/release-v0.9.5--alpha-00f0ff?style=for-the-badge&logo=github)](https://github.com/KennyG1990/aether-sc-companion/releases/tag/v0.9.5-alpha)
+[![Latest Release v0.9.5](https://img.shields.io/badge/release-v0.9.5-00f0ff?style=for-the-badge&logo=github)](https://github.com/KennyG1990/aether-sc-companion/releases/tag/v0.9.5)
 [![Live Hype Deck](https://img.shields.io/badge/Hype_Deck-Live_Site-16f2b3?style=for-the-badge&logo=googlechrome&logoColor=white)](https://kennyg1990.github.io/aether-sc-companion/)
-[![Single EXE 16.4 MB](https://img.shields.io/badge/Windows_EXE-16.4_MB_Static_Rust-00f0ff?style=for-the-badge&logo=rust)](https://github.com/KennyG1990/aether-sc-companion/releases/tag/v0.9.5-alpha)
+[![Single EXE 16.4 MB](https://img.shields.io/badge/Windows_EXE-16.4_MB_Static_Rust-00f0ff?style=for-the-badge&logo=rust)](https://github.com/KennyG1990/aether-sc-companion/releases/latest/download/AETHER.exe)
 [![EAC Safe Zero Memory Reads](https://img.shields.io/badge/EAC_Safety-Zero_Memory_Hooks-16f2b3?style=for-the-badge&logo=shield)](https://github.com/KennyG1990/aether-sc-companion#100-easy-anti-cheat-eac-safe--hardened-security)
 [![License GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-ffb020?style=for-the-badge)](./LICENSE)
 
-**[Launch the Interactive Hype Deck](https://kennyg1990.github.io/aether-sc-companion/)** · **[Download `AETHER.exe` (v0.9.5-alpha)](https://github.com/KennyG1990/aether-sc-companion/releases/tag/v0.9.5-alpha)** · **[Browse Capabilities](#wait-it-does-what--9-things-nobody-expects)** · **[Quick Start](#60-second-quick-start-windows-1011)**
+**[Launch the Interactive Hype Deck](https://kennyg1990.github.io/aether-sc-companion/)** · **[Download `AETHER.exe` (v0.9.5)](https://github.com/KennyG1990/aether-sc-companion/releases/latest/download/AETHER.exe)** · **[Release Notes](https://github.com/KennyG1990/aether-sc-companion/releases/tag/v0.9.5)** · **[Browse Capabilities](#wait-it-does-what--9-things-nobody-expects)** · **[Quick Start](#60-second-quick-start-windows-1011)**
 
 <br/>
 
@@ -133,7 +133,7 @@ AETHER was architected from line one to respect Cloud Imperium Games' boundaries
 ## 60-Second Quick Start (Windows 10/11)
 
 ### Option A — Instant Run (No API Keys Needed)
-1. Download **`AETHER.exe`** (`16.4 MB`) from the **[Latest Release](https://github.com/KennyG1990/aether-sc-companion/releases/tag/v0.9.5-alpha)** (optional integrity check against `AETHER.exe.sha256` below).
+1. Download **[`AETHER.exe` (`16.4 MB`)](https://github.com/KennyG1990/aether-sc-companion/releases/latest/download/AETHER.exe)** directly or open the **[Latest Release (`v0.9.5`)](https://github.com/KennyG1990/aether-sc-companion/releases/tag/v0.9.5)** (optional integrity check against `AETHER.exe.sha256` below).
 2. Double-click `AETHER.exe` (single-file portable launcher — you can also click **Install AETHER** inside the launcher to copy cleanly to `C:\Games\AETHER` with Start Menu / Desktop shortcuts and clean uninstaller).
 3. Click **Launch AETHER** and talk or type right away — **Offline Demo Co-Pilot**, the **17 Hz Combat Simulator**, **3D Shipyard**, **Holo-Deck**, **AI Fixer**, **Klescher / Mo.Trader Calculators**, and **Game.log Forensics** all run locally out of the box with zero API keys.
 
