@@ -29,6 +29,7 @@ use uuid::Uuid;
 const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub const MAX_WIRE_BYTES: usize = 4096;
 pub const MAX_PEERS_PER_ROOM: usize = 24;
+pub const MAX_LOBBY_ROOMS: usize = 64;
 
 static TAG_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\[(?:SYSTEM|RECEIPT|ADMIN|OVERRIDE)[^\]]*\]").unwrap());
@@ -165,8 +166,9 @@ pub fn generate_invite_code() -> String {
 
 pub fn derive_lobby_keys(invite_code: &str) -> Result<(String, [u8; 32]), String> {
     let norm = normalize_invite_code(invite_code);
-    if norm.len() < 10 {
-        return Err("Invite code must be at least 10 characters.".into());
+    let distinct: HashSet<char> = norm.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if norm.len() < 12 || distinct.len() < 4 {
+        return Err("Invite code must be at least 12 characters with sufficient entropy.".into());
     }
     let mut hasher = Sha256::new();
     hasher.update(b"aether-lobby-room-v1:");
@@ -208,7 +210,7 @@ pub fn decrypt_state_packet(
     wire_obj: &Value,
     invite_code: &str,
     max_age_sec: f64,
-    seen_nonces: Option<&mut VecDeque<String>>,
+    seen_nonces: Option<&mut VecDeque<(String, f64)>>,
 ) -> Result<SquadStatePacket, String> {
     if wire_obj["v"].as_u64() != Some(1) {
         return Err("Unsupported encrypted envelope version.".into());
@@ -216,8 +218,10 @@ pub fn decrypt_state_packet(
     let (room_token, key) = derive_lobby_keys(invite_code)?;
     let nonce_b64 = wire_obj["n"].as_str().unwrap_or("");
     let c_b64 = wire_obj["c"].as_str().unwrap_or("");
+    let now = now_epoch();
+    let keep_window = if max_age_sec > 0.0 { max_age_sec + 5.0 } else { 35.0 };
     if let Some(ref seen) = seen_nonces {
-        if seen.iter().any(|s| s == nonce_b64) {
+        if seen.iter().any(|(s, ts)| s == nonce_b64 && now - *ts <= keep_window) {
             return Err("Replayed packet nonce rejected.".into());
         }
     }
@@ -240,14 +244,18 @@ pub fn decrypt_state_packet(
     let raw_pkt: SquadStatePacket = serde_json::from_slice(&plaintext)
         .map_err(|e| format!("Schema violation or unauthorized field rejected: {e}"))?;
     let pkt = raw_pkt.sanitized()?;
-    if max_age_sec > 0.0 && (now_epoch() - pkt.timestamp).abs() > max_age_sec {
+    if max_age_sec > 0.0 && (now - pkt.timestamp).abs() > max_age_sec {
         return Err("Stale or replayed squad state packet rejected (>30s skew).".into());
     }
     if let Some(seen) = seen_nonces {
-        if seen.len() >= 256 {
-            seen.pop_front();
+        while let Some((_, front_ts)) = seen.front() {
+            if now - *front_ts > keep_window || seen.len() >= 4096 {
+                seen.pop_front();
+            } else {
+                break;
+            }
         }
-        seen.push_back(nonce_b64.to_string());
+        seen.push_back((nonce_b64.to_string(), now));
     }
     Ok(pkt)
 }
@@ -260,6 +268,9 @@ pub struct EncryptedLobbyRelayHub {
 impl EncryptedLobbyRelayHub {
     pub fn join(&self, room_token: &str) -> Result<(String, broadcast::Receiver<(String, String)>), String> {
         let mut guard = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(room_token) && guard.len() >= MAX_LOBBY_ROOMS {
+            return Err("Lobby relay hub is at maximum room capacity (64).".into());
+        }
         let entry = guard.entry(room_token.to_string()).or_insert_with(|| {
             let (tx, _) = broadcast::channel(64);
             (tx, HashSet::new())
@@ -313,7 +324,7 @@ pub struct LobbyInnerState {
     pub peers: HashMap<String, SquadStatePacket>,
     pub peer_allies: HashMap<String, AllyShipState>,
     pub last_error: Option<String>,
-    pub seen_nonces: VecDeque<String>,
+    pub seen_nonces: VecDeque<(String, f64)>,
 }
 
 impl EncryptedLobbyClient {

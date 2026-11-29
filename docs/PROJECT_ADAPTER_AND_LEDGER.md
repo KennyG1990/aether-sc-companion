@@ -43,6 +43,8 @@
 - **Hazard — Narrow-NBSP (`\u{202f}`) Converting Thousands Digits Into Space-Separated Speech (`router.rs`):** Converting `\u{202f}` blindly to `" "` turned `30\u{202f}321` and `100\u{202f}%` into `"30 321"` and `"100 %"`. Normalize `NBSP_THOUSANDS_RE` (`${1},${2}`) before `\u{202f}` -> `" "`, followed by `SPACE_AUEC_THOUSANDS_RE` and `PCT_SPACE_RE`.
 - **Hazard — `dist\AETHER.exe` `windows_subsystem = "windows"` CLI & `/api/health` QA Traps (`main.rs`):** `AETHER.exe` only parses `--headless-smoke [--smoke-out]` and `--headless-server [--port]`; passing unrecognized flags such as `--help` boots the full Desktop GUI on `:8785`, and `GET /api/health` returns `{"name": "AETHER", "version": ...}` (no `"ok"` field). When running `AETHER.exe --headless-server` as an isolated QA daemon on Windows PowerShell, wrap `$p = Start-Process ... -PassThru; $p.WaitForExit()` inside a daemon task so PowerShell does not exit immediately and get reaped.
 - **Lesson — Rollup `manualChunks` Path Normalization on Windows (`vite.config.ts`):** Always normalize `id.replace(/\\/g, "/")` inside `manualChunks(id)` before matching `/node_modules/.../` so Windows paths split `three-core`, `three-engine`, `react-vendor`, and `ui-icons` identically across OSes.
+- **Hazard — `.trim_start_matches('/')` Before `Path::components` SPA Sanitization (`main.rs`):** Stripping all leading `'/'` enabled protocol-relative `//host/share` inputs and left Windows drive-letter `C:/Windows/win.ini` paths able to resolve on Windows hosts when serving disk fallbacks. Check `raw.contains("//")` before stripping at most one `'/'`, reject `:`, `\`, `\0`, `..`, and non-`Normal` components in `sanitize_spa_relative_path`, and enforce canonical prefix containment.
+- **Lesson — Packaged `.exe` Data & WebView2 Cache Isolation + Static CRT (`config.rs`, `desktop.rs`, `.cargo/config.toml`):** Gate dev-workspace fallback with explicit `is_dev_workspace()` so standalone `AETHER.exe` defaults to `%LOCALAPPDATA%\AETHER\data` (unless `AETHER_DATA_DIR` or `portable_data.flag` is set), initialize WebView2 via `wry::WebContext::new(Some(resolve_data_dir().join("webview2")))` so `AETHER.exe.WebView2` never litters beside the binary, and link MSVC CRT statically (`+crt-static`) with `0` `VCRUNTIME`/`UCRT` DLL imports.
 
 ---
 
@@ -53,6 +55,55 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ---
 
 ## Task History
+
+```text
+Task: AETHER v0.9.5 — Pre-Release Clean-PC Portability & Security Hardening
+Lane: FULL | Status: SPECIFIED -> VERIFIED
+
+BASELINE:
+- Branch `dev` at `149fd71` (`main` untouched at `a1078e0`); `LISTEN_8785=0`, `LISTEN_8786=0`, `backend/data/aether_settings.json` unchanged (`SHA256=<local-settings-sha256-unchanged>`), `<StarCitizen>\LIVE\Game.log` (`11859` bytes).
+- Pre-release audit `[REPRODUCED]` gaps blocking clean-PC deployment & loopback defense-in-depth: dynamic MSVC CRT dependency (`VCRUNTIME`/`UCRT`), packaged `AETHER.exe` defaulting data near binary/CWD when absent dev markers existed, missing HKCU install/uninstall registry metadata, WebView2 creating `<exe>.WebView2` sidecar folder, limited Star Citizen drive/RSI launcher discovery, unguarded `C:/` / `//` SPA path resolution, missing `Host` DNS-rebinding & `Sec-Fetch-Site` middleware, unescaped OAuth callback HTML + unbounded PKCE state maps, silent plaintext fallback on DPAPI error, unrestricted Explorer open-folder + `.cmd` variable interpolation, unvalidated `voice_id` & rate-limit gaps, and un-capped lobby rooms / non-`wss://` public relay URLs / unbounded replay nonces.
+
+RECONCILE:
+- Audited `backend-rs/Cargo.toml`, `backend-rs/src/{main.rs,config.rs,installer.rs,desktop.rs,security.rs}`, `backend-rs/src/integrations/spotify.rs`, `backend-rs/src/llm/catalog.rs`, `backend-rs/src/network/lobby.rs`, `backend-rs/src/voice/tts.rs`, `backend-rs/src/telemetry/{gamelog.rs,grpc_bridge.rs,keybinds.rs}`, and `frontend/src/components/LauncherExperience.tsx`.
+- Verified `WebView2LoaderStatic.lib` emits only `uuid.lib` / `ole32.lib` (no `/MD` conflict with `+crt-static`) and `wry-0.58.2` `WebContext::new` + `WebViewBuilder::new_with_web_context` produces `'static` webviews.
+- Capability-map delta: Added static CRT MSVC linkage, `%LOCALAPPDATA%\AETHER\data` + `webview2` packaged isolation, HKCU install/uninstall registration + safe uninstaller, dynamic `C:`-`Z:` + RSI `libraryFolder` Star Citizen discovery, strict SPA path sanitization, loopback `Host` + port-scoped `Origin` + `Sec-Fetch-Site` middleware, escaped CSP OAuth HTML + bounded TTL PKCE maps, strict DPAPI encryption, `voice_id` & upload/rate guards, and `wss://` relay + bounded lobby/nonce caps.
+
+PLAN:
+- In-scope: `backend-rs/.cargo/config.toml`, `backend-rs/src/{main.rs,config.rs,installer.rs,desktop.rs,security.rs}`, `backend-rs/src/integrations/spotify.rs`, `backend-rs/src/llm/catalog.rs`, `backend-rs/src/network/lobby.rs`, `backend-rs/src/voice/tts.rs`, `backend-rs/src/telemetry/{gamelog.rs,grpc_bridge.rs,keybinds.rs}`, `frontend/src/components/LauncherExperience.tsx`, `docs/PROJECT_ADAPTER_AND_LEDGER.md`, GitHub Issue #1.
+- Out-of-scope: Editing Notion, mutating `main`, publishing a GitHub Release, touching `:8785`, `backend/data/aether_settings.json`, or retail `Game.log`, or writing HKCU install keys during automated tests.
+- Post-lock note: Initial `cargo test` failed 1/45 on `"//evil.example/share/a"` because `.trim_start_matches('/')` stripped leading slashes before component checks; fixed in `sanitize_spa_relative_path`. Also moved 4 test-only imports in `src/main.rs` into `#[cfg(test)] mod tests` for zero release compiler warnings.
+
+IMPLEMENT:
+- `backend-rs/.cargo/config.toml`: Added `target.x86_64-pc-windows-msvc` `rustflags = ["-C", "target-feature=+crt-static"]`.
+- `backend-rs/src/config.rs`: Added `is_dev_workspace()`, updated `is_packaged_release()`, and enforced `dpapi_encrypt_secret_strict` without silent plaintext fallback in `save_to_disk()`.
+- `backend-rs/src/installer.rs`: Replaced `APP_VERSION` with `crate::AETHER_VERSION`, added `write_install_registry_keys` (gated on `source_exe_override.is_none()`), zero-interpolation `Uninstall-AETHER.cmd`, `C:\Games\AETHER` example, and `is_allowed_explorer_dir` + UNC guard in `open_folder_in_explorer`.
+- `backend-rs/src/desktop.rs`: Dynamic Edge/Chrome lookup via `ProgramFiles(x86)`/`ProgramFiles`/`LOCALAPPDATA`, `127.0.0.1:` check, and `wry::WebContext` storing WebView2 profile in `resolve_data_dir().join("webview2")`.
+- `backend-rs/src/telemetry/{grpc_bridge.rs,gamelog.rs,keybinds.rs}`: Added `candidate_sc_install_dirs()` scanning `%APPDATA%\rsilauncher\settings.json` + drives `'C'..='Z'` across `LIVE`/`PTU`/`EPTU`/`TECH-PREVIEW`.
+- `backend-rs/src/security.rs`, `integrations/spotify.rs`, `llm/catalog.rs`, `voice/tts.rs`, `network/lobby.rs`, `main.rs`, `frontend/src/components/LauncherExperience.tsx`: Bumped version to `"0.9.5"`; implemented `sanitize_spa_relative_path` + canonical guard, `request_security_guard` (`Host`, port-scoped `Origin`, `Sec-Fetch-Site`), `escape_html` + `Content-Security-Policy` + `nosniff` + 64-entry TTL PKCE maps, DPAPI buffer zeroization, wired `player2_mcp_url`, `is_valid_voice_id`, TTS/economy/shipyard/install rate limits + 2,000-char TTS limit + 10 MB `/api/stt/transcribe` `DefaultBodyLimit`, isolated temp `run_headless_smoke`, `wss://` public relay policy, `MAX_LOBBY_ROOMS = 64`, 12-char / 4-distinct-char invite check, timestamped `seen_nonces` (`4096` cap), and 4 `test_v095_*` regression tests.
+
+VALIDATE:
+- Rust (`cd backend-rs; cargo test`): **`45 passed; 0 failed`** (`2.66s`, `0` warnings, incl. `test_v095_portability_explorer_guard_and_safe_uninstaller`, `test_v095_dns_rebinding_host_guard_and_sec_fetch_site`, `test_v095_spa_path_guard_blocks_windows_drive_unc_and_traversal`, `test_v095_voice_id_guard_relay_wss_policy_and_lobby_caps`).
+- Python (`cd backend; .\.venv\Scripts\python.exe -m pytest -q`): **`30 passed, 1 warning`** (`8.84s`, third-party Starlette deprecation).
+- Packaging & Smoke (`.\build-exe.ps1`): **exit `0`**, Vite SPA built in `4.50s` (`9` chunks, all `< 500 kB`, largest `three-engine` `324.92 kB`); Rust release build **`0` warnings**; `dist\AETHER.exe` (`17,164,800` bytes / `16.37 MB`); `--headless-smoke` **exit `0`** (`ok: true`, `port: 18890`, `root_status: 200`, `spa_dist_ready: true`, `hosas_listener_running: true`, isolated Temp `data_dir`); `WEBVIEW2_SIDECAR_EXISTS=False`.
+- PE CRT Import Scan (`dist\AETHER.exe`): `ALL_CRT_DLL_HITS: []` (`STATIC_CRT_VERIFIED: 0 VCRUNTIME/UCRT DLL imports`).
+- Live isolated `:8786` Security & Portability HTTP Checks: `GET /api/health` -> `200` (`AETHER`, `0.9.5`, `rust-axum`); `GET /C:/Windows/win.ini` -> **`403`**; `GET /api/config` (`Host: evil.example:8786`) -> **`403`**; `POST /api/mood` (`Sec-Fetch-Site: cross-site`, `Sec-Fetch-Mode: cors`) -> **`403`**; `POST /api/tts/speak` (`voice_id: "../../v1/user"`) -> **`400`**; `POST /api/launcher/open-folder` (`C:\Windows\System32`) -> `200` (`ok: false`); `GET /api/spotify/callback?code=x&state=%3Cscript%3Ealert(1)%3C/script%3E` -> `200`, `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`, `X-Content-Type-Options: nosniff`, `HAS_SCRIPT: False`.
+- Rendered `1280×800` Chromium Verification (`BROWSER_HOST_FACTS` origin `http://127.0.0.1:8786`, screenshot `final_step_563.png` inspected via `read_file`): Launcher rendered `DESKTOP EXE · v0.9.5` (`0px` overlap), `Launch AETHER` -> Core HUD -> Settings modal -> Shipyard drawer (`48` cards, `Select Ship`, `NO ACTIVE VESSEL`, `0px` overlap), **`0` console errors**, **`0` page errors**, **`0` HTTP `>=400` responses**.
+- Teardown verified: `LISTEN_8786=0`, `LISTEN_8785=0`, `WEBVIEW2_SIDECAR_EXISTS=False`, `SCRATCH_8786_EXISTS=False`, `backend/data/aether_settings.json` hash unchanged (`<local-settings-sha256-unchanged>`), `<StarCitizen>\LIVE\Game.log` (`11859` bytes) untouched.
+
+REVIEW:
+- All `v0.9.5` portability (5) and security (7) acceptance criteria & negative paths `done (evidenced)`. Clean release compiler output (`0` warnings) and `0` overlap in rendered `1280×800` UI.
+
+CLOSE:
+- All clean-PC portability blockers and local-daemon security findings for `v0.9.5` resolved and committed/pushed on `dev`; `dist\AETHER.exe` is ready for public GitHub pre-release on explicit user approval. Suggested commit title: `release(v0.9.5): fix clean-PC data/WebView2/CRT portability and harden SPA path, DNS rebinding, DPAPI & API security`
+
+AAR:
+- Triggers: `sanitize_spa_relative_path` double-slash `//` failure caught on first `cargo test`; release build caught 4 test-only imports emitting `unused_imports`; initial live Python test asserted snake_case `'invalid_voice_id'` rather than returned `'Invalid voice_id format.'`.
+- Sustain: Automated PE DLL import scanning + raw `http.client` live attack probes (`Host`, `C:/`, `Sec-Fetch-Site`, XSS OAuth, `voice_id` traversal, Explorer path jail) paired with Chromium WebUI regression caught every edge cleanly without mutating user settings or ports.
+- Improve approach: Check `//` before trimming `'/'` on Windows path guards, import test-only symbols inside `#[cfg(test)] mod tests`, and test exact JSON error strings cleanly.
+- Improve tools: No tool blockers (`IsDaemon: true` + `.WaitForExit()` and `http.client` raw socket requests verified live guards cleanly).
+- Highest-risk evidenced weakness: Clean-PC runtime portability depends on zero dynamic CRT imports and isolated `%LOCALAPPDATA%\AETHER` WebView2/data paths -> evidenced via `+crt-static` PE scan (`0` CRT DLL hits), `WebContext` cache routing (`WEBVIEW2_SIDECAR_EXISTS=False`), and live `:8786` Chromium walkthrough.
+```
 
 ```text
 Task: AETHER v0.9.4 — BL-004 Frontend Bundle Chunk Code-Splitting (< 500 kB) & BL-006 Shipyard Hangar Bar / Picker Polish

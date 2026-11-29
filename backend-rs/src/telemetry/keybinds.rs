@@ -65,17 +65,10 @@ pub fn discover_actionmaps_path(configured_exe: &str) -> Option<PathBuf> {
             }
         }
     }
-    for drive in ["G:", "C:", "D:", "E:", "F:"] {
-        for rel in [
-            r"StarCitizen\LIVE\user\client\0\Profiles\default\actionmaps.xml",
-            r"Roberts Space Industries\StarCitizen\LIVE\user\client\0\Profiles\default\actionmaps.xml",
-            r"Program Files\Roberts Space Industries\StarCitizen\LIVE\user\client\0\Profiles\default\actionmaps.xml",
-            r"Games\StarCitizen\LIVE\user\client\0\Profiles\default\actionmaps.xml",
-        ] {
-            let cand = PathBuf::from(format!("{drive}\\{rel}"));
-            if cand.is_file() {
-                return Some(cand);
-            }
+    for dir in crate::telemetry::grpc_bridge::candidate_sc_install_dirs() {
+        let cand = dir.join(r"user\client\0\Profiles\default\actionmaps.xml");
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     None

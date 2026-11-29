@@ -387,6 +387,17 @@ impl OpenRouterCatalogAndAuth {
         {
             let mut g = self.pending_pkce.lock().unwrap_or_else(|e| e.into_inner());
             g.retain(|_, (_, ts)| now - *ts < 900.0);
+            while g.len() >= 64 {
+                if let Some(oldest) = g
+                    .iter()
+                    .min_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(k, _)| k.clone())
+                {
+                    g.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
             g.insert(state.clone(), (verifier, now));
         }
 

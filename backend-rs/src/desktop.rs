@@ -1,8 +1,8 @@
 //! Native Rust Desktop Shell (`tao` + `wry` Edge WebView2) & 100% EAC-Safe Click-Through Star Citizen HUD Overlay.
 
 use std::net::TcpListener;
-use std::path::Path;
 use std::process::Command;
+type PathBufCandidate = std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub enum DesktopCommand {
@@ -56,14 +56,30 @@ pub fn synthesize_orb_rgba_32x32() -> Vec<u8> {
 }
 
 fn launch_browser_app_fallback(url: &str) {
-    let candidates = [
+    if !url.starts_with("http://127.0.0.1:") {
+        return;
+    }
+    let mut candidates: Vec<PathBufCandidate> = Vec::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+        if let Ok(base) = std::env::var(env_key) {
+            let b = std::path::PathBuf::from(base);
+            candidates.push(b.join(r"Microsoft\Edge\Application\msedge.exe"));
+            candidates.push(b.join(r"Google\Chrome\Application\chrome.exe"));
+        }
+    }
+    for fixed in [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    ];
+    ] {
+        let p = std::path::PathBuf::from(fixed);
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
     for c in candidates {
-        if Path::new(c).is_file() {
-            if Command::new(c)
+        if c.is_file() {
+            if Command::new(&c)
                 .arg(format!("--app={url}"))
                 .arg("--window-size=1280,840")
                 .spawn()
@@ -117,11 +133,14 @@ pub fn run_native_desktop(port: u16, event_loop: tao::event_loop::EventLoop<Desk
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::ControlFlow;
     use tao::window::{Icon, Window, WindowBuilder};
-    use wry::{WebView, WebViewBuilder};
+    use wry::{WebContext, WebView, WebViewBuilder};
 
     let main_url = format!("http://127.0.0.1:{port}/");
     let overlay_url = format!("http://127.0.0.1:{port}/?overlay=1");
     let icon = Icon::from_rgba(synthesize_orb_rgba_32x32(), 32, 32).ok();
+    let wv_data_dir = crate::config::resolve_data_dir().join("webview2");
+    let _ = std::fs::create_dir_all(&wv_data_dir);
+    let mut web_context = WebContext::new(Some(wv_data_dir));
 
     let main_win = match WindowBuilder::new()
         .with_title("AETHER — Star Citizen AI Co-Pilot")
@@ -137,7 +156,7 @@ pub fn run_native_desktop(port: u16, event_loop: tao::event_loop::EventLoop<Desk
         }
     };
 
-    let _main_wv = match WebViewBuilder::new()
+    let _main_wv = match WebViewBuilder::new_with_web_context(&mut web_context)
         .with_background_color((1, 5, 7, 255))
         .with_url(&main_url)
         .build(&main_win)
@@ -185,7 +204,7 @@ pub fn run_native_desktop(port: u16, event_loop: tao::event_loop::EventLoop<Desk
                             .build(elwt)
                         {
                             apply_clickthrough_overlay_styles(&owin);
-                            if let Ok(owv) = WebViewBuilder::new()
+                            if let Ok(owv) = WebViewBuilder::new_with_web_context(&mut web_context)
                                 .with_transparent(true)
                                 .with_background_color((0, 0, 0, 0))
                                 .with_url(&overlay_url)

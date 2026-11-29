@@ -434,7 +434,10 @@ impl VoiceEngine {
             return Err("empty".into());
         }
         let prov = cfg.tts_provider.trim().to_lowercase();
-        let vid = voice_id_override.unwrap_or(&cfg.elevenlabs_voice_id);
+        let vid = voice_id_override.unwrap_or(&cfg.elevenlabs_voice_id).trim();
+        if !crate::security::is_valid_voice_id(vid) {
+            return Err("invalid_voice_id".into());
+        }
         if prov == "browser" {
             return Err("browser_selected".into());
         }
@@ -648,7 +651,7 @@ impl VoiceEngine {
                 "params": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "aether", "version": "0.9.4"},
+                    "clientInfo": {"name": "aether", "version": "0.9.5"},
                 }
             }))
             .timeout(std::time::Duration::from_secs(3))

@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 //! AETHER Native Rust Application (v0.8.0 — Axum + Tokio + SQLite FTS5 Hybrid RAG + Local Economy DB + Voice Trade Planner + Zero-Default Fuzzy Shipyard + rust-embed + tao/wry WebView2).
 
-const AETHER_VERSION: &str = "0.9.4";
+pub const AETHER_VERSION: &str = "0.9.5";
 
 mod config;
 mod desktop;
@@ -68,8 +68,9 @@ use crate::network::lobby::{
 use crate::rag::compiler::compile_turn_prompt;
 use crate::rag::store::{parse_markdown_api_sections, MemoryStore, TradePlanRecord};
 use crate::security::{
-    allowed_local_origins, is_allowed_browser_origin, is_loopback_endpoint,
-    SlidingWindowRateLimiter, MAX_AUDIO_UPLOAD_BYTES,
+    allowed_local_origins_for_port, escape_html, is_allowed_browser_origin_for_port,
+    is_allowed_host_header, is_loopback_endpoint, SlidingWindowRateLimiter,
+    MAX_AUDIO_UPLOAD_BYTES,
 };
 use crate::telemetry::actions::ActionExecutor;
 use crate::telemetry::gamelog::GameLogWatcher;
@@ -259,15 +260,52 @@ impl AppState {
     }
 }
 
-async fn csrf_origin_guard(req: Request, next: Next) -> Response {
+async fn request_security_guard(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let port = st.bound_port.load(Ordering::Relaxed);
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    if !is_allowed_host_header(host, port) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Blocked by AETHER localhost Host guard (DNS rebinding protection)."})),
+        )
+            .into_response();
+    }
+
     let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    if !is_allowed_browser_origin(origin) {
+    if !is_allowed_browser_origin_for_port(origin, port) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "Cross-origin browser request blocked by AETHER localhost CSRF guard."})),
         )
             .into_response();
     }
+
+    if let Some(sfs) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+            let path = req.uri().path();
+            let mode = req
+                .headers()
+                .get("sec-fetch-mode")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let is_oauth_cb = *req.method() == Method::GET
+                && mode.trim().eq_ignore_ascii_case("navigate")
+                && matches!(
+                    path,
+                    "/api/llm/openrouter/callback"
+                        | "/api/llm/openrouter/auth/callback"
+                        | "/api/spotify/callback"
+                );
+            if !is_oauth_cb {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "Cross-site fetch blocked by AETHER Sec-Fetch-Site guard."})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     next.run(req).await
 }
 
@@ -359,6 +397,7 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             let mut cfg = st.config.lock().unwrap();
             if let Some(s) = obj.get("llm_provider").and_then(Value::as_str) { cfg.llm_provider = s.to_string(); }
             if let Some(s) = obj.get("player2_base_url").and_then(Value::as_str) { cfg.player2_base_url = s.to_string(); }
+            if let Some(s) = obj.get("player2_mcp_url").and_then(Value::as_str) { cfg.player2_mcp_url = s.to_string(); }
             if let Some(s) = obj.get("player2_game_key").and_then(Value::as_str) { cfg.player2_game_key = s.to_string(); }
             if let Some(s) = obj.get("player2_model").and_then(Value::as_str) { cfg.player2_model = s.to_string(); }
             if let Some(s) = obj.get("openrouter_api_key").and_then(Value::as_str) { cfg.openrouter_api_key = s.to_string(); }
@@ -682,7 +721,14 @@ async fn api_validate_install(Json(req): Json<InstallReq>) -> Json<Value> {
     }
 }
 
-async fn api_install(Json(req): Json<InstallReq>) -> impl IntoResponse {
+async fn api_install(State(st): State<Arc<AppState>>, Json(req): Json<InstallReq>) -> impl IntoResponse {
+    if !st.rate_limiter.allow("installer") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok":false,"detail":"Installer rate limit exceeded."})),
+        )
+            .into_response();
+    }
     let res = tokio::task::spawn_blocking(move || {
         install_aether_to_directory(&req.target_dir, req.portable_data_in_install_dir, req.create_desktop_shortcut, req.create_start_menu_shortcut, None)
     }).await.unwrap_or_else(|_| json!({"ok":false,"detail":"Installer task failed."}));
@@ -731,9 +777,20 @@ struct SpeakReq {
 }
 
 async fn api_tts_speak(State(st): State<Arc<AppState>>, Json(req): Json<SpeakReq>) -> Response {
+    if !st.rate_limiter.allow("tts_speak") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"detail": "TTS rate limit exceeded (45/min)."})),
+        )
+            .into_response();
+    }
+    let bounded_text: String = req.text.chars().take(2000).collect();
     let cfg = st.config.lock().unwrap().clone();
-    match st.voice.synthesize_mp3(&st.http, &cfg, &req.text, req.voice_id.as_deref()).await {
+    match st.voice.synthesize_mp3(&st.http, &cfg, &bounded_text, req.voice_id.as_deref()).await {
         Ok((bytes, _prov)) => ([(header::CONTENT_TYPE, "audio/mpeg")], bytes).into_response(),
+        Err(reason) if reason == "invalid_voice_id" => {
+            (StatusCode::BAD_REQUEST, Json(json!({"detail": "Invalid voice_id format."}))).into_response()
+        }
         Err(reason) => (StatusCode::BAD_GATEWAY, Json(json!({"detail": reason}))).into_response(),
     }
 }
@@ -990,11 +1047,19 @@ async fn api_openrouter_auth_start(State(st): State<Arc<AppState>>) -> Json<Valu
     Json(st.catalog.build_oauth_start_url(&cb))
 }
 
-async fn api_openrouter_callback(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> Html<String> {
+async fn api_openrouter_callback(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> impl IntoResponse {
     let code = p.get("code").map(String::as_str).unwrap_or("");
     let state = p.get("state").map(String::as_str).unwrap_or("");
     let (ok, msg) = st.catalog.exchange_oauth_code(&st.http, &st.config, code, state).await;
-    Html(format!("<html><body style='background:#010507;color:{};font-family:Segoe UI,sans-serif;padding:40px;'><h2>{}</h2><p>{msg}</p><p>You can close this browser tab and return to AETHER.</p></body></html>", if ok { "#5eead4" } else { "#f87171" }, if ok { "OpenRouter Connected" } else { "OpenRouter OAuth Error" }))
+    let safe_msg = escape_html(&msg);
+    let html = Html(format!("<html><body style='background:#010507;color:{};font-family:Segoe UI,sans-serif;padding:40px;'><h2>{}</h2><p>{safe_msg}</p><p>You can close this browser tab and return to AETHER.</p></body></html>", if ok { "#5eead4" } else { "#f87171" }, if ok { "OpenRouter Connected" } else { "OpenRouter OAuth Error" }));
+    (
+        [
+            (header::HeaderName::from_static("content-security-policy"), HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'")),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        html,
+    )
 }
 
 // === SPOTIFY ===
@@ -1011,12 +1076,20 @@ async fn api_spotify_auth_start(State(st): State<Arc<AppState>>) -> Json<Value> 
     Json(st.spotify.build_auth_url(&cfg, port))
 }
 
-async fn api_spotify_callback(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> Html<String> {
+async fn api_spotify_callback(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> impl IntoResponse {
     let code = p.get("code").map(String::as_str).unwrap_or("");
     let state = p.get("state").map(String::as_str).unwrap_or("");
     let port = st.bound_port.load(Ordering::Relaxed);
     let (ok, msg) = st.spotify.exchange_code(&st.http, &st.config, code, state, port).await;
-    Html(format!("<html><body style='background:#010507;color:{};font-family:Segoe UI,sans-serif;padding:40px;'><h2>{}</h2><p>{msg}</p><p>You may return to AETHER.</p></body></html>", if ok { "#10b981" } else { "#f87171" }, if ok { "Spotify Connected" } else { "Spotify OAuth Error" }))
+    let safe_msg = escape_html(&msg);
+    let html = Html(format!("<html><body style='background:#010507;color:{};font-family:Segoe UI,sans-serif;padding:40px;'><h2>{}</h2><p>{safe_msg}</p><p>You may return to AETHER.</p></body></html>", if ok { "#10b981" } else { "#f87171" }, if ok { "Spotify Connected" } else { "Spotify OAuth Error" }));
+    (
+        [
+            (header::HeaderName::from_static("content-security-policy"), HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'")),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        html,
+    )
 }
 
 async fn api_spotify_disconnect(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -1295,9 +1368,16 @@ async fn api_economy_status(State(st): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-async fn api_economy_sync(State(st): State<Arc<AppState>>, body: Option<Json<Value>>) -> Json<Value> {
+async fn api_economy_sync(State(st): State<Arc<AppState>>, body: Option<Json<Value>>) -> impl IntoResponse {
+    if !st.rate_limiter.allow("economy_sync") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "error": "Economy sync rate limit exceeded."})),
+        )
+            .into_response();
+    }
     let force = body.and_then(|b| b["force"].as_bool()).unwrap_or(true);
-    Json(st.uex.sync_uex_to_store(&st.http, &st.store, force).await)
+    Json(st.uex.sync_uex_to_store(&st.http, &st.store, force).await).into_response()
 }
 
 async fn api_economy_prices(State(st): State<Arc<AppState>>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
@@ -1732,23 +1812,51 @@ async fn handle_ws_client(mut socket: WebSocket, st: Arc<AppState>) {
     }
 }
 
-fn serve_embedded_or_disk(st: &AppState, rel_path: &str) -> Response {
-    let clean = rel_path.trim_start_matches('/');
-    let target = if clean.is_empty() { "index.html" } else { clean };
+pub fn sanitize_spa_relative_path(rel_path: &str) -> Option<String> {
+    let raw = rel_path.trim();
+    if raw.contains("//") || raw.contains('\\') || raw.contains(':') || raw.contains('\0') || raw.contains("..") {
+        return None;
+    }
+    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
+    if trimmed.is_empty() {
+        return Some("index.html".to_string());
+    }
+    if trimmed.starts_with('/') {
+        return None;
+    }
+    let rel = std::path::Path::new(trimmed);
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
 
-    if !target.contains("..") {
-        let disk_candidate = st.spa_dist_dir.join(target);
-        if disk_candidate.is_file() {
-            if let Ok(bytes) = std::fs::read(&disk_candidate) {
-                let mime = mime_guess::from_path(target).first_or_octet_stream().to_string();
-                return ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+fn serve_embedded_or_disk(st: &AppState, rel_path: &str) -> Response {
+    let Some(target) = sanitize_spa_relative_path(rel_path) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Forbidden path."})),
+        )
+            .into_response();
+    };
+
+    if let Some(asset) = EmbeddedSpa::get(&target) {
+        let mime = mime_guess::from_path(&target).first_or_octet_stream().to_string();
+        return ([(header::CONTENT_TYPE, mime)], asset.data.into_owned()).into_response();
+    }
+
+    if let Ok(canon_root) = std::fs::canonicalize(&st.spa_dist_dir) {
+        let disk_candidate = st.spa_dist_dir.join(&target);
+        if let Ok(canon_file) = std::fs::canonicalize(&disk_candidate) {
+            if canon_file.starts_with(&canon_root) && canon_file.is_file() {
+                if let Ok(bytes) = std::fs::read(&canon_file) {
+                    let mime = mime_guess::from_path(&target).first_or_octet_stream().to_string();
+                    return ([(header::CONTENT_TYPE, mime)], bytes).into_response();
+                }
             }
         }
-        if let Some(asset) = EmbeddedSpa::get(target) {
-            let mime = mime_guess::from_path(target).first_or_octet_stream().to_string();
-            return ([(header::CONTENT_TYPE, mime)], asset.data.into_owned()).into_response();
-        }
     }
+
     if let Some(idx) = EmbeddedSpa::get("index.html") {
         return Html(String::from_utf8_lossy(&idx.data).to_string()).into_response();
     }
@@ -2450,13 +2558,20 @@ async fn api_shipyard_cart_post(State(st): State<Arc<AppState>>, Json(req): Json
     }
 }
 
-async fn api_shipyard_sync(State(st): State<Arc<AppState>>) -> Json<Value> {
+async fn api_shipyard_sync(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    if !st.rate_limiter.allow("shipyard_sync") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "error": "Shipyard sync rate limit exceeded."})),
+        )
+            .into_response();
+    }
     let (mut comp_res, idx_cnt) = tokio::join!(
         st.shipyard.sync_live_components(&st.http, &st.store),
         st.shipyard.sync_vehicle_index(&st.http, &st.store)
     );
     comp_res["vehicle_index_count"] = json!(idx_cnt);
-    Json(comp_res)
+    Json(comp_res).into_response()
 }
 
 async fn api_not_found() -> impl IntoResponse {
@@ -2464,7 +2579,8 @@ async fn api_not_found() -> impl IntoResponse {
 }
 
 fn build_router(state: Arc<AppState>) -> Router {
-    let origins: Vec<HeaderValue> = allowed_local_origins()
+    let port = state.bound_port.load(Ordering::Relaxed);
+    let origins: Vec<HeaderValue> = allowed_local_origins_for_port(port)
         .into_iter()
         .filter_map(|o| HeaderValue::from_str(&o).ok())
         .collect();
@@ -2473,6 +2589,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([header::CONTENT_TYPE, header::HeaderName::from_static("x-aether-client")]);
 
+    let st_sec = Arc::clone(&state);
     Router::new()
         .route("/api/health", get(api_health))
         .route("/api/config", get(api_get_config).post(api_update_config))
@@ -2500,7 +2617,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tts/voices", get(api_tts_voices))
         .route("/api/tts/speak", post(api_tts_speak))
         .route("/api/tts/elevenlabs/account", get(api_elevenlabs_account))
-        .route("/api/stt/transcribe", post(api_stt_transcribe))
+        .route(
+            "/api/stt/transcribe",
+            post(api_stt_transcribe).layer(axum::extract::DefaultBodyLimit::max(MAX_AUDIO_UPLOAD_BYTES)),
+        )
         .route("/api/stt/p2/start", post(api_stt_p2_start))
         .route("/api/stt/p2/stop", post(api_stt_p2_stop))
         .route("/api/chat", post(api_chat))
@@ -2563,7 +2683,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/ws/lobby/{room_token}", get(ws_lobby))
         .route("/", get(serve_spa_root))
         .route("/{*path}", get(serve_spa_path))
-        .layer(middleware::from_fn(csrf_origin_guard))
+        .layer(middleware::from_fn_with_state(st_sec, request_security_guard))
         .layer(cors)
         .with_state(state)
 }
@@ -2879,6 +2999,18 @@ fn spawn_background_loops(st: &Arc<AppState>) {
 }
 
 async fn run_headless_smoke(smoke_out: Option<String>) -> i32 {
+    let mut created_smoke_dir: Option<PathBuf> = None;
+    if std::env::var("AETHER_DATA_DIR")
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        let tmp = std::env::temp_dir().join(format!("aether_smoke_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        std::env::set_var("AETHER_DATA_DIR", &tmp);
+        created_smoke_dir = Some(tmp);
+    }
+
     let port = crate::desktop::find_free_port(18890, 18940);
     let state = AppState::new(port);
     spawn_background_loops(&state);
@@ -2932,6 +3064,10 @@ async fn run_headless_smoke(smoke_out: Option<String>) -> i32 {
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     if let Some(out_path) = smoke_out {
         let _ = std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap());
+    }
+    drop(state);
+    if let Some(tmp) = created_smoke_dir {
+        let _ = std::fs::remove_dir_all(tmp);
     }
     if ok { 0 } else { 1 }
 }
@@ -3010,10 +3146,13 @@ mod tests {
     use crate::integrations::spotify::SpotifyController;
     use crate::llm::catalog::classify_openrouter_model;
     use crate::llm::router::{apply_control_settings_updates, check_spoken_confirmation_shortcut};
-    use crate::network::lobby::{decrypt_state_packet, encrypt_state_packet};
+    use crate::network::lobby::{decrypt_state_packet, encrypt_state_packet, MAX_LOBBY_ROOMS};
     use crate::rag::lie_detector::evaluate_pilot_truth;
     use crate::rag::sanitizer::sanitize_untrusted_text;
-    use crate::security::{dpapi_decrypt_secret, dpapi_encrypt_secret};
+    use crate::security::{
+        dpapi_decrypt_secret, dpapi_encrypt_secret, is_allowed_browser_origin, is_valid_relay_url,
+        is_valid_voice_id,
+    };
     use crate::telemetry::simulator::ShieldQuadrants;
     use std::collections::VecDeque;
 
@@ -3304,6 +3443,208 @@ mod tests {
                 "Embedded SPA chunk {path} is {len} bytes (>= 500 KiB limit): {js_chunks:?}"
             );
         }
+    }
+
+    fn test_app_state(port: u16) -> Arc<AppState> {
+        let store = Arc::new(MemoryStore::open(":memory:").unwrap());
+        Arc::new(AppState {
+            config: Mutex::new(AetherConfig::default()),
+            store: Arc::clone(&store),
+            simulator: Mutex::new(TelemetrySimulator::default()),
+            gamelog: Mutex::new(GameLogWatcher::new("")),
+            keybinds: Mutex::new(ActionMapsProfile::load_auto("")),
+            grpc: Mutex::new(GrpcBridge::new_lazy("127.0.0.1:2942".into(), String::new())),
+            hosas: HosasManager::new(String::new(), 0),
+            quantanium: Mutex::new(QuantaniumTimer::default()),
+            executor: Arc::new(ActionExecutor::new(Arc::clone(&store))),
+            triggers: Mutex::new(ProactiveTriggerEngine::default()),
+            fixer: Mutex::new(FixerSandboxManager::default()),
+            radio: Mutex::new(QuantumBridgeRadio::default()),
+            lobby_hub: EncryptedLobbyRelayHub::default(),
+            lobby: EncryptedLobbyClient::new("ws://127.0.0.1:0".into()),
+            uex: UexTradeAdvisor::default(),
+            shipyard: Arc::new(ShipyardCatalog::new()),
+            spotify: SpotifyController::default(),
+            voice: VoiceEngine::new(""),
+            catalog: OpenRouterCatalogAndAuth::default(),
+            rate_limiter: SlidingWindowRateLimiter::new(45, 60),
+            http: reqwest::Client::new(),
+            ws_tx: broadcast::channel(8).0,
+            mood: Mutex::new("CALM".to_string()),
+            chat_history: Mutex::new(Vec::new()),
+            game_link_override: Mutex::new(None),
+            overlay_visible: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            desktop_proxy: Mutex::new(None),
+            bound_port: AtomicU16::new(port),
+            api_doc_path: PathBuf::new(),
+            spa_dist_dir: PathBuf::new(),
+        })
+    }
+
+    #[test]
+    fn test_v095_spa_path_guard_blocks_windows_drive_unc_and_traversal() {
+        for bad in [
+            "C:/Windows/win.ini",
+            "/C:/Windows/win.ini",
+            "C:\\Windows\\win.ini",
+            "\\\\127.0.0.1\\c$\\win.ini",
+            "//evil.example/share/a",
+            "\\Windows\\win.ini",
+            "assets/../../secret",
+            "index.html:$DATA",
+            "assets/a\0b.js",
+        ] {
+            assert!(
+                sanitize_spa_relative_path(bad).is_none(),
+                "Unsafe SPA path was not rejected: {bad:?}"
+            );
+        }
+        assert_eq!(sanitize_spa_relative_path("").as_deref(), Some("index.html"));
+        assert_eq!(sanitize_spa_relative_path("/assets/app.js").as_deref(), Some("assets/app.js"));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let st = test_app_state(port);
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, build_router(st)).await;
+            });
+            let c = reqwest::Client::new();
+            let resp = c
+                .get(format!("http://127.0.0.1:{port}/C:/Windows/win.ini"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn test_v095_dns_rebinding_host_guard_and_sec_fetch_site() {
+        assert!(!is_allowed_host_header(Some("evil.example:8785"), 8785));
+        assert!(!is_allowed_host_header(Some("127.0.0.1.evil.example:8785"), 8785));
+        assert!(!is_allowed_host_header(None, 8785));
+        assert!(!is_allowed_host_header(Some("127.0.0.1:9999"), 8785));
+        assert!(is_allowed_host_header(Some("127.0.0.1:8785"), 8785));
+        assert!(is_allowed_host_header(Some("localhost:8785"), 8785));
+
+        let escaped = escape_html("<script>alert(\"xss\" & 'x')</script>");
+        assert!(!escaped.contains('<') && !escaped.contains('>'));
+        assert!(escaped.contains("&lt;script&gt;") && escaped.contains("&amp;"));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let st = test_app_state(port);
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, build_router(st)).await;
+            });
+            let c = reqwest::Client::new();
+            let rebind = c
+                .get(format!("http://127.0.0.1:{port}/api/config"))
+                .header("Host", format!("evil.example:{port}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rebind.status(), reqwest::StatusCode::FORBIDDEN);
+
+            let cross = c
+                .post(format!("http://127.0.0.1:{port}/api/mood"))
+                .header("Sec-Fetch-Site", "cross-site")
+                .header("Sec-Fetch-Mode", "cors")
+                .json(&json!({"mood":"CALM"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cross.status(), reqwest::StatusCode::FORBIDDEN);
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn test_v095_voice_id_guard_relay_wss_policy_and_lobby_caps() {
+        assert!(!is_valid_voice_id("../../v1/user"));
+        assert!(!is_valid_voice_id("abc?x=1"));
+        assert!(is_valid_voice_id("01955d76-ed5b-754f-a070-a570ddfed516"));
+
+        assert!(is_valid_relay_url("ws://127.0.0.1:8785"));
+        assert!(is_valid_relay_url("ws://192.168.1.20:8785"));
+        assert!(!is_valid_relay_url("ws://relay.public-example.com"));
+        assert!(is_valid_relay_url("wss://relay.public-example.com"));
+        assert!(!is_valid_relay_url("wss://169.254.169.254/ws"));
+
+        let hub = EncryptedLobbyRelayHub::default();
+        for i in 0..MAX_LOBBY_ROOMS {
+            assert!(hub.join(&format!("room_{i}")).is_ok());
+        }
+        assert!(hub.join("room_overflow").is_err());
+
+        // Retain >300 nonces inside the 30s window so earlier packets cannot be replayed
+        let code = generate_invite_code();
+        let pkt = SquadStatePacket {
+            peer_id: "peer_cap1".into(),
+            callsign: "Alpha-1".into(),
+            pilot_name: "Pilot".into(),
+            ship_name: "Gladius".into(),
+            ship_class: "Fighter".into(),
+            squad: "Alpha".into(),
+            role: "PILOT".into(),
+            planet: "Crusader".into(),
+            zone: "Yela".into(),
+            orbit_angle_rad: 0.2,
+            orbit_radius: 1.5,
+            shields_pct: 100.0,
+            hull_pct: 100.0,
+            fuel_pct: 100.0,
+            ammo_pct: 100.0,
+            health_pct: 100.0,
+            oxygen_pct: 100.0,
+            master_mode: "SCM".into(),
+            status: "PATROL".into(),
+            under_fire: false,
+            radar_locked: false,
+            incoming_missile: false,
+            incapacitated: false,
+            shard_id: "pub_1".into(),
+            kos_alert_handle: "".into(),
+            timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64(),
+        };
+        let mut seen = VecDeque::new();
+        let first_wire = encrypt_state_packet(&pkt, &code).unwrap();
+        assert!(decrypt_state_packet(&first_wire, &code, 30.0, Some(&mut seen)).is_ok());
+        for _ in 0..320 {
+            let w = encrypt_state_packet(&pkt, &code).unwrap();
+            assert!(decrypt_state_packet(&w, &code, 30.0, Some(&mut seen)).is_ok());
+        }
+        assert!(
+            decrypt_state_packet(&first_wire, &code, 30.0, Some(&mut seen)).is_err(),
+            "Nonce within 30s window must not be evicted at 256 packets"
+        );
+    }
+
+    #[test]
+    fn test_v095_portability_explorer_guard_and_safe_uninstaller() {
+        assert!(crate::config::is_dev_workspace(), "cargo test must detect dev workspace");
+        assert!(!crate::config::is_packaged_release());
+        assert!(!crate::installer::is_allowed_explorer_dir(std::path::Path::new(r"C:\Windows\System32")));
+        assert_eq!(open_folder_in_explorer(r"\\evil.example\share")["ok"], false);
+
+        let tmp = std::env::temp_dir().join(format!("aether_rs_v095_inst_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src").join("AETHER.exe");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"MZ-TEST").unwrap();
+        let target = tmp.join("Games").join("AETHER");
+        let res = install_aether_to_directory(&target.to_string_lossy(), false, false, false, Some(&src));
+        assert_eq!(res["ok"], true);
+        let cmd_text = std::fs::read_to_string(target.join("Uninstall-AETHER.cmd")).unwrap();
+        assert!(!cmd_text.contains("C:\\Users\\"), "Uninstaller must not interpolate user profile paths");
+        assert!(cmd_text.contains(AETHER_VERSION));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

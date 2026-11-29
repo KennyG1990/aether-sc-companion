@@ -6,14 +6,52 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const COMMON_SC_RELS: &[&str] = &[
-    r"Roberts Space Industries\StarCitizen\LIVE\Bin64\StarCitizen.exe",
-    r"StarCitizen\LIVE\Bin64\StarCitizen.exe",
-    r"Program Files\Roberts Space Industries\StarCitizen\LIVE\Bin64\StarCitizen.exe",
-    r"Games\StarCitizen\LIVE\Bin64\StarCitizen.exe",
-    r"Games\Roberts Space Industries\StarCitizen\LIVE\Bin64\StarCitizen.exe",
-    r"Roberts Space Industries\StarCitizen\PTU\Bin64\StarCitizen.exe",
+const COMMON_SC_CHANNEL_SUBS: &[&str] = &[
+    r"Roberts Space Industries\StarCitizen",
+    r"StarCitizen",
+    r"Program Files\Roberts Space Industries\StarCitizen",
+    r"Games\StarCitizen",
+    r"Games\Roberts Space Industries\StarCitizen",
 ];
+
+const SC_CHANNELS: &[&str] = &["LIVE", "PTU", "EPTU", "TECH-PREVIEW"];
+
+pub fn candidate_sc_install_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(appdata) = env::var("APPDATA") {
+        let rsi_settings = PathBuf::from(appdata).join("rsilauncher").join("settings.json");
+        if let Ok(raw) = std::fs::read_to_string(&rsi_settings) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(lib) = val.get("libraryFolder").and_then(Value::as_str) {
+                    let lib_trim = lib.trim();
+                    if !lib_trim.is_empty() {
+                        for chan in SC_CHANNELS {
+                            let d = PathBuf::from(lib_trim).join("StarCitizen").join(chan);
+                            if d.is_dir() && !dirs.contains(&d) {
+                                dirs.push(d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for letter in 'C'..='Z' {
+        let root_str = format!("{letter}:\\");
+        if !Path::new(&root_str).exists() {
+            continue;
+        }
+        for base in COMMON_SC_CHANNEL_SUBS {
+            for chan in SC_CHANNELS {
+                let cand = PathBuf::from(format!("{letter}:\\{base}")).join(chan);
+                if cand.is_dir() && !dirs.contains(&cand) {
+                    dirs.push(cand);
+                }
+            }
+        }
+    }
+    dirs
+}
 
 #[cfg(windows)]
 pub fn find_windows_process_pid(target_exe: &str) -> Option<u32> {
@@ -122,15 +160,10 @@ pub fn discover_star_citizen_exe(configured: &str) -> (bool, String) {
         }
         return (false, raw.to_string());
     }
-    for drive in ["G:", "C:", "D:", "E:", "F:"] {
-        if !Path::new(&format!("{drive}\\")).exists() {
-            continue;
-        }
-        for rel in COMMON_SC_RELS {
-            let cand = PathBuf::from(format!("{drive}\\{rel}"));
-            if cand.is_file() {
-                return (true, cand.to_string_lossy().to_string());
-            }
+    for dir in candidate_sc_install_dirs() {
+        let cand = dir.join("Bin64").join("StarCitizen.exe");
+        if cand.is_file() {
+            return (true, cand.to_string_lossy().to_string());
         }
     }
     (false, String::new())
