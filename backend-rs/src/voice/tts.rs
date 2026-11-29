@@ -648,7 +648,7 @@ impl VoiceEngine {
                 "params": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "aether", "version": "0.9.3"},
+                    "clientInfo": {"name": "aether", "version": "0.9.4"},
                 }
             }))
             .timeout(std::time::Duration::from_secs(3))

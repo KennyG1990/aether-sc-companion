@@ -1263,6 +1263,8 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
                                 aria-label={`Remove ${h.ship_name} from Hangar`}
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  setShipPickerOpen(false);
+                                  setShipSearch("");
                                   void handleHangarAction(
                                     { action: "remove", ship: h.ship_name },
                                     `HANGAR // REMOVED ${h.ship_name.toUpperCase()}`
@@ -1565,14 +1567,29 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
           >
             {shipSpec.hangar_status ? (
               <>
-                <span className="hangar-bar-text">
-                  {shipSpec.hangar_status.status === "DESTROYED" && !shipSpec.hangar_status.claimed
-                    ? `DESTROYED · UNCLAIMED${shipSpec.hangar_status.destroyed_zone ? ` (${shipSpec.hangar_status.destroyed_zone})` : ""}`
-                    : shipSpec.hangar_status.status === "CLAIMING"
-                    ? `CLAIMING · ${shipSpec.hangar_status.claim_formatted || "ASOP"}`
-                    : `IN HANGAR · ${shipSpec.hangar_status.status}${shipSpec.hangar_status.location ? ` @ ${shipSpec.hangar_status.location}` : ""}`}
-                </span>
-                <div style={{ display: "flex", gap: 4 }}>
+                <div className="hangar-bar-info">
+                  <span className="hangar-bar-status">
+                    {shipSpec.hangar_status.status === "DESTROYED" && !shipSpec.hangar_status.claimed
+                      ? "DESTROYED · UNCLAIMED"
+                      : shipSpec.hangar_status.status === "CLAIMING"
+                      ? `CLAIMING · ${shipSpec.hangar_status.claim_formatted || "ASOP"}`
+                      : `IN HANGAR · ${shipSpec.hangar_status.status}`}
+                  </span>
+                  {(() => {
+                    const locLabel =
+                      shipSpec.hangar_status.status === "DESTROYED" && !shipSpec.hangar_status.claimed
+                        ? shipSpec.hangar_status.destroyed_zone
+                        : shipSpec.hangar_status.location
+                        ? `@ ${shipSpec.hangar_status.location}`
+                        : "";
+                    return locLabel ? (
+                      <span className="hangar-bar-loc" title={locLabel}>
+                        {locLabel}
+                      </span>
+                    ) : null;
+                  })()}
+                </div>
+                <div className="hangar-bar-actions">
                   {shipSpec.hangar_status.status === "DESTROYED" && !shipSpec.hangar_status.claimed ? (
                     <>
                       <button

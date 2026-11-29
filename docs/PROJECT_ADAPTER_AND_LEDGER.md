@@ -41,6 +41,8 @@
 - **Hazard — `manage_hangar_fleet(check_compatibility)` Defaulting to `"QuantumDrive"` When Size Is Omitted (`router.rs`):** Pure category compatibility/upgrade prompts without a size digit (e.g., `"What shield upgrade fits my Cutlass Black?"`) skipped `extract_requested_size_and_category` and fell through to `.unwrap_or("QuantumDrive")` when Turn-1 `gpt-oss-120b` omitted `category`. Always resolve `extract_requested_categories(utterance)` before defaulting, return `compatible_alternatives_for_slot`, and match `"hardpoint limits:"` in `has_compat_check`.
 - **Hazard — Broad `"to <phrase>"` Terminal Extraction & `set_active_ship` Hijacking Trade Interview Answers (`router.rs`):** Including `to` in `AT_TERMINAL_RE` captured English infinitives (`"I want to do some cargo trading today."` -> `starting_location: "do some cargo trading today"`), while unguarded `"I'm flying a Cutlass Black..."` in `detect_shipyard_fallback_tool` + Turn-1 LLM drift stole `"PLANNING"` interview answers (`250k budget`) into `set_active_ship`. Exclude `to` from generic terminal fallback, share `is_non_economy_utterance`, and enforce active `"PLANNING"` completion + cargo `BUY`/`SELL`/price logging deterministically in `should_force_economy_tx_tool`.
 - **Hazard — Narrow-NBSP (`\u{202f}`) Converting Thousands Digits Into Space-Separated Speech (`router.rs`):** Converting `\u{202f}` blindly to `" "` turned `30\u{202f}321` and `100\u{202f}%` into `"30 321"` and `"100 %"`. Normalize `NBSP_THOUSANDS_RE` (`${1},${2}`) before `\u{202f}` -> `" "`, followed by `SPACE_AUEC_THOUSANDS_RE` and `PCT_SPACE_RE`.
+- **Hazard — `dist\AETHER.exe` `windows_subsystem = "windows"` CLI & `/api/health` QA Traps (`main.rs`):** `AETHER.exe` only parses `--headless-smoke [--smoke-out]` and `--headless-server [--port]`; passing unrecognized flags such as `--help` boots the full Desktop GUI on `:8785`, and `GET /api/health` returns `{"name": "AETHER", "version": ...}` (no `"ok"` field). When running `AETHER.exe --headless-server` as an isolated QA daemon on Windows PowerShell, wrap `$p = Start-Process ... -PassThru; $p.WaitForExit()` inside a daemon task so PowerShell does not exit immediately and get reaped.
+- **Lesson — Rollup `manualChunks` Path Normalization on Windows (`vite.config.ts`):** Always normalize `id.replace(/\\/g, "/")` inside `manualChunks(id)` before matching `/node_modules/.../` so Windows paths split `three-core`, `three-engine`, `react-vendor`, and `ui-icons` identically across OSes.
 
 ---
 
@@ -51,6 +53,58 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ---
 
 ## Task History
+
+```text
+Task: AETHER v0.9.4 — BL-004 Frontend Bundle Chunk Code-Splitting (< 500 kB) & BL-006 Shipyard Hangar Bar / Picker Polish
+Lane: FULL | Status: SPECIFIED -> VERIFIED
+
+BASELINE:
+- Branch `dev` initialized & pushed at `f61a2cc` (`main` untouched at `a1078e0`); `LISTEN_8785=0`, `LISTEN_8786=0`, `backend/data/aether_settings.json` clean (`SHA256=<local-settings-sha256-unchanged>`), `<StarCitizen>\LIVE\Game.log` (`11859` bytes).
+- `[REPRODUCED]` gaps: (1) `npm run build` emitted Vite chunk warning (`dist/assets/index-*.js` `1,005.26 kB > 500 kB`) due to eager imports of `HoloDeck3D`, `ShipBay3D`, `SettingsModal`, and `CalibrationOverlay`; (2) `.drawer-hangar-bar` single-line layout ellipsized `(Levski (Nyx))` beside action buttons in `314px` drawer width, and `.shipyard-picker-popover` stayed open after clicking `×` remove.
+
+RECONCILE:
+- Inspected `frontend/vite.config.ts`, `frontend/src/App.tsx`, `frontend/src/components/{SettingsModal.tsx,CalibrationOverlay.tsx,ShipBay3D.tsx,LauncherExperience.tsx}`, `frontend/src/styles.css`, `backend-rs/src/main.rs` (`EmbeddedSpa`, `AETHER_VERSION`), and `backend-rs/src/voice/tts.rs`.
+- Confirmed `SettingsModal` and `CalibrationOverlay` attach zero background side-effects when `visible=false` (`if (!visible) return null;`), making conditional lazy mount (`{settingsOpen && <Suspense ...>}`) safe without breaking hotkeys or audio.
+- Capability-map delta: Split frontend SPA into `9` code-split Vite chunks (`index` `96.29 kB`, largest chunk `three-engine` `324.92 kB` — `0` chunks `> 500 kB`, `0` circular-chunk warnings), added Rust embedded-chunk regression guard `test_v094_embedded_spa_chunks_split_under_500kb`, stacked `.drawer-hangar-bar` into 2-line `.hangar-bar-info` + `.hangar-bar-actions`, and auto-closed `.shipyard-picker-popover` on `×` remove.
+
+PLAN:
+- In-scope: `frontend/vite.config.ts`, `frontend/src/App.tsx`, `frontend/src/components/{ShipBay3D.tsx,LauncherExperience.tsx}`, `frontend/src/styles.css`, `backend-rs/src/voice/tts.rs`, `backend-rs/src/main.rs` (`0.9.4` + `test_v094_embedded_spa_chunks_split_under_500kb`), `docs/PROJECT_ADAPTER_AND_LEDGER.md`, GitHub Issue #1.
+- Out-of-scope: `BL-005` multi-ship stress matrix, backend trade/gamelog refactors, mutating `main` or Notion, touching live `:8785`, persistent settings, or retail `Game.log`.
+- Post-lock recovery note: Initial `:8786` health check expected `.ok` instead of `.name`/`.version` and a diagnostic `--help` probe spawned a stray GUI process (`PID 57304`); cleaned up cleanly (`LISTEN_8785=0`), diagnosed `windows_subsystem="windows"` job reaping, and ran isolated daemon cleanly via `Start-Process` + `$p.WaitForExit()`.
+
+IMPLEMENT:
+- `frontend/vite.config.ts`: Added normalized `manualChunks(id)` splitting `three-core`, `three-engine`, `react-vendor`, and `ui-icons`.
+- `frontend/src/App.tsx`: Converted `HoloDeck3D`, `ShipBay3D`, `SettingsModal`, and `CalibrationOverlay` to `React.lazy(...)` + `<Suspense>` (conditional mount for modals) while keeping `JarvisCore3D` and `LauncherExperience` eager.
+- `frontend/src/components/ShipBay3D.tsx` & `frontend/src/styles.css`: Closed picker (`setShipPickerOpen(false); setShipSearch("");`) inside `×` remove click handler; split `.drawer-hangar-bar` into 2-line `.hangar-bar-info` (`.hangar-bar-status` + `.hangar-bar-loc`) beside non-wrapping `.hangar-bar-actions`; added `.stage-lazy-fallback`.
+- `backend-rs/src/main.rs`, `backend-rs/src/voice/tts.rs`, `frontend/src/components/LauncherExperience.tsx`: Bumped version `"0.9.3" -> "0.9.4"` and added `test_v094_embedded_spa_chunks_split_under_500kb` (`>= 4` JS chunks, all `< 500 KiB`).
+
+VALIDATE:
+- Frontend build (`cd frontend; npm run build`): **exit `0`** (`1591` modules in `2.94s`, `0` TypeScript errors, `0` `>500 kB` warnings, `0` Rollup circular warnings): `index-DAxnxu7E.js` `96.29 kB`, `CalibrationOverlay` `9.26 kB`, `HoloDeck3D` `29.62 kB`, `ShipBay3D` `40.28 kB`, `SettingsModal` `74.52 kB`, `ui-icons` `25.09 kB`, `three-core` `183.76 kB`, `react-vendor` `223.22 kB`, `three-engine` `324.92 kB`, `index.css` `44.73 kB`.
+- Rust (`cd backend-rs; cargo test`): **`41 passed; 0 failed`** (`2.54s`, `0` warnings, incl. `test_v094_embedded_spa_chunks_split_under_500kb`).
+- Python (`cd backend; .\.venv\Scripts\python.exe -m pytest -q`): **`30 passed, 1 warning`** (`6.55s`, third-party Starlette deprecation).
+- Packaging & Smoke (`.\build-exe.ps1`): **exit `0`**, `dist\AETHER.exe` (`16,882,688` bytes / `16.1 MB`); `--headless-smoke` **exit `0`** (`port: 18890`, `root_status: 200`, `spa_dist_ready: true`, `codex_count: 20`).
+- Live isolated `:8786` API & Negative Checks: `HEALTH name=AETHER version=0.9.4 engine=rust-axum`; seeded `Gladius` `DESTROYED` unclaimed (`Levski (Nyx)`); negative `remove("Idris-M")` -> `HTTP 404` (`ok=false`, `Gladius` preserved); missing `/assets/nonexistent-chunk.js` -> clean SPA fallback (`HTTP 200`, no 500 crash).
+- Rendered `1280×800` Chromium Verification (`BROWSER_HOST_FACTS` origin `http://127.0.0.1:8786`, screenshots `final_step_541.png`, `final_step_549.png`, `final_step_555.png` inspected via `read_file`):
+  - Launcher `DEV MODE · v0.9.4` -> Core Orb loaded **only the 5 initial JS chunks** (`index`, `react-vendor`, `three-core`, `three-engine`, `ui-icons`) — `0` lazy stage/modal chunks preloaded.
+  - On-demand lazy module injection & render verified sequentially across Settings (`SettingsModal-Bx6lQkeF.js`, Escape closed), Hologram (`HoloDeck3D-CEEWOCiL.js`, `final_step_541.png`), and Shipyard (`ShipBay3D-TvktEgtV.js`, `Gladius` + `48` component cards, `final_step_549.png`; `CalibrationOverlay` unrequested).
+  - `BL-006` Hangar Bar (`final_step_549.png`): `.hangar-bar-status` (`"DESTROYED · UNCLAIMED"`) and full `.hangar-bar-loc` (`"Levski (Nyx)"`, `w=131.09`) rendered cleanly with **0 ellipsis**, `6.0px` gap before `.hangar-bar-actions`, and **`0px` overlap** across all HUD panels.
+  - `BL-006` Picker Auto-Close (`final_step_555.png`): clicking `Remove Gladius from Hangar` (`×`) immediately closed `.shipyard-picker-popover` (`count === 0`), resetting ribbon to `"Select Ship"` and stage to `"NO ACTIVE VESSEL"`.
+  - Runtime error totals across full flow: **`0` console errors**, **`0` page errors**, **`0` HTTP `>=400` responses**.
+- Cleanup verified: `LISTEN_8786=0`, `LISTEN_8785=0`, `QA_DATA_EXISTS=False`, `QA_SC_EXISTS=False`, `backend/data/aether_settings.json` hash unchanged (`<local-settings-sha256-unchanged>`), `<StarCitizen>\LIVE\Game.log` (`11859` bytes) untouched.
+
+REVIEW:
+- All `v0.9.4` (`BL-004`, `BL-006`) acceptance criteria & negative paths `done (evidenced)`.
+
+CLOSE:
+- Ready to push `v0.9.4` strictly to `origin/dev` and proceed to **`BL-005` (`P2` Multi-Ship Compatibility & Industrial Loadout Stress Matrix)** next. Suggested commit title: `release(v0.9.4): code-split frontend 3D chunks under 500 kB and polish Shipyard hangar bar & picker auto-close`
+
+AAR:
+- Triggers: Post-lock `:8786` startup script checked non-existent `.ok` field on `/api/health`, diagnostic `--help` flag opened GUI on `:8785`, and `windows_subsystem="windows"` `.exe` detached from PowerShell allowing host job reaper to kill `:8786`.
+- Sustain: Splitting Chromium checks into distinct stage turns with `read_file` verification of `final_step_541.png`, `final_step_549.png`, and `final_step_555.png` gave concrete visual proof of both `BL-006` UI states alongside DOM measurements.
+- Improve approach: Verify JSON health contracts (`name`/`version`) before polling and always wrap GUI-subsystem Rust binaries with `Start-Process -PassThru` + `.WaitForExit()` inside daemon tasks.
+- Improve tools: No external tool blockers (`IsDaemon: true` + `.WaitForExit()` kept `:8786` deterministic across multiple subagent turns).
+- Highest-risk evidenced weakness: Unverified `BL-004`/`BL-006` fixes if `AETHER.exe` CLI startup wasn't stabilized -> resolved via daemon wrapper and confirmed green across `41/41` Rust tests, `30/30` pytest, `--headless-smoke`, and 3 `1280×800` Chromium screenshots.
+```
 
 ```text
 Task: AETHER v0.9.3 — BL-002 Trade Route Determinism, Pilot Price Override, Zero-Default Trade Interview & Shield Compat Fix
