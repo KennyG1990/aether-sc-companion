@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   Settings,
   Mic,
@@ -22,11 +22,21 @@ import {
   X,
 } from "lucide-react";
 import { JarvisCore3D } from "./components/JarvisCore3D";
-import { HoloDeck3D, HologramCommand } from "./components/HoloDeck3D";
-import { ShipBay3D } from "./components/ShipBay3D";
-import { CalibrationOverlay } from "./components/CalibrationOverlay";
+import type { HologramCommand } from "./components/HoloDeck3D";
 import { LauncherExperience } from "./components/LauncherExperience";
-import { SettingsModal } from "./components/SettingsModal";
+
+const HoloDeck3D = lazy(() =>
+  import("./components/HoloDeck3D").then((m) => ({ default: m.HoloDeck3D }))
+);
+const ShipBay3D = lazy(() =>
+  import("./components/ShipBay3D").then((m) => ({ default: m.ShipBay3D }))
+);
+const CalibrationOverlay = lazy(() =>
+  import("./components/CalibrationOverlay").then((m) => ({ default: m.CalibrationOverlay }))
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
 import { InputSource, parseWakeWord } from "./utils/wakeWord";
 import { AetherMicController } from "./utils/voiceCapture";
 import {
@@ -1322,16 +1332,18 @@ export default function App() {
       {/* === STAGE 2: FULL-VIEWPORT FRIENDS HOLOGRAM + MINI FLOATING CORNER ORB === */}
       {stageMode === "hologram" && (
         <>
-          <HoloDeck3D
-            ship={ship}
-            fleet={fleet}
-            selectedAlly={selectedAlly}
-            onSelectAlly={setSelectedAlly}
-            shipName={config?.ship_name}
-            holoCommand={holoCommand}
-            lastDeath={lastDeath}
-            localShard={localShard}
-          />
+          <Suspense fallback={<div className="stage-lazy-fallback" />}>
+            <HoloDeck3D
+              ship={ship}
+              fleet={fleet}
+              selectedAlly={selectedAlly}
+              onSelectAlly={setSelectedAlly}
+              shipName={config?.ship_name}
+              holoCommand={holoCommand}
+              lastDeath={lastDeath}
+              localShard={localShard}
+            />
+          </Suspense>
           {(subtitle || busy) && (
             <div className="subtitle-stage stage-overlay-sub holo-sub">
               {subtitle && (
@@ -1377,23 +1389,25 @@ export default function App() {
       {/* === STAGE 3: SLEEK 3D SHIP VIEWER, COMPONENT UPGRADES & SHOPPING LIST === */}
       {stageMode === "shipyard" && (
         <>
-          <ShipBay3D
-            shipTelemetry={ship}
-            configuredShipName={config?.ship_name}
-            shipyardCommand={shipyardCommand}
-            onAnnounce={(m) => setSubtitleMeta(m)}
-            onPlotRouteOnHolo={(route) => {
-              setStageMode("hologram");
-              holoCmdSeqRef.current += 1;
-              setHoloCommand({
-                id: holoCmdSeqRef.current,
-                action: "plot_route",
-                system: route.system,
-                target: route.to_node,
-                route,
-              });
-            }}
-          />
+          <Suspense fallback={<div className="stage-lazy-fallback" />}>
+            <ShipBay3D
+              shipTelemetry={ship}
+              configuredShipName={config?.ship_name}
+              shipyardCommand={shipyardCommand}
+              onAnnounce={(m) => setSubtitleMeta(m)}
+              onPlotRouteOnHolo={(route) => {
+                setStageMode("hologram");
+                holoCmdSeqRef.current += 1;
+                setHoloCommand({
+                  id: holoCmdSeqRef.current,
+                  action: "plot_route",
+                  system: route.system,
+                  target: route.to_node,
+                  route,
+                });
+              }}
+            />
+          </Suspense>
           {(subtitle || busy) && (
             <div className="subtitle-stage stage-overlay-sub shipyard-sub">
               {subtitle && (
@@ -1587,59 +1601,67 @@ export default function App() {
       </button>
 
       {/* Hidden Settings & Diagnostics Modal (Systems, RAG, Receipts, Persona, Config) */}
-      <SettingsModal
-        visible={settingsOpen}
-        activeTab={settingsTab}
-        onTabChange={setSettingsTab}
-        ship={ship}
-        config={config}
-        heartbeat={heartbeat}
-        gameLink={gameLink}
-        currentMood={mood}
-        voices={voices}
-        voicesNote={voicesNote}
-        refreshTick={refreshTick}
-        onClose={() => setSettingsOpen(false)}
-        onStartCalibration={runCalibration}
-        onOpenPersonaInterview={() => setShowPersonaModal(true)}
-        onExecuteAction={executeAction}
-        onTriggerScenario={triggerScenario}
-        onPreviewGameLink={previewGameLink}
-        onSetMood={applyMood}
-        onSaveConfig={saveConfig}
-        onSavePersona={handleSavePersonaDirect}
-        onPingHeartbeat={pingHeartbeat}
-        onRefreshVoices={refreshVoices}
-        onTestVoice={() =>
-          speak(`Hello ${persona.pilot_name}. ${persona.ai_name} vocal synthesizer is online and calibrated.`)
-        }
-        onPlotRouteOnHolo={(route: HoloRouteDescriptor) => {
-          setSettingsOpen(false);
-          setStageMode("hologram");
-          holoCmdSeqRef.current += 1;
-          setHoloCommand({
-            id: holoCmdSeqRef.current,
-            action: "plot_route",
-            system: route.system,
-            target: route.to_node,
-            route,
-          });
-        }}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            visible={settingsOpen}
+            activeTab={settingsTab}
+            onTabChange={setSettingsTab}
+            ship={ship}
+            config={config}
+            heartbeat={heartbeat}
+            gameLink={gameLink}
+            currentMood={mood}
+            voices={voices}
+            voicesNote={voicesNote}
+            refreshTick={refreshTick}
+            onClose={() => setSettingsOpen(false)}
+            onStartCalibration={runCalibration}
+            onOpenPersonaInterview={() => setShowPersonaModal(true)}
+            onExecuteAction={executeAction}
+            onTriggerScenario={triggerScenario}
+            onPreviewGameLink={previewGameLink}
+            onSetMood={applyMood}
+            onSaveConfig={saveConfig}
+            onSavePersona={handleSavePersonaDirect}
+            onPingHeartbeat={pingHeartbeat}
+            onRefreshVoices={refreshVoices}
+            onTestVoice={() =>
+              speak(`Hello ${persona.pilot_name}. ${persona.ai_name} vocal synthesizer is online and calibrated.`)
+            }
+            onPlotRouteOnHolo={(route: HoloRouteDescriptor) => {
+              setSettingsOpen(false);
+              setStageMode("hologram");
+              holoCmdSeqRef.current += 1;
+              setHoloCommand({
+                id: holoCmdSeqRef.current,
+                action: "plot_route",
+                system: route.system,
+                target: route.to_node,
+                route,
+              });
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Person-to-AI Personality Interview Modal (only shown when invoked) */}
-      <CalibrationOverlay
-        visible={showPersonaModal}
-        initialMode="personality"
-        calibrating={calibrating}
-        steps={calSteps}
-        result={calResult}
-        persona={persona}
-        onStartCalibration={runCalibration}
-        onSpeakPrompt={speak}
-        onCompletePersonaInterview={handleCompletePersonaInterview}
-        onDismiss={() => setShowPersonaModal(false)}
-      />
+      {showPersonaModal && (
+        <Suspense fallback={null}>
+          <CalibrationOverlay
+            visible={showPersonaModal}
+            initialMode="personality"
+            calibrating={calibrating}
+            steps={calSteps}
+            result={calResult}
+            persona={persona}
+            onStartCalibration={runCalibration}
+            onSpeakPrompt={speak}
+            onCompletePersonaInterview={handleCompletePersonaInterview}
+            onDismiss={() => setShowPersonaModal(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

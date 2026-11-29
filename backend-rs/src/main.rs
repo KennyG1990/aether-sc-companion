@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 //! AETHER Native Rust Application (v0.8.0 — Axum + Tokio + SQLite FTS5 Hybrid RAG + Local Economy DB + Voice Trade Planner + Zero-Default Fuzzy Shipyard + rust-embed + tao/wry WebView2).
 
-const AETHER_VERSION: &str = "0.9.3";
+const AETHER_VERSION: &str = "0.9.4";
 
 mod config;
 mod desktop;
@@ -3272,6 +3272,38 @@ mod tests {
         let html = String::from_utf8_lossy(&idx.data);
         assert!(html.contains("id=\"root\""));
         assert!(EMBEDDED_API_DOC.contains("AETHER"));
+    }
+
+    #[test]
+    fn test_v094_embedded_spa_chunks_split_under_500kb() {
+        let mut js_chunks: Vec<(String, usize)> = Vec::new();
+        for asset_path in EmbeddedSpa::iter() {
+            let p = asset_path.as_ref();
+            if p.starts_with("assets/") && p.ends_with(".js") {
+                let bytes = EmbeddedSpa::get(p)
+                    .expect("listed embedded SPA asset must be readable")
+                    .data
+                    .len();
+                js_chunks.push((p.to_string(), bytes));
+            }
+        }
+        assert!(
+            js_chunks.len() >= 4,
+            "Expected >= 4 code-split JS chunks in frontend/dist/assets, found {}: {:?}",
+            js_chunks.len(),
+            js_chunks
+        );
+        assert!(
+            js_chunks.iter().any(|(p, _)| p.starts_with("assets/index-")),
+            "Expected main assets/index-*.js entry chunk in {:?}",
+            js_chunks
+        );
+        for (path, len) in &js_chunks {
+            assert!(
+                *len < 500 * 1024,
+                "Embedded SPA chunk {path} is {len} bytes (>= 500 KiB limit): {js_chunks:?}"
+            );
+        }
     }
 
     #[test]

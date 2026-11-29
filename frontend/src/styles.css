@@ -2570,6 +2570,44 @@ body,
   white-space: nowrap;
 }
 
+.hangar-bar-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hangar-bar-status {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.hangar-bar-loc {
+  font-size: 9.5px;
+  font-weight: 500;
+  opacity: 0.85;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hangar-bar-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.stage-lazy-fallback {
+  position: fixed;
+  inset: 0;
+  background: radial-gradient(circle at 50% 45%, rgba(12, 34, 42, 0.35), rgba(1, 5, 7, 0.92));
+  pointer-events: none;
+}
+
 /* === v0.8.1 Inline Glassy Callout Dropdown (Soft Feathered Edges + Animated Momentum Scroll) === */
 @keyframes calloutGlassUnfurl {
   from {
