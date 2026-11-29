@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::{resolve_data_dir, resolve_resource_path};
+use crate::AETHER_VERSION;
 
-const APP_VERSION: &str = "0.4.0";
 const APP_DISPLAY_NAME: &str = "AETHER — Star Citizen AI Co-Pilot";
 const APP_INSTALL_REG_KEY: &str = r"Software\AETHER";
 const APP_UNINSTALL_REG_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AETHER_StarCitizen_CoPilot";
@@ -76,7 +76,7 @@ pub fn validate_install_dir(raw_path: &str, check_writable: bool) -> Result<Path
     let expanded = expand_env_vars(cleaned);
     let cand = PathBuf::from(&expanded);
     if !cand.is_absolute() {
-        return Err("Install directory must be an absolute path (for example, G:\\Games\\AETHER).".to_string());
+        return Err("Install directory must be an absolute path (for example, C:\\Games\\AETHER).".to_string());
     }
     if cand.parent().is_none() {
         return Err(format!(
@@ -246,6 +246,111 @@ pub fn create_windows_lnk(link_path: &Path, target_exe: &str, work_dir: &str) ->
     }
 }
 
+#[cfg(windows)]
+fn write_install_registry_keys(
+    install_dir: &Path,
+    exe_path: &Path,
+    uninstaller_path: &Path,
+    portable_data: bool,
+) {
+    use std::ptr;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD,
+        REG_SZ,
+    };
+
+    let set_sz = |hkey: windows_sys::Win32::System::Registry::HKEY, name: &str, val: &str| {
+        let nw: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+        let vw: Vec<u16> = format!("{val}\0").encode_utf16().collect();
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                nw.as_ptr(),
+                0,
+                REG_SZ,
+                vw.as_ptr() as *const u8,
+                (vw.len() * 2) as u32,
+            );
+        }
+    };
+    let set_dword = |hkey: windows_sys::Win32::System::Registry::HKEY, name: &str, val: u32| {
+        let nw: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+        let bytes = val.to_le_bytes();
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                nw.as_ptr(),
+                0,
+                REG_DWORD,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            );
+        }
+    };
+
+    let sub_inst: Vec<u16> = format!("{APP_INSTALL_REG_KEY}\0").encode_utf16().collect();
+    let mut h_inst = ptr::null_mut();
+    if unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub_inst.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            ptr::null(),
+            &mut h_inst,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        set_sz(h_inst, "InstallDir", &install_dir.to_string_lossy());
+        set_sz(h_inst, "Version", AETHER_VERSION);
+        set_dword(h_inst, "PortableData", u32::from(portable_data));
+        unsafe { RegCloseKey(h_inst) };
+    }
+
+    let sub_uninst: Vec<u16> = format!("{APP_UNINSTALL_REG_KEY}\0").encode_utf16().collect();
+    let mut h_uninst = ptr::null_mut();
+    if unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub_uninst.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            ptr::null(),
+            &mut h_uninst,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        set_sz(h_uninst, "DisplayName", APP_DISPLAY_NAME);
+        set_sz(h_uninst, "DisplayVersion", AETHER_VERSION);
+        set_sz(h_uninst, "Publisher", "AETHER Project");
+        set_sz(h_uninst, "InstallLocation", &install_dir.to_string_lossy());
+        set_sz(h_uninst, "DisplayIcon", &format!("{},0", exe_path.to_string_lossy()));
+        set_sz(
+            h_uninst,
+            "UninstallString",
+            &format!("\"{}\"", uninstaller_path.to_string_lossy()),
+        );
+        set_dword(h_uninst, "NoModify", 1);
+        set_dword(h_uninst, "NoRepair", 1);
+        unsafe { RegCloseKey(h_uninst) };
+    }
+}
+
+#[cfg(not(windows))]
+fn write_install_registry_keys(
+    _install_dir: &Path,
+    _exe_path: &Path,
+    _uninstaller_path: &Path,
+    _portable_data: bool,
+) {
+}
+
 pub fn install_aether_to_directory(
     target_dir: &str,
     portable_data: bool,
@@ -304,18 +409,18 @@ pub fn install_aether_to_directory(
         &uninst,
         format!(
             "@echo off\r\ntitle Uninstall {APP_DISPLAY_NAME}\r\ntaskkill /IM AETHER.exe /F >nul 2>&1\r\n\
-             if exist \"{}\" del /F /Q \"{}\" >nul 2>&1\r\n\
-             if exist \"{}\" del /F /Q \"{}\" >nul 2>&1\r\n\
+             powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$d = [Environment]::GetFolderPath('Desktop'); $s = [Environment]::GetFolderPath('Programs'); foreach ($p in @((Join-Path $d 'AETHER Co-Pilot.lnk'), (Join-Path $s 'AETHER Co-Pilot.lnk'))) {{ if (Test-Path -LiteralPath $p) {{ Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }} }}\" >nul 2>&1\r\n\
              reg delete \"HKCU\\{APP_UNINSTALL_REG_KEY}\" /f >nul 2>&1\r\n\
              reg delete \"HKCU\\{APP_INSTALL_REG_KEY}\" /f >nul 2>&1\r\n\
+             if exist \"%~dp0portable_data.flag\" del /F /Q \"%~dp0portable_data.flag\" >nul 2>&1\r\n\
              if exist \"%~dp0AETHER.exe\" del /F /Q \"%~dp0AETHER.exe\" >nul 2>&1\r\n\
-             echo Uninstalled AETHER ({APP_VERSION}).\r\npause\r\n",
-            desk_lnk.display(),
-            desk_lnk.display(),
-            start_lnk.display(),
-            start_lnk.display()
+             echo Uninstalled AETHER ({AETHER_VERSION}).\r\npause\r\n"
         ),
     );
+
+    if source_exe_override.is_none() {
+        write_install_registry_keys(&resolved, &dest_exe, &uninst, portable_data);
+    }
 
     let desk_ok = if create_desktop {
         create_windows_lnk(&desk_lnk, &dest_exe.to_string_lossy(), &resolved.to_string_lossy())
@@ -475,8 +580,33 @@ pub fn get_install_status() -> Value {
     })
 }
 
+pub fn is_allowed_explorer_dir(dir: &Path) -> bool {
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return false;
+    };
+    let mut allowed_roots = vec![resolve_data_dir(), default_install_dir()];
+    if let Ok(exe) = env::current_exe() {
+        if let Some(p) = exe.parent() {
+            allowed_roots.push(p.to_path_buf());
+        }
+    }
+    if let Some(inst) = get_install_status()["installed_dir"].as_str() {
+        if !inst.trim().is_empty() {
+            allowed_roots.push(PathBuf::from(inst.trim()));
+        }
+    }
+    allowed_roots.into_iter().any(|root| {
+        fs::canonicalize(&root)
+            .map(|cr| canon_dir.starts_with(&cr))
+            .unwrap_or(false)
+    })
+}
+
 pub fn open_folder_in_explorer(raw_path: &str) -> Value {
     let cleaned = raw_path.trim().trim_matches('"');
+    if cleaned.starts_with("\\\\") || cleaned.starts_with("//") {
+        return json!({"ok": false, "detail": "Restricted: network UNC paths are not allowed."});
+    }
     let target = if cleaned.is_empty() {
         resolve_data_dir()
     } else {
@@ -490,6 +620,9 @@ pub fn open_folder_in_explorer(raw_path: &str) -> Value {
     } else {
         target
     };
+    if !is_allowed_explorer_dir(&dir) {
+        return json!({"ok": false, "detail": "Restricted: Explorer can only open AETHER data or installation folders."});
+    }
     #[cfg(windows)]
     {
         if Command::new("explorer.exe").arg(&dir).spawn().is_ok() {

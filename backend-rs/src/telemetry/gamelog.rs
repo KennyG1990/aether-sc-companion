@@ -91,12 +91,10 @@ pub fn discover_gamelog_path(configured_exe: &str) -> Option<PathBuf> {
             }
         }
     }
-    for drive in ["G:", "C:", "D:", "E:", "F:"] {
-        for rel in COMMON_GAMELOG_RELS {
-            let cand = PathBuf::from(format!("{drive}\\{rel}"));
-            if cand.is_file() {
-                return Some(cand);
-            }
+    for dir in crate::telemetry::grpc_bridge::candidate_sc_install_dirs() {
+        let cand = dir.join("Game.log");
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     None

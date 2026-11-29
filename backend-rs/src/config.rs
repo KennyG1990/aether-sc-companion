@@ -9,7 +9,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::security::{dpapi_decrypt_secret, dpapi_encrypt_secret};
+use crate::security::{dpapi_decrypt_secret, dpapi_encrypt_secret_strict};
 
 pub const DEFAULT_PLAYER2_MOD_ID: &str = "01a21115-8912-7b68-a847-f7b8e80a6afc";
 pub const VALID_ORB_STYLES: &[&str] = &[
@@ -117,6 +117,24 @@ pub fn repo_root_dir() -> PathBuf {
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+pub fn is_dev_workspace() -> bool {
+    if let Ok(exe) = env::current_exe() {
+        let exe_norm = exe.to_string_lossy().replace('\\', "/").to_lowercase();
+        if exe_norm.contains("/backend-rs/target/") {
+            let mut cur = exe.parent().map(Path::to_path_buf);
+            for _ in 0..5 {
+                if let Some(ref p) = cur {
+                    if p.join("Cargo.toml").is_file() && p.join("src").join("main.rs").is_file() {
+                        return true;
+                    }
+                    cur = p.parent().map(Path::to_path_buf);
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn is_packaged_release() -> bool {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -127,7 +145,7 @@ pub fn is_packaged_release() -> bool {
             }
         }
     }
-    false
+    !is_dev_workspace()
 }
 
 pub fn resolve_resource_path(relative: &str) -> PathBuf {
@@ -432,20 +450,33 @@ impl AetherConfig {
 
     pub fn save_to_disk(&self) {
         let mut to_save = self.clone();
-        if !to_save.openrouter_api_key.is_empty() {
-            to_save.openrouter_api_key = dpapi_encrypt_secret(&to_save.openrouter_api_key);
-        }
-        if !to_save.elevenlabs_api_key.is_empty() {
-            to_save.elevenlabs_api_key = dpapi_encrypt_secret(&to_save.elevenlabs_api_key);
-        }
-        if !to_save.spotify_access_token.is_empty() {
-            to_save.spotify_access_token = dpapi_encrypt_secret(&to_save.spotify_access_token);
-        }
-        if !to_save.spotify_refresh_token.is_empty() {
-            to_save.spotify_refresh_token = dpapi_encrypt_secret(&to_save.spotify_refresh_token);
-        }
+        let path = Self::settings_file_path();
+        let existing_raw: Option<Value> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+
+        let preserve_or_clear = |field: &str, val: &str| -> String {
+            if val.is_empty() {
+                return String::new();
+            }
+            match dpapi_encrypt_secret_strict(val) {
+                Ok(enc) => enc,
+                Err(_) => existing_raw
+                    .as_ref()
+                    .and_then(|v| v.get(field))
+                    .and_then(Value::as_str)
+                    .filter(|s| s.starts_with("dpapi:"))
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+            }
+        };
+
+        to_save.openrouter_api_key = preserve_or_clear("openrouter_api_key", &to_save.openrouter_api_key);
+        to_save.elevenlabs_api_key = preserve_or_clear("elevenlabs_api_key", &to_save.elevenlabs_api_key);
+        to_save.spotify_access_token = preserve_or_clear("spotify_access_token", &to_save.spotify_access_token);
+        to_save.spotify_refresh_token = preserve_or_clear("spotify_refresh_token", &to_save.spotify_refresh_token);
+
         if let Ok(raw) = serde_json::to_string_pretty(&to_save) {
-            let path = Self::settings_file_path();
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }

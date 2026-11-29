@@ -21,7 +21,24 @@ pub fn allowed_local_origins() -> HashSet<String> {
     set
 }
 
+pub fn allowed_local_origins_for_port(bound_port: u16) -> HashSet<String> {
+    if bound_port == 0 {
+        return allowed_local_origins();
+    }
+    let mut set = HashSet::new();
+    set.insert("http://localhost:5173".to_string());
+    set.insert("http://127.0.0.1:5173".to_string());
+    set.insert(format!("http://localhost:{bound_port}"));
+    set.insert(format!("http://127.0.0.1:{bound_port}"));
+    set.insert(format!("http://[::1]:{bound_port}"));
+    set
+}
+
 pub fn is_allowed_browser_origin(origin: Option<&str>) -> bool {
+    is_allowed_browser_origin_for_port(origin, 0)
+}
+
+pub fn is_allowed_browser_origin_for_port(origin: Option<&str>, bound_port: u16) -> bool {
     let Some(raw) = origin else {
         return true;
     };
@@ -29,7 +46,57 @@ pub fn is_allowed_browser_origin(origin: Option<&str>) -> bool {
     if clean.is_empty() {
         return true;
     }
-    allowed_local_origins().contains(&clean)
+    allowed_local_origins_for_port(bound_port).contains(&clean)
+}
+
+pub fn is_allowed_host_header(host: Option<&str>, bound_port: u16) -> bool {
+    let Some(raw) = host else {
+        return false;
+    };
+    let h = raw.trim().to_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if bound_port > 0 {
+        return h == format!("127.0.0.1:{bound_port}")
+            || h == format!("localhost:{bound_port}")
+            || h == format!("[::1]:{bound_port}")
+            || h == "127.0.0.1:5173"
+            || h == "localhost:5173"
+            || (bound_port == 80 && (h == "127.0.0.1" || h == "localhost" || h == "[::1]"));
+    }
+    if matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return true;
+    }
+    for prefix in ["127.0.0.1:", "localhost:", "[::1]:"] {
+        if let Some(port_part) = h.strip_prefix(prefix) {
+            return !port_part.is_empty() && port_part.parse::<u16>().is_ok();
+        }
+    }
+    false
+}
+
+pub fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn is_valid_voice_id(vid: &str) -> bool {
+    !vid.is_empty()
+        && vid.len() <= 64
+        && vid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 pub fn is_loopback_endpoint(url_or_target: &str) -> bool {
@@ -70,18 +137,47 @@ pub fn is_valid_relay_url(raw: &str) -> bool {
     let Ok(parsed) = Url::parse(&normalized) else {
         return false;
     };
-    if !matches!(parsed.scheme(), "ws" | "wss") {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "ws" | "wss") {
         return false;
     }
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let h = host.to_lowercase();
-    !h.is_empty() && !matches!(h.as_str(), "169.254.169.254" | "metadata.google.internal" | "0.0.0.0")
+    let h = host.trim_matches(|c| c == '[' || c == ']').to_lowercase();
+    if h.is_empty()
+        || matches!(
+            h.as_str(),
+            "169.254.169.254" | "metadata.google.internal" | "metadata.azure.com" | "100.100.100.200" | "0.0.0.0" | "::"
+        )
+        || h.starts_with("fe80:")
+    {
+        return false;
+    }
+    let is_local_or_vpn = if matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        true
+    } else if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        if (o[0] == 169 && o[1] == 254) || o[0] >= 224 || o[0] == 0 {
+            return false;
+        }
+        ip.is_loopback()
+            || ip.is_private()
+            || (o[0] == 100 && (64..=127).contains(&o[1]))
+    } else {
+        false
+    };
+    if scheme == "ws" && !is_local_or_vpn {
+        return false;
+    }
+    true
 }
 
 #[cfg(windows)]
-pub fn dpapi_encrypt_secret(plaintext: &str) -> String {
+pub fn dpapi_encrypt_secret_strict(plaintext: &str) -> Result<String, String> {
     use std::ptr;
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -89,10 +185,10 @@ pub fn dpapi_encrypt_secret(plaintext: &str) -> String {
     use windows_sys::Win32::Foundation::LocalFree;
 
     if plaintext.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     if plaintext.starts_with(DPAPI_PREFIX) {
-        return plaintext.to_string();
+        return Ok(plaintext.to_string());
     }
 
     let mut raw = plaintext.as_bytes().to_vec();
@@ -117,8 +213,9 @@ pub fn dpapi_encrypt_secret(plaintext: &str) -> String {
             &mut out_blob,
         )
     };
+    raw.fill(0);
     if ok == 0 || out_blob.pbData.is_null() {
-        return plaintext.to_string();
+        return Err("Windows DPAPI encryption failed; refusing plaintext secret storage.".to_string());
     }
     let cipher = unsafe {
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
@@ -126,12 +223,16 @@ pub fn dpapi_encrypt_secret(plaintext: &str) -> String {
         LocalFree(out_blob.pbData as _);
         encoded
     };
-    cipher
+    Ok(cipher)
 }
 
 #[cfg(not(windows))]
+pub fn dpapi_encrypt_secret_strict(plaintext: &str) -> Result<String, String> {
+    Ok(plaintext.to_string())
+}
+
 pub fn dpapi_encrypt_secret(plaintext: &str) -> String {
-    plaintext.to_string()
+    dpapi_encrypt_secret_strict(plaintext).unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -174,8 +275,9 @@ pub fn dpapi_decrypt_secret(stored: &str) -> String {
         return String::new();
     }
     unsafe {
-        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
         let out = String::from_utf8(slice.to_vec()).unwrap_or_default();
+        slice.fill(0);
         LocalFree(out_blob.pbData as _);
         out
     }

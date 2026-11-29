@@ -25,7 +25,7 @@ fn now_epoch() -> f64 {
 
 #[derive(Default)]
 pub struct SpotifyController {
-    pending_verifiers: Mutex<HashMap<String, String>>,
+    pending_verifiers: Mutex<HashMap<String, (String, f64)>>,
 }
 
 impl SpotifyController {
@@ -136,10 +136,26 @@ impl SpotifyController {
         let state = URL_SAFE_NO_PAD.encode(s_bytes);
         let verifier = URL_SAFE_NO_PAD.encode(v_bytes);
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        self.pending_verifiers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(state.clone(), verifier);
+        let now = now_epoch();
+        {
+            let mut g = self
+                .pending_verifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.retain(|_, (_, ts)| now - *ts < 900.0);
+            while g.len() >= 64 {
+                if let Some(oldest) = g
+                    .iter()
+                    .min_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(k, _)| k.clone())
+                {
+                    g.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            g.insert(state.clone(), (verifier, now));
+        }
 
         let mut u = Url::parse("https://accounts.spotify.com/authorize").unwrap();
         u.query_pairs_mut()
@@ -165,14 +181,18 @@ impl SpotifyController {
         state: &str,
         bound_port: u16,
     ) -> (bool, String) {
-        let verifier = self
+        let entry = self
             .pending_verifiers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(state);
-        let Some(ver) = verifier else {
+        let now = now_epoch();
+        let Some((ver, ts)) = entry else {
             return (false, "Invalid or expired Spotify OAuth state parameter.".into());
         };
+        if now - ts > 900.0 {
+            return (false, "Spotify OAuth state parameter expired.".into());
+        }
         let (client_id, redirect_uri) = {
             let c = cfg_mtx.lock().unwrap_or_else(|e| e.into_inner());
             (c.spotify_client_id.trim().to_string(), Self::effective_redirect_uri(&c, bound_port))

@@ -453,7 +453,7 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
               </span>
             </div>
             <span className="launcher-version-pill">
-              {preflight?.is_frozen_exe ? "DESKTOP EXE" : "DEV MODE"} · v{preflight?.version || "0.9.4"}
+              {preflight?.is_frozen_exe ? "DESKTOP EXE" : "DEV MODE"} · v{preflight?.version || "0.9.5"}
             </span>
           </div>
 
@@ -867,7 +867,7 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
                   </div>
 
                   <p style={{ color: "#cbd5e1", marginBottom: 10, fontSize: 11.5 }}>
-                    Pick any folder on your PC (e.g., <code>G:\Games\AETHER</code> or <code>%LOCALAPPDATA%\Programs\AETHER</code>). AETHER installs itself cleanly with zero Python/Node dependencies and zero admin elevation required.
+                    Pick any folder on your PC (e.g., <code>D:\Games\AETHER</code> or <code>%LOCALAPPDATA%\Programs\AETHER</code>). AETHER installs itself cleanly with zero Python/Node dependencies and zero admin elevation required.
                   </p>
 
                   <div className="field-group" style={{ marginBottom: 8 }}>
