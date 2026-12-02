@@ -60,6 +60,35 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: AETHER v0.10.0 — Hardening Pass (Security, Performance, Edge Cases, Callsign Override Bugfix & UI Grid Polish)
+Lane: FULL | Status: SPECIFIED -> PARTIAL (56/56 zero-warning Rust tests, 30/30 pytest, Vite <325kB, 16.92 MB static-CRT EXE, live 2-process QA + 1280x800 WebUI VERIFIED; interactive desktop DXGI/Explorer-tray click, WAN symmetric CGNAT traversal, and live GitHub Release/Issue API calls PARTIAL/BLOCKED in isolated sandbox) | Checkpoint: 2026-12-02 04:47 America/Toronto
+
+BASELINE:
+- `dev` @ `47d118c`, `main` frozen @ `e16bb01`; 50/50 Rust tests had 1 `pbkdf2` unused-crate warning and 5 identified hardening targets (redirect SSRF & HTTP 200 error status in updater; per-packet HKDF & unguarded peer endpoints in P2P; Win32 DIB icon & Explorer restart recovery in tray; self-PID duck guard & node leak/flicker in WASAPI/WebAudio; ultrawide downscale, OCR tag strip & TDD->SQLite feed in vision), plus tight 186px Config toggle buttons.
+
+IMPLEMENT & BUGFIXES:
+- Toolchain & Test Safety (`Cargo.toml`, `config.rs`): Removed `pbkdf2` (0 compiler warnings); added `cfg!(test)` no-op guard in `AetherConfig::save_to_disk()` when `AETHER_DATA_DIR` is unset.
+- `SPEC-005` (`updater.rs`, `main.rs`): Added `Policy::none()` 5-hop manual redirect allowlist verification (blocking open-redirect SSRF), streaming payload caps (`2 MB` / `64 KB` / `100 MB`), PE `MZ` magic header guard, `.part` SHA-256 verification prior to atomic rename, `"repo"` status field, zero-interpolation `apply-update.cmd` wait+backup swap, and `StatusCode::BAD_REQUEST` on `api_updater_stage` rejection.
+- `SPEC-004` (`lobby.rs`, `p2p_mesh.rs`, `main.rs`): Cached HKDF `aes_key` on `start_mesh()`, extracted `*_with_key` AEAD helpers, decrypted datagrams off the state mutex, moved counters to `P2pSquadMesh` atomics, added `validate_peer_addr` (rejects `:0`, unspecified, multicast, broadcast), `prune_stale_peers_locked`, 120 pkt/s RX flood cap (`rate_drop_count`), rate-limited `api_p2p_start`/`api_p2p_add_peer` with HTTP `400` errors, merged P2P allies into `api_crew_split`, and fixed live-QA-discovered `callsign_override` drop inside `build_local_squad_pkt` (`api_p2p_start` now passes `Some(cs)`).
+- `SPEC-001` (`desktop.rs`): Added `CreateDIBSection` premultiplied BGRA 32x32 `HICON` (`create_orb_hicon_32x32`), `TaskbarCreated` Explorer-restart recovery, eager `tray_hwnd` capture, and `set_minimized(false)` restore.
+- `SPEC-002` (`audio_engine.rs`, `main.rs`, `App.tsx`): Added self-PID exclusion, smooth 6-step fade-down (~90ms) & fade-up (~120ms), NaN/Inf VAD sanitization, 5s anti-OOM WAV capture cap + 32-bit int PCM, `POST /api/audio/mic/transcribe` (silence-gated), `hosas_ptt_held` in audio status, queue-level ducking + cached WaveShaper curve + node `.disconnect()` cleanup in `App.tsx`.
+- `SPEC-003` (`vision.rs`, `router.rs`, `main.rs`): Added integer box downscaler (`downscale_bgra_max_dim`), `sanitize_ocr_text` control/tag stripper, `100%` res & decimal TDD price regexes, actionable `0x80070005` message, and `ingest_vision_tdd_rows` auto-logging TDD prices to local SQLite Trade Advisor.
+- UI (`InspectorPanel.tsx`, `types.ts`): Replaced tight 186px Config Card 5 toggles with spacious 2x2 grid (`380px` pills), added Duck Depth slider (`10%–85%`), `P2P AUTO-STUN`, staged SHA-256 badge, live P2P peer list + `Drop` counter, and `Economy rows saved` indicator.
+
+VALIDATE:
+- `cargo test --offline` (`NO_PROXY=127.0.0.1,localhost`, no `AETHER_DATA_DIR`): **`56 passed; 0 failed`**, **0 compiler warnings**, `test_v010_config_test_isolation_prevents_settings_clobber` proved workspace `aether_settings.json` byte-for-byte unchanged.
+- `pytest -q`: **`30 passed`**; Frontend `npm run build`: exit `0`, max chunk `324.92 kB`.
+- `.\build-exe.ps1`: **`dist\AETHER.exe` `16.92 MB`**, `0` warnings, `--headless-smoke` `"ok": true`, PE static-CRT `ALL_CRT_DLL_HITS: []`, `WEBVIEW2_SIDECAR_EXISTS=False`.
+- Live 2-process QA (`:8786` & `:8787`): `ALL_HARDENED_LIVE_CHECKS_PASSED` — `SPEC-001` tray `OK`; `SPEC-002` `hosas_ptt_held=false`, `probe_sr=48000`, `transcribe_skipped=true`; `SPEC-003` 3 monitors, `403` guard; `SPEC-004` `a_tx/rx=2/3`, `b_tx/rx=3/2`, `multicast/port0/bad_bind_ip=HTTP 400`, **`crew_split_count=2`** (`BRAVO-2` propagated); `SPEC-005` `evil_stage=HTTP 400`.
+- Chromium `1280x800` (`http://127.0.0.1:8786/`, host-verified `final_step_630.png`): `0` console/page/HTTP `>=400` errors, `0px` overlap across Config (`2x2` `380px` pills, Duck slider, STUN button), Ship & Sim (`Drop: 0`), and Tactical tabs.
+- Teardown clean: `:8785/:8786/:8787` `LISTEN=0`, scratch removed, `SETTINGS_SHA256` unchanged, `<StarCitizen>\LIVE\Game.log` `11859` bytes.
+
+CLOSE & AAR:
+- Updated `docs/specs/README.md` + ledger; `STAGED_PRIVACY_HITS=0`; `main` untouched at `e16bb01`. Commit on `dev`: `feat(v0.10.0): security, performance & edge-case hardening across SPEC-001..005 (56/56 tests, 0 warnings)`.
+- AAR: Hardening QA caught a real production bug (`build_local_squad_pkt` ignoring caller `callsign` in `api_p2p_start`). Environment limits remain accurately marked `PARTIAL`/`BLOCKED` rather than overstated.
+```
+
+```text
 Task: AETHER v0.10.0 — SPEC-001..005 (Win32 Tray, WASAPI Ducking/DSP/Mic, DXGI GPU Vision OCR, P2P UDP Mesh & SHA-256 Updater)
 Lane: FULL | Status: SPECIFIED -> PARTIAL (core builds/tests/2-process P2P/WASAPI/WinRT-OCR/UI VERIFIED; interactive Explorer tray click, WAN CGNAT traversal, interactive-desktop DXGI frame capture, and live GitHub Release/Issue API calls PARTIAL/BLOCKED in sandbox) | Checkpoint: 2026-12-02 04:08 America/Toronto
 

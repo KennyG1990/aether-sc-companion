@@ -467,6 +467,10 @@ impl AetherConfig {
     }
 
     pub fn save_to_disk(&self) {
+        // Prevent `cargo test` runs from mutating workspace or AppData user settings unless explicitly isolated.
+        if cfg!(test) && env::var("AETHER_DATA_DIR").map_or(true, |v| v.trim().is_empty()) {
+            return;
+        }
         let mut to_save = self.clone();
         let path = Self::settings_file_path();
         let existing_raw: Option<Value> = fs::read_to_string(&path)

@@ -51,7 +51,8 @@ pub fn analyze_pcm_vad(samples: &[f32], sample_rate: u32) -> VadMetrics {
     let mut zero_crossings = 0usize;
     let mut prev = samples[0];
 
-    for (i, &s) in samples.iter().enumerate() {
+    for (i, &raw) in samples.iter().enumerate() {
+        let s = if raw.is_finite() { raw } else { 0.0 };
         let abs_s = s.abs();
         if abs_s > peak {
             peak = abs_s;
@@ -341,8 +342,10 @@ impl AudioDucker {
             .filter(|s| !s.is_empty())
             .collect();
         let scale = (100u8.saturating_sub(duck_pct.clamp(10, 85)) as f32) / 100.0;
+        let self_pid = std::process::id();
 
         let mut ducked_pids = Vec::new();
+        let mut fade_targets: Vec<(windows::Win32::Media::Audio::ISimpleAudioVolume, f32, f32)> = Vec::new();
         let mut saved = self.saved_volumes.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             if let Ok(enumerator) =
@@ -360,7 +363,8 @@ impl AudioDucker {
                                     continue;
                                 };
                                 let pid = ctrl2.GetProcessId().unwrap_or(0);
-                                if pid == 0 {
+                                // Never duck AETHER's own process or idle system session 0
+                                if pid == 0 || pid == self_pid {
                                     continue;
                                 }
                                 let pname = pid_names
@@ -373,12 +377,11 @@ impl AudioDucker {
                                 let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() else {
                                     continue;
                                 };
-                                if let Ok(orig) = vol.GetMasterVolume() {
-                                    saved.entry(pid).or_insert(orig);
-                                    let target_vol = (orig * scale).clamp(0.05, 1.0);
-                                    if vol.SetMasterVolume(target_vol, std::ptr::null()).is_ok() {
-                                        ducked_pids.push(pid);
-                                    }
+                                if let Ok(cur_vol) = vol.GetMasterVolume() {
+                                    let baseline = *saved.entry(pid).or_insert(cur_vol);
+                                    let target_vol = (baseline * scale).clamp(0.05, 1.0);
+                                    ducked_pids.push(pid);
+                                    fade_targets.push((vol, cur_vol, target_vol));
                                 }
                             }
                         }
@@ -387,6 +390,23 @@ impl AudioDucker {
             }
         }
         drop(saved);
+
+        // Smooth 6-step attenuation ramp (~90ms total when >= 1 session matched; zero wait otherwise)
+        if !fade_targets.is_empty() {
+            const STEPS: usize = 6;
+            for step in 1..=STEPS {
+                let t = step as f32 / STEPS as f32;
+                for (vol, start_v, end_v) in &fade_targets {
+                    let level = (*start_v + (*end_v - *start_v) * t).clamp(0.05, 1.0);
+                    unsafe {
+                        let _ = vol.SetMasterVolume(level, std::ptr::null());
+                    }
+                }
+                if step < STEPS {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
         self.active.store(true, Ordering::Relaxed);
         *self.ducked_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 
@@ -422,6 +442,7 @@ impl AudioDucker {
 
         if !saved_map.is_empty() {
             let _com = ComGuard::enter();
+            let mut fade_up: Vec<(ISimpleAudioVolume, f32, f32)> = Vec::new();
             unsafe {
                 if let Ok(enumerator) =
                     CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -441,17 +462,29 @@ impl AudioDucker {
                                     let pid = ctrl2.GetProcessId().unwrap_or(0);
                                     if let Some(&orig) = saved_map.get(&pid) {
                                         if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
-                                            if vol
-                                                .SetMasterVolume(orig.clamp(0.0, 1.0), std::ptr::null())
-                                                .is_ok()
-                                            {
-                                                restored_count += 1;
-                                            }
+                                            let cur = vol.GetMasterVolume().unwrap_or(orig);
+                                            fade_up.push((vol, cur, orig.clamp(0.0, 1.0)));
+                                            restored_count += 1;
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if !fade_up.is_empty() {
+                const STEPS: usize = 6;
+                for step in 1..=STEPS {
+                    let t = step as f32 / STEPS as f32;
+                    for (vol, start_v, end_v) in &fade_up {
+                        let level = (*start_v + (*end_v - *start_v) * t).clamp(0.0, 1.0);
+                        unsafe {
+                            let _ = vol.SetMasterVolume(level, std::ptr::null());
+                        }
+                    }
+                    if step < STEPS {
+                        std::thread::sleep(Duration::from_millis(20));
                     }
                 }
             }
@@ -502,47 +535,31 @@ impl Drop for AudioDucker {
     }
 }
 
-/// Probe native Windows WASAPI shared-mode microphone capture for `duration_ms` (`100..=1500`).
+/// Capture mono WAV audio + VAD metrics via native Windows WASAPI shared-mode mic capture (`100..=4000` ms).
 #[cfg(windows)]
-pub fn probe_mic_capture(duration_ms: u64) -> Value {
+pub fn capture_wasapi_wav(duration_ms: u64) -> Result<(Value, Vec<u8>), String> {
     use windows::Win32::Media::Audio::{
         eCapture, eConsole, AUDCLNT_SHAREMODE_SHARED, IAudioCaptureClient, IAudioClient,
         IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 
-    let ms = duration_ms.clamp(100, 1500);
+    let ms = duration_ms.clamp(100, 4000);
     let _com = ComGuard::enter();
 
     unsafe {
         let enumerator =
-            match CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
-                Ok(e) => e,
-                Err(e) => {
-                    return json!({"ok": false, "detail": format!("MMDeviceEnumerator error: {e}")});
-                }
-            };
-        let device = match enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) {
-            Ok(d) => d,
-            Err(e) => {
-                return json!({
-                    "ok": false,
-                    "detail": format!("No active default WASAPI capture microphone detected ({e})."),
-                });
-            }
-        };
-        let client: IAudioClient = match device.Activate(CLSCTX_ALL, None) {
-            Ok(c) => c,
-            Err(e) => {
-                return json!({"ok": false, "detail": format!("IAudioClient activate failed: {e}")});
-            }
-        };
-        let fmt_ptr: *mut WAVEFORMATEX = match client.GetMixFormat() {
-            Ok(p) => p,
-            Err(e) => {
-                return json!({"ok": false, "detail": format!("GetMixFormat failed: {e}")});
-            }
-        };
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("MMDeviceEnumerator error: {e}"))?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .map_err(|e| format!("No active default WASAPI capture microphone detected ({e})."))?;
+        let client: IAudioClient = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("IAudioClient activate failed: {e}"))?;
+        let fmt_ptr: *mut WAVEFORMATEX = client
+            .GetMixFormat()
+            .map_err(|e| format!("GetMixFormat failed: {e}"))?;
 
         let wfx = std::ptr::read_unaligned(fmt_ptr);
         let sample_rate = wfx.nSamplesPerSec.max(8_000);
@@ -558,7 +575,6 @@ pub fn probe_mic_capture(duration_ms: u64) -> Value {
             false
         };
 
-        // 1 second shared-mode capture ring (100-ns units)
         let init_res = client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             0,
@@ -568,26 +584,21 @@ pub fn probe_mic_capture(duration_ms: u64) -> Value {
             None,
         );
         CoTaskMemFree(Some(fmt_ptr as *const _));
+        init_res.map_err(|e| format!("WASAPI Initialize failed: {e}"))?;
 
-        if let Err(e) = init_res {
-            return json!({"ok": false, "detail": format!("WASAPI Initialize failed: {e}")});
-        }
+        let capture: IAudioCaptureClient = client
+            .GetService()
+            .map_err(|e| format!("IAudioCaptureClient failed: {e}"))?;
+        client
+            .Start()
+            .map_err(|e| format!("WASAPI capture Start failed: {e}"))?;
 
-        let capture: IAudioCaptureClient = match client.GetService() {
-            Ok(c) => c,
-            Err(e) => {
-                return json!({"ok": false, "detail": format!("IAudioCaptureClient failed: {e}")});
-            }
-        };
-
-        if let Err(e) = client.Start() {
-            return json!({"ok": false, "detail": format!("WASAPI capture Start failed: {e}")});
-        }
-
-        let mut mono_samples: Vec<f32> = Vec::with_capacity((sample_rate as usize * ms as usize) / 1000);
+        let max_samples = sample_rate as usize * 5; // 5-second hard anti-OOM sample cap
+        let mut mono_samples: Vec<f32> =
+            Vec::with_capacity(((sample_rate as usize * ms as usize) / 1000).min(max_samples));
         let deadline = Instant::now() + Duration::from_millis(ms);
 
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && mono_samples.len() < max_samples {
             std::thread::sleep(Duration::from_millis(12));
             loop {
                 let pkt = capture.GetNextPacketSize().unwrap_or(0);
@@ -603,21 +614,34 @@ pub fn probe_mic_capture(duration_ms: u64) -> Value {
                 {
                     break;
                 }
+                let room = max_samples.saturating_sub(mono_samples.len());
+                let take_frames = (num_frames as usize).min(room);
                 let silent = (flags & 0x2) != 0; // AUDCLNT_BUFFERFLAGS_SILENT
                 if silent || data_ptr.is_null() {
-                    mono_samples.resize(mono_samples.len() + num_frames as usize, 0.0);
+                    mono_samples.resize(mono_samples.len() + take_frames, 0.0);
                 } else if is_float && bits == 32 {
-                    let total = num_frames as usize * channels;
+                    let total = take_frames * channels;
                     let bytes = std::slice::from_raw_parts(data_ptr, total * 4);
                     for frame in bytes.chunks_exact(channels * 4) {
                         let mut acc = 0.0f32;
                         for ch in frame.chunks_exact(4) {
-                            acc += f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                            let s = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                            acc += if s.is_finite() { s } else { 0.0 };
+                        }
+                        mono_samples.push(acc / channels as f32);
+                    }
+                } else if !is_float && bits == 32 {
+                    let total = take_frames * channels;
+                    let bytes = std::slice::from_raw_parts(data_ptr, total * 4);
+                    for frame in bytes.chunks_exact(channels * 4) {
+                        let mut acc = 0.0f32;
+                        for ch in frame.chunks_exact(4) {
+                            acc += i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as f32 / 2_147_483_648.0;
                         }
                         mono_samples.push(acc / channels as f32);
                     }
                 } else if bits == 16 {
-                    let total = num_frames as usize * channels;
+                    let total = take_frames * channels;
                     let bytes = std::slice::from_raw_parts(data_ptr, total * 2);
                     for frame in bytes.chunks_exact(channels * 2) {
                         let mut acc = 0.0f32;
@@ -627,7 +651,7 @@ pub fn probe_mic_capture(duration_ms: u64) -> Value {
                         mono_samples.push(acc / channels as f32);
                     }
                 } else {
-                    mono_samples.resize(mono_samples.len() + num_frames as usize, 0.0);
+                    mono_samples.resize(mono_samples.len() + take_frames, 0.0);
                 }
                 let _ = capture.ReleaseBuffer(num_frames);
             }
@@ -636,7 +660,7 @@ pub fn probe_mic_capture(duration_ms: u64) -> Value {
 
         let vad = analyze_pcm_vad(&mono_samples, sample_rate);
         let wav = encode_pcm16_wav(&mono_samples, sample_rate);
-        json!({
+        let meta = json!({
             "ok": true,
             "duration_ms": ms,
             "sample_rate": sample_rate,
@@ -649,11 +673,25 @@ pub fn probe_mic_capture(duration_ms: u64) -> Value {
             "zero_crossing_rate": vad.zero_crossing_rate,
             "speech_detected": vad.speech_detected,
             "wav_bytes": wav.len(),
-        })
+        });
+        Ok((meta, wav))
     }
 }
 
 #[cfg(not(windows))]
+pub fn capture_wasapi_wav(duration_ms: u64) -> Result<(Value, Vec<u8>), String> {
+    let _ = duration_ms;
+    Err("WASAPI only supported on Windows.".into())
+}
+
+/// Probe native Windows WASAPI shared-mode microphone capture for `duration_ms` (`100..=1500`).
 pub fn probe_mic_capture(duration_ms: u64) -> Value {
-    json!({"ok": false, "duration_ms": duration_ms, "detail": "WASAPI only supported on Windows."})
+    match capture_wasapi_wav(duration_ms.clamp(100, 1500)) {
+        Ok((meta, _wav)) => meta,
+        Err(detail) => json!({
+            "ok": false,
+            "duration_ms": duration_ms,
+            "detail": detail,
+        }),
+    }
 }

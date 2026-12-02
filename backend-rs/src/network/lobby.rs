@@ -183,9 +183,12 @@ pub fn derive_lobby_keys(invite_code: &str) -> Result<(String, [u8; 32]), String
     Ok((room_token, key))
 }
 
-pub fn encrypt_state_packet(packet: &SquadStatePacket, invite_code: &str) -> Result<Value, String> {
-    let (room_token, key) = derive_lobby_keys(invite_code)?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "AES key init failed".to_string())?;
+pub fn encrypt_state_packet_with_key(
+    packet: &SquadStatePacket,
+    room_token: &str,
+    key: &[u8; 32],
+) -> Result<Value, String> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "AES key init failed".to_string())?;
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
@@ -206,16 +209,21 @@ pub fn encrypt_state_packet(packet: &SquadStatePacket, invite_code: &str) -> Res
     }))
 }
 
-pub fn decrypt_state_packet(
+pub fn encrypt_state_packet(packet: &SquadStatePacket, invite_code: &str) -> Result<Value, String> {
+    let (room_token, key) = derive_lobby_keys(invite_code)?;
+    encrypt_state_packet_with_key(packet, &room_token, &key)
+}
+
+pub fn decrypt_state_packet_with_key(
     wire_obj: &Value,
-    invite_code: &str,
+    room_token: &str,
+    key: &[u8; 32],
     max_age_sec: f64,
     seen_nonces: Option<&mut VecDeque<(String, f64)>>,
 ) -> Result<SquadStatePacket, String> {
     if wire_obj["v"].as_u64() != Some(1) {
         return Err("Unsupported encrypted envelope version.".into());
     }
-    let (room_token, key) = derive_lobby_keys(invite_code)?;
     let nonce_b64 = wire_obj["n"].as_str().unwrap_or("");
     let c_b64 = wire_obj["c"].as_str().unwrap_or("");
     let now = now_epoch();
@@ -230,7 +238,7 @@ pub fn decrypt_state_packet(
         return Err("Invalid GCM nonce length.".into());
     }
     let ct_bytes = B64.decode(c_b64).map_err(|_| "Invalid base64 ciphertext".to_string())?;
-    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "AES key init".to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "AES key init".to_string())?;
     let plaintext = cipher
         .decrypt(
             Nonce::from_slice(&nonce_bytes),
@@ -258,6 +266,16 @@ pub fn decrypt_state_packet(
         seen.push_back((nonce_b64.to_string(), now));
     }
     Ok(pkt)
+}
+
+pub fn decrypt_state_packet(
+    wire_obj: &Value,
+    invite_code: &str,
+    max_age_sec: f64,
+    seen_nonces: Option<&mut VecDeque<(String, f64)>>,
+) -> Result<SquadStatePacket, String> {
+    let (room_token, key) = derive_lobby_keys(invite_code)?;
+    decrypt_state_packet_with_key(wire_obj, &room_token, &key, max_age_sec, seen_nonces)
 }
 
 #[derive(Default)]

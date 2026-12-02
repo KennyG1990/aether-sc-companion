@@ -281,6 +281,77 @@ export interface HosasStatus {
   } | null;
 }
 
+export interface P2pPeerRecord {
+  addr: string;
+  peer_id: string;
+  callsign: string;
+  ship_name: string;
+  planet: string;
+  zone: string;
+  shields_pct: number;
+  hull_pct: number;
+  fuel_pct: number;
+  master_mode: string;
+  status: string;
+  packets_rx: number;
+  last_seen_epoch: number;
+}
+
+export interface P2pMeshStatus {
+  active: boolean;
+  room_token?: string;
+  invite_code?: string;
+  p2p_invite_token?: string;
+  local_addr?: string;
+  external_addr?: string;
+  peer_id?: string;
+  callsign?: string;
+  peer_count?: number;
+  peers?: P2pPeerRecord[];
+  packets_sent?: number;
+  packets_received?: number;
+  auth_rejections?: number;
+  replay_rejections?: number;
+  rate_drop_count?: number;
+  last_error?: string | null;
+}
+
+export interface UpdaterStatusInfo {
+  repo?: string;
+  current_version?: string;
+  auto_update_check_enabled?: boolean;
+  last_checked_at?: string | null;
+  update_available?: boolean;
+  latest_version?: string;
+  release_url?: string;
+  exe_download_url?: string;
+  exe_size_bytes?: number;
+  sha256_url?: string;
+  notes_preview?: string;
+  staged_ready?: boolean;
+  staged_exe_path?: string;
+  staged_sha256?: string;
+  apply_cmd_path?: string;
+  detail?: string;
+  ok?: boolean;
+}
+
+export interface VisionScanResult {
+  ok: boolean;
+  eac_safe?: boolean;
+  mode?: string;
+  width?: number;
+  height?: number;
+  capture_ms?: number;
+  ocr_ms?: number;
+  line_count?: number;
+  text_length?: number;
+  economy_rows_saved?: number;
+  mining_scan?: { matched: boolean; analysis?: Record<string, any> };
+  terminal_scan?: { matched: boolean; location?: string; row_count?: number; rows?: any[] };
+  detail?: string;
+}
+
 export interface AetherConfigData {
   engine?: string;
   overlay_visible?: boolean;
@@ -329,8 +400,8 @@ export interface AetherConfigData {
     minimize_to_tray: boolean;
     overlay_visible: boolean;
   };
-  p2p?: any;
-  updater?: any;
+  p2p?: P2pMeshStatus;
+  updater?: UpdaterStatusInfo;
   persona: PersonaProfile;
   game_link?: GameLinkStatus;
   gamelog?: {
