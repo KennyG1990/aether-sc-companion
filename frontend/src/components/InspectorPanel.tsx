@@ -984,8 +984,33 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </button>
                   </div>
                   <div style={{ fontSize: 10, color: "var(--teal-dim)" }}>
-                    UDP: <code>{p2pState.local_addr}</code> · Tx: {p2pState.packets_sent} · Rx: {p2pState.packets_received} · Reject: {(p2pState.auth_rejections || 0) + (p2pState.replay_rejections || 0)}
+                    UDP: <code>{p2pState.local_addr}</code> · Tx: {p2pState.packets_sent || 0} · Rx: {p2pState.packets_received || 0} · Reject: {(p2pState.auth_rejections || 0) + (p2pState.replay_rejections || 0)} · Drop: {p2pState.rate_drop_count || 0}
                   </div>
+                  {Array.isArray(p2pState.peers) && p2pState.peers.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      {p2pState.peers.map((peer: any) => (
+                        <div
+                          key={peer.addr}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            fontSize: 10,
+                            padding: "4px 8px",
+                            borderRadius: 6,
+                            background: "rgba(4, 24, 28, 0.5)",
+                            border: "1px solid rgba(94, 234, 212, 0.16)",
+                          }}
+                        >
+                          <span style={{ color: "#5eead4", fontWeight: 600 }}>
+                            {peer.callsign || "PEER"} · {peer.ship_name || "Handshaking"} ({peer.planet || "Stanton"})
+                          </span>
+                          <span style={{ color: "var(--text-muted)", fontFamily: "Consolas, monospace" }}>
+                            {peer.addr} · {peer.packets_rx || 0} pkt
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div style={{ display: "flex", gap: 6 }}>
                     <input
                       className="text-input"
@@ -2054,27 +2079,31 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </span>
               </div>
 
-              <div className="toggle-grid" style={{ marginBottom: 8 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, marginBottom: 10 }}>
                 <button
                   className={`btn ${config?.minimize_to_tray ? "active" : ""}`}
+                  style={{ width: "100%", justifyContent: "center", whiteSpace: "nowrap" }}
                   onClick={() => onSaveConfig({ minimize_to_tray: !config?.minimize_to_tray })}
                 >
                   MINIMIZE TO TRAY: {config?.minimize_to_tray ? "ON" : "OFF"}
                 </button>
                 <button
                   className={`btn ${(config?.auto_duck_enabled ?? true) ? "active" : ""}`}
+                  style={{ width: "100%", justifyContent: "center", whiteSpace: "nowrap" }}
                   onClick={() => onSaveConfig({ auto_duck_enabled: !(config?.auto_duck_enabled ?? true) })}
                 >
                   WASAPI DUCK ({config?.auto_duck_level_pct ?? 40}%): {(config?.auto_duck_enabled ?? true) ? "ON" : "OFF"}
                 </button>
                 <button
                   className={`btn ${config?.radio_dsp_enabled ? "active" : ""}`}
+                  style={{ width: "100%", justifyContent: "center", whiteSpace: "nowrap" }}
                   onClick={() => onSaveConfig({ radio_dsp_enabled: !config?.radio_dsp_enabled })}
                 >
                   RADIO INTERCOM DSP: {config?.radio_dsp_enabled ? "ON" : "OFF"}
                 </button>
                 <button
                   className={`btn ${config?.vision_enabled ? "active" : ""}`}
+                  style={{ width: "100%", justifyContent: "center", whiteSpace: "nowrap" }}
                   onClick={async () => {
                     const next = !config?.vision_enabled;
                     await onSaveConfig({ vision_enabled: next });
@@ -2088,6 +2117,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   }}
                 >
                   DXGI GPU VISION: {config?.vision_enabled ? "ON" : "OFF"}
+                </button>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, alignItems: "center", marginBottom: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+                    Duck Depth ({config?.auto_duck_level_pct ?? 40}%):
+                  </span>
+                  <input
+                    type="range"
+                    min={10}
+                    max={85}
+                    step={5}
+                    value={config?.auto_duck_level_pct ?? 40}
+                    onChange={(e) => onSaveConfig({ auto_duck_level_pct: Number(e.target.value) })}
+                    style={{ flex: 1, accentColor: "#2dd4bf" }}
+                  />
+                </div>
+                <button
+                  className={`btn ${config?.p2p_auto_stun ? "active" : ""}`}
+                  style={{ whiteSpace: "nowrap" }}
+                  onClick={() => onSaveConfig({ p2p_auto_stun: !config?.p2p_auto_stun })}
+                >
+                  P2P AUTO-STUN: {config?.p2p_auto_stun ? "ON" : "OFF"}
                 </button>
               </div>
 
@@ -2145,6 +2198,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               {updaterState?.detail && (
                 <div style={{ fontSize: 10.5, color: updaterState.ok === false ? "#fca5a5" : "#6ee7b7", marginTop: 6 }}>
                   {updaterState.detail}
+                  {updaterState.staged_ready && updaterState.staged_sha256 ? (
+                    <span style={{ marginLeft: 8, color: "#5eead4", fontFamily: "Consolas, monospace" }}>
+                      [SHA256: {String(updaterState.staged_sha256).slice(0, 16)}…]
+                    </span>
+                  ) : null}
                 </div>
               )}
             </div>
@@ -2812,7 +2870,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               {visionResult && (
                 <div style={{ fontSize: 10.5, color: visionResult.ok ? "#6ee7b7" : "#fca5a5", lineHeight: 1.45 }}>
                   {visionResult.ok
-                    ? `Captured ${visionResult.width}x${visionResult.height} in ${visionResult.capture_ms}ms + OCR ${visionResult.ocr_ms}ms (${visionResult.line_count} lines) — Mining match: ${String(Boolean(visionResult.mining_scan?.matched))}, TDD match: ${String(Boolean(visionResult.terminal_scan?.matched))}`
+                    ? `Captured ${visionResult.width}x${visionResult.height} in ${visionResult.capture_ms}ms + OCR ${visionResult.ocr_ms}ms (${visionResult.line_count} lines) — Mining match: ${String(Boolean(visionResult.mining_scan?.matched))}, TDD match: ${String(Boolean(visionResult.terminal_scan?.matched))}${
+                        (visionResult.economy_rows_saved ?? 0) > 0
+                          ? ` · Economy rows saved: ${visionResult.economy_rows_saved}`
+                          : ""
+                      }`
                     : visionResult.detail}
                 </div>
               )}

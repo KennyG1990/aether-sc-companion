@@ -50,7 +50,6 @@ dependencies = [
  "hmac",
  "mime_guess",
  "once_cell",
- "pbkdf2",
  "quick-xml",
  "rand 0.8.8",
  "regex",
@@ -2101,16 +2100,6 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
-]
-
-[[package]]
-name = "pbkdf2"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
-dependencies = [
- "digest 0.10.7",
- "hmac",
 ]
 
 [[package]]

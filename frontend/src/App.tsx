@@ -210,6 +210,7 @@ export default function App() {
   const launcherInitDoneRef = useRef<boolean>(false);
   const autoDuckRef = useRef<boolean>(true);
   const radioDspRef = useRef<boolean>(false);
+  const radioCurveRef = useRef<Float32Array<ArrayBuffer> | null>(null);
 
   useEffect(() => {
     autoDuckRef.current = config?.auto_duck_enabled ?? true;
@@ -319,6 +320,16 @@ export default function App() {
       }
     });
 
+  const setDuckingState = (active: boolean) => {
+    if (!active && !autoDuckRef.current) return;
+    if (active && !autoDuckRef.current) return;
+    void fetch("/api/audio/duck", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ active }),
+    }).catch(() => undefined);
+  };
+
   const playElevenLabsAudio = async (text: string): Promise<boolean> => {
     try {
       const res = await fetch("/api/tts/speak", {
@@ -335,15 +346,8 @@ export default function App() {
       audio.crossOrigin = "anonymous";
 
       let rafId = 0;
-      const shouldDuck = autoDuckRef.current;
       const useRadioDsp = radioDspRef.current;
-      if (shouldDuck) {
-        void fetch("/api/audio/duck", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ active: true }),
-        }).catch(() => undefined);
-      }
+      const createdNodes: AudioNode[] = [];
 
       try {
         const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
@@ -356,9 +360,10 @@ export default function App() {
           const source = ctx.createMediaElementSource(audio);
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 256;
+          createdNodes.push(source, analyser);
 
           if (useRadioDsp) {
-            // Cockpit Intercom DSP: 300-3400 Hz bandpass + warmth saturation + squelch chirp
+            // Cockpit Intercom DSP: 320-3400 Hz bandpass + cached WaveShaper warmth + start squelch
             const hp = ctx.createBiquadFilter();
             hp.type = "highpass";
             hp.frequency.value = 320;
@@ -371,12 +376,16 @@ export default function App() {
             lp.type = "lowpass";
             lp.frequency.value = 3400;
             const shaper = ctx.createWaveShaper();
-            const curve = new Float32Array(256);
-            for (let i = 0; i < 256; i++) {
-              const x = (i * 2) / 255 - 1;
-              curve[i] = Math.tanh(x * 1.85);
+            if (!radioCurveRef.current) {
+              const curve = new Float32Array(256);
+              for (let i = 0; i < 256; i++) {
+                const x = (i * 2) / 255 - 1;
+                curve[i] = Math.tanh(x * 1.85);
+              }
+              radioCurveRef.current = curve;
             }
-            shaper.curve = curve;
+            shaper.curve = radioCurveRef.current;
+            createdNodes.push(hp, mid, lp, shaper);
 
             source.connect(hp);
             hp.connect(mid);
@@ -430,12 +439,30 @@ export default function App() {
           settled = true;
           activeAudioCleanupRef.current = null;
           if (rafId) cancelAnimationFrame(rafId);
-          if (shouldDuck) {
-            void fetch("/api/audio/duck", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ active: false }),
-            }).catch(() => undefined);
+          if (ok && useRadioDsp && audioCtxRef.current) {
+            try {
+              const ctx = audioCtxRef.current;
+              const osc = ctx.createOscillator();
+              const og = ctx.createGain();
+              osc.type = "triangle";
+              osc.frequency.setValueAtTime(760, ctx.currentTime);
+              osc.frequency.exponentialRampToValueAtTime(1140, ctx.currentTime + 0.04);
+              og.gain.setValueAtTime(0.025, ctx.currentTime);
+              og.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.05);
+              osc.connect(og);
+              og.connect(ctx.destination);
+              osc.start();
+              osc.stop(ctx.currentTime + 0.055);
+            } catch {
+              // ignore squelch tail error
+            }
+          }
+          for (const node of createdNodes) {
+            try {
+              node.disconnect();
+            } catch {
+              // ignore
+            }
           }
           try {
             audio.pause();
@@ -471,6 +498,7 @@ export default function App() {
     } catch {
       // ignore
     }
+    setDuckingState(false);
     audioLevelRef.current = 0;
     audioFreqRef.current = null;
     setSpeaking(false);
@@ -480,6 +508,7 @@ export default function App() {
     if (ttsPlayingRef.current) return;
     ttsPlayingRef.current = true;
     if (wakeWindowRef.current) pauseWakeWindowTimer();
+    setDuckingState(true);
     try {
       while (ttsQueueRef.current.length > 0) {
         const nextText = ttsQueueRef.current.shift();
@@ -490,6 +519,7 @@ export default function App() {
         }
       }
     } finally {
+      setDuckingState(false);
       ttsPlayingRef.current = false;
       setSpeaking(false);
       audioLevelRef.current = 0;

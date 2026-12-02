@@ -1,15 +1,24 @@
 //! SPEC-005: GitHub Releases SemVer Checker & Constant-Time SHA-256 Verified Staging Auto-Updater.
+//!
+//! Hardened against open-redirect SSRF (`redirect::Policy::none()` + per-hop allowlist check),
+//! memory exhaustion (streaming chunk caps prior to buffering), non-PE payload spoofing (`MZ` header guard),
+//! and unverified artifact persistence (hash verified against `.part` before atomic promote).
 
 use crate::config::resolve_data_dir;
 use chrono::Utc;
-use reqwest::Client;
+use reqwest::{redirect::Policy, Client};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
+const MAX_RELEASE_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SHA256_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_UPDATE_BYTES: usize = 100 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
+
 const ALLOWED_GITHUB_HOSTS: &[&str] = &[
     "api.github.com",
     "github.com",
@@ -18,6 +27,7 @@ const ALLOWED_GITHUB_HOSTS: &[&str] = &[
     "raw.githubusercontent.com",
 ];
 
+pub const GITHUB_REPO_SLUG: &str = "KennyG1990/aether-sc-companion";
 pub const DEFAULT_RELEASE_API_URL: &str =
     "https://api.github.com/repos/KennyG1990/aether-sc-companion/releases/latest";
 
@@ -47,6 +57,7 @@ impl UpdaterState {
     pub fn status_json(&self, current_version: &str, auto_check_enabled: bool) -> Value {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         json!({
+            "repo": GITHUB_REPO_SLUG,
             "current_version": current_version,
             "auto_update_check_enabled": auto_check_enabled,
             "last_checked_at": g.last_checked_at,
@@ -133,6 +144,94 @@ pub fn extract_sha256_from_manifest(raw: &str) -> Option<String> {
     None
 }
 
+/// Fetch bytes using explicit manual redirect following (`Policy::none()`) and bounded chunked reads.
+/// Re-validates every redirect `Location` target against `is_allowed_update_url` before following.
+pub async fn fetch_allowlisted_bytes(
+    _shared_http: &Client,
+    initial_url: &str,
+    allow_loopback_test: bool,
+    max_bytes: usize,
+    user_agent: &str,
+    accept: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(45));
+    if allow_loopback_test {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("HTTP client build failed: {e}"))?;
+
+    let mut current_url = initial_url.trim().to_string();
+    for _hop in 0..=MAX_REDIRECT_HOPS {
+        if !is_allowed_update_url(&current_url, allow_loopback_test) {
+            return Err("Blocked unapproved URL outside GitHub release allowlist.".into());
+        }
+
+        let mut req = client.get(&current_url).header("User-Agent", user_agent);
+        if let Some(acc) = accept {
+            req = req.header("Accept", acc);
+        }
+
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Network request failed: {e}"))?;
+
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "Redirect response missing Location header.".to_string())?;
+            let base = url::Url::parse(&current_url)
+                .map_err(|_| "Invalid base URL during redirect".to_string())?;
+            let next_url = base
+                .join(loc.trim())
+                .map_err(|_| "Invalid redirect Location URL".to_string())?
+                .to_string();
+            if !is_allowed_update_url(&next_url, allow_loopback_test) {
+                return Err(
+                    "Blocked redirect target outside GitHub release allowlist (open-redirect SSRF prevented).".into(),
+                );
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        if !resp.status().is_success() {
+            return Err(format!("Remote HTTP {}", resp.status().as_u16()));
+        }
+
+        if let Some(cl) = resp.content_length() {
+            if cl as usize > max_bytes {
+                return Err(format!(
+                    "Remote payload Content-Length ({cl} bytes) exceeds cap ({max_bytes} bytes)."
+                ));
+            }
+        }
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Stream read failed: {e}"))?
+        {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!(
+                    "Streaming payload exceeded safety cap ({max_bytes} bytes)."
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        return Ok(buf);
+    }
+
+    Err("Exceeded maximum redirect hops (5) while fetching release artifact.".into())
+}
+
 pub async fn check_latest_release(
     http: &Client,
     current_version: &str,
@@ -144,24 +243,21 @@ pub async fn check_latest_release(
         return json!({"ok": false, "detail": "Blocked non-GitHub update feed URL."});
     }
 
-    let resp = match http
-        .get(target)
-        .header("User-Agent", format!("AETHER/{current_version}"))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
+    let raw = match fetch_allowlisted_bytes(
+        http,
+        target,
+        allow_loopback_test,
+        MAX_RELEASE_JSON_BYTES,
+        &format!("AETHER/{current_version}"),
+        Some("application/vnd.github+json"),
+    )
+    .await
     {
-        Ok(r) => r,
-        Err(e) => {
-            return json!({"ok": false, "detail": format!("Update check network error: {e}")});
-        }
+        Ok(b) => b,
+        Err(detail) => return json!({"ok": false, "detail": format!("Release check failed: {detail}")}),
     };
 
-    if !resp.status().is_success() {
-        return json!({"ok": false, "detail": format!("GitHub Releases HTTP {}", resp.status().as_u16())});
-    }
-
-    let body: Value = match resp.json().await {
+    let body: Value = match serde_json::from_slice(&raw) {
         Ok(v) => v,
         Err(e) => return json!({"ok": false, "detail": format!("Invalid release JSON: {e}")}),
     };
@@ -202,6 +298,7 @@ pub async fn check_latest_release(
 
     json!({
         "ok": true,
+        "repo": GITHUB_REPO_SLUG,
         "last_checked_at": checked_at,
         "current_version": current_version,
         "latest_version": latest_clean,
@@ -232,30 +329,27 @@ pub async fn stage_verified_update(
         });
     }
 
-    let sha_resp = match http
-        .get(sha256_url)
-        .header("User-Agent", "AETHER-Updater")
-        .send()
-        .await
+    let sha_bytes = match fetch_allowlisted_bytes(
+        http,
+        sha256_url,
+        allow_loopback_test,
+        MAX_SHA256_MANIFEST_BYTES,
+        "AETHER-Updater",
+        Some("text/plain"),
+    )
+    .await
     {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
+        Ok(b) => b,
+        Err(detail) => {
             return json!({
                 "ok": false,
                 "staged_ready": false,
-                "detail": format!("Failed to fetch SHA-256 manifest (HTTP {}).", r.status().as_u16()),
-            });
-        }
-        Err(e) => {
-            return json!({
-                "ok": false,
-                "staged_ready": false,
-                "detail": format!("SHA-256 manifest fetch error: {e}"),
+                "detail": format!("Failed to fetch SHA-256 manifest: {detail}"),
             });
         }
     };
 
-    let manifest_txt = sha_resp.text().await.unwrap_or_default();
+    let manifest_txt = String::from_utf8_lossy(&sha_bytes);
     let Some(expected_sha) = extract_sha256_from_manifest(&manifest_txt) else {
         return json!({
             "ok": false,
@@ -264,35 +358,26 @@ pub async fn stage_verified_update(
         });
     };
 
-    let exe_resp = match http
-        .get(exe_url)
-        .header("User-Agent", "AETHER-Updater")
-        .send()
-        .await
+    let bytes = match fetch_allowlisted_bytes(
+        http,
+        exe_url,
+        allow_loopback_test,
+        MAX_UPDATE_BYTES,
+        "AETHER-Updater",
+        Some("application/octet-stream"),
+    )
+    .await
     {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
+        Ok(b) => b,
+        Err(detail) => {
             return json!({
                 "ok": false,
                 "staged_ready": false,
-                "detail": format!("Failed to fetch release binary (HTTP {}).", r.status().as_u16()),
-            });
-        }
-        Err(e) => {
-            return json!({
-                "ok": false,
-                "staged_ready": false,
-                "detail": format!("Binary download error: {e}"),
+                "detail": format!("Binary download error: {detail}"),
             });
         }
     };
 
-    let bytes = match exe_resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            return json!({"ok": false, "staged_ready": false, "detail": format!("Read failed: {e}")});
-        }
-    };
     if bytes.is_empty() || bytes.len() > MAX_UPDATE_BYTES {
         return json!({
             "ok": false,
@@ -301,24 +386,57 @@ pub async fn stage_verified_update(
         });
     }
 
-    if let Err(e) = fs::create_dir_all(updates_dir) {
-        return json!({"ok": false, "staged_ready": false, "detail": format!("Failed to create updates dir: {e}")});
+    // Reject non-PE binaries before staging to disk
+    if bytes.len() < 2 || &bytes[0..2] != b"MZ" {
+        return json!({
+            "ok": false,
+            "staged_ready": false,
+            "detail": "Downloaded payload rejected: missing Windows PE 'MZ' header.",
+        });
     }
+
+    if let Err(e) = fs::create_dir_all(updates_dir) {
+        return json!({
+            "ok": false,
+            "staged_ready": false,
+            "detail": format!("Failed to create updates dir: {e}"),
+        });
+    }
+
+    let part_exe = updates_dir.join("AETHER.staged.exe.part");
     let staged_exe = updates_dir.join("AETHER.staged.exe");
-    let _ = fs::write(&staged_exe, &bytes);
+    let _ = fs::remove_file(&staged_exe);
+
+    if let Err(e) = fs::write(&part_exe, &bytes) {
+        return json!({
+            "ok": false,
+            "staged_ready": false,
+            "detail": format!("Failed writing temporary update part: {e}"),
+        });
+    }
 
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let actual_sha = format!("{:x}", hasher.finalize());
 
     if !constant_time_hex_eq(&expected_sha, &actual_sha) {
+        let _ = fs::remove_file(&part_exe);
         let _ = fs::remove_file(&staged_exe);
         return json!({
             "ok": false,
             "staged_ready": false,
             "expected_sha256": expected_sha,
             "actual_sha256": actual_sha,
-            "detail": "SHA-256 checksum mismatch — tampered binary deleted immediately.",
+            "detail": "SHA-256 checksum mismatch — tampered payload deleted immediately.",
+        });
+    }
+
+    if let Err(e) = fs::rename(&part_exe, &staged_exe) {
+        let _ = fs::remove_file(&part_exe);
+        return json!({
+            "ok": false,
+            "staged_ready": false,
+            "detail": format!("Failed promoting verified staged binary: {e}"),
         });
     }
 
@@ -326,6 +444,7 @@ pub async fn stage_verified_update(
     let _ = fs::write(
         &manifest_path,
         serde_json::to_string_pretty(&json!({
+            "repo": GITHUB_REPO_SLUG,
             "staged_exe": staged_exe.to_string_lossy(),
             "sha256": actual_sha,
             "size_bytes": bytes.len(),
@@ -334,9 +453,43 @@ pub async fn stage_verified_update(
         .unwrap_or_default(),
     );
 
-    // Zero-interpolation helper batch file using relative folder filenames
+    // Zero-interpolation helper batch script: accepts optional target EXE arg (%1) or backs up sibling AETHER.exe
     let apply_cmd = updates_dir.join("apply-update.cmd");
-    let cmd_body = "@echo off\r\nsetlocal\r\necho Close AETHER before applying update.\r\npause\r\nif not exist \"%~dp0AETHER.staged.exe\" exit /b 1\r\necho Verified staged binary ready: \"%~dp0AETHER.staged.exe\"\r\n";
+    let cmd_body = concat!(
+        "@echo off\r\n",
+        "setlocal EnableExtensions\r\n",
+        "set \"STAGED=%~dp0AETHER.staged.exe\"\r\n",
+        "if not exist \"%STAGED%\" (\r\n",
+        "  echo Verified binary not found: \"%STAGED%\"\r\n",
+        "  exit /b 1\r\n",
+        ")\r\n",
+        "echo Waiting for running AETHER.exe to close before swap...\r\n",
+        "set /a TRIES=0\r\n",
+        ":waitloop\r\n",
+        "tasklist /FI \"IMAGENAME eq AETHER.exe\" 2>NUL | find /I \"AETHER.exe\" >NUL\r\n",
+        "if errorlevel 1 goto ready\r\n",
+        "set /a TRIES+=1\r\n",
+        "if %TRIES% GEQ 15 (\r\n",
+        "  echo Close AETHER.exe manually and re-run this script.\r\n",
+        "  exit /b 2\r\n",
+        ")\r\n",
+        "ping -n 2 127.0.0.1 >NUL\r\n",
+        "goto waitloop\r\n",
+        ":ready\r\n",
+        "if \"%~1\"==\"\" (\r\n",
+        "  echo Verified update staged at: \"%STAGED%\"\r\n",
+        "  echo Pass your AETHER.exe path as argument to swap automatically.\r\n",
+        "  exit /b 0\r\n",
+        ")\r\n",
+        "if exist \"%~1\" copy /Y \"%~1\" \"%~1.bak\" >NUL\r\n",
+        "copy /Y \"%STAGED%\" \"%~1\" >NUL\r\n",
+        "if errorlevel 1 (\r\n",
+        "  echo Update copy failed.\r\n",
+        "  exit /b 3\r\n",
+        ")\r\n",
+        "echo Updated AETHER binary cleanly. Launching...\r\n",
+        "start \"\" \"%~1\"\r\n",
+    );
     let _ = fs::write(&apply_cmd, cmd_body);
 
     json!({

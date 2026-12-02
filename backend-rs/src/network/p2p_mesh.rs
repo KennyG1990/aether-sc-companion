@@ -1,29 +1,35 @@
 //! SPEC-004: Zero-Server Direct UDP Peer-to-Peer Encrypted Squad Mesh.
 //!
-//! Reuses `derive_lobby_keys`, `encrypt_state_packet`, `decrypt_state_packet` (`AES-256-GCM` + `HKDF-SHA256`),
-//! strict telemetry-only `SquadStatePacket`, sliding-window `seen_nonces` replay protection,
-//! and pure-Rust RFC 5389 STUN external endpoint discovery.
+//! Hardened for throughput & safety:
+//! - Caches `AES-256-GCM` key once at room start (zero per-packet HKDF derivation).
+//! - Lock-free `AtomicU64` packet/drop telemetry & unlocked AEAD decryption.
+//! - Rejects port 0, unspecified, multicast, and broadcast peer targets (`validate_peer_addr`).
+//! - Prunes stale/offline peers (`>90s` idle or `>60s` stalled handshake) to prevent room exhaustion.
+//! - Enforces 120 datagrams/sec UDP flood cap in the receiver loop.
 
 use crate::network::lobby::{
-    decrypt_state_packet, derive_lobby_keys, encrypt_state_packet, generate_invite_code,
-    normalize_invite_code, sanitize_squad_token, SquadStatePacket, MAX_PEERS_PER_ROOM,
-    MAX_WIRE_BYTES,
+    decrypt_state_packet_with_key, derive_lobby_keys, encrypt_state_packet_with_key,
+    generate_invite_code, normalize_invite_code, sanitize_squad_token, SquadStatePacket,
+    MAX_PEERS_PER_ROOM, MAX_WIRE_BYTES,
 };
 use crate::telemetry::simulator::AllyShipState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use uuid::Uuid;
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const DEFAULT_STUN_SERVER: &str = "stun.l.google.com:19302";
+const MAX_UDP_RX_PER_SEC: u32 = 120;
+const STALE_PEER_TIMEOUT_SECS: f64 = 90.0;
+const STALE_HANDSHAKE_TIMEOUT_SECS: f64 = 60.0;
 
 fn now_epoch() -> f64 {
     SystemTime::now()
@@ -55,6 +61,35 @@ pub struct P2pInviteInfo {
     pub endpoint: SocketAddr,
 }
 
+/// Reject dangerous or non-routable UDP peer endpoints (`0.0.0.0`, `:0`, multicast, broadcast).
+pub fn validate_peer_addr(addr: SocketAddr) -> Result<SocketAddr, String> {
+    if addr.port() == 0 {
+        return Err("UDP peer port cannot be 0.".into());
+    }
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                return Err("UDP peer IP cannot be unspecified (0.0.0.0).".into());
+            }
+            if v4.is_multicast() {
+                return Err("UDP multicast peer addresses are not allowed.".into());
+            }
+            if v4.is_broadcast() {
+                return Err("UDP broadcast peer addresses are not allowed.".into());
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                return Err("UDP peer IP cannot be unspecified (::).".into());
+            }
+            if v6.is_multicast() {
+                return Err("UDP multicast peer addresses are not allowed.".into());
+            }
+        }
+    }
+    Ok(addr)
+}
+
 pub fn encode_p2p_invite(invite_code: &str, endpoint: SocketAddr) -> String {
     format!("AETHER-P2P:{}@{}", normalize_invite_code(invite_code), endpoint)
 }
@@ -71,10 +106,11 @@ pub fn decode_p2p_invite(raw: &str) -> Result<P2pInviteInfo, String> {
     if invite_code.len() < 8 {
         return Err("P2P invite code too short".into());
     }
-    let endpoint: SocketAddr = addr_raw
+    let parsed: SocketAddr = addr_raw
         .trim()
         .parse()
         .map_err(|_| "Invalid P2P endpoint address".to_string())?;
+    let endpoint = validate_peer_addr(parsed)?;
     Ok(P2pInviteInfo {
         invite_code,
         endpoint,
@@ -84,7 +120,6 @@ pub fn decode_p2p_invite(raw: &str) -> Result<P2pInviteInfo, String> {
 /// Build a 20-byte RFC 5389 STUN Binding Request with the provided 12-byte transaction ID.
 pub fn build_stun_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
     let mut buf = [0u8; 20];
-    // Binding Request = 0x0001, length = 0x0000
     buf[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
     buf[2..4].copy_from_slice(&0x0000u16.to_be_bytes());
     buf[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
@@ -123,14 +158,12 @@ pub fn parse_stun_binding_response(packet: &[u8], expected_tx_id: &[u8; 12]) -> 
             break;
         }
         let val = &packet[pos..pos + attr_len];
-        // 0x0020 = XOR-MAPPED-ADDRESS, IPv4 family = 0x01
         if attr_type == 0x0020 && attr_len >= 8 && val[1] == 0x01 {
             let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
             let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ STUN_MAGIC_COOKIE;
             let ip = Ipv4Addr::from(xip);
             return Ok(SocketAddr::V4(SocketAddrV4::new(ip, xport)));
         }
-        // Fallback 0x0001 = MAPPED-ADDRESS, IPv4 family = 0x01
         if attr_type == 0x0001 && attr_len >= 8 && val[1] == 0x01 {
             let port = u16::from_be_bytes([val[2], val[3]]);
             let ip = Ipv4Addr::new(val[4], val[5], val[6], val[7]);
@@ -168,6 +201,7 @@ pub struct P2pMeshInner {
     pub callsign: String,
     pub invite_code: String,
     pub room_token: String,
+    pub aes_key: [u8; 32],
     pub local_addr: String,
     pub external_addr: String,
     pub peers: HashMap<String, P2pPeerRecord>,
@@ -175,68 +209,105 @@ pub struct P2pMeshInner {
     pub seen_nonces: VecDeque<(String, f64)>,
     pub last_error: Option<String>,
     pub stop_flag: Option<Arc<AtomicBool>>,
-    pub packets_sent: AtomicU64,
-    pub packets_received: AtomicU64,
-    pub auth_rejections: AtomicU64,
-    pub replay_rejections: AtomicU64,
+}
+
+impl Default for P2pMeshInner {
+    fn default() -> Self {
+        Self {
+            active: false,
+            peer_id: Uuid::new_v4().to_string()[..12].to_string(),
+            callsign: "ALPHA-LEAD".into(),
+            invite_code: String::new(),
+            room_token: String::new(),
+            aes_key: [0u8; 32],
+            local_addr: String::new(),
+            external_addr: String::new(),
+            peers: HashMap::new(),
+            peer_allies: HashMap::new(),
+            seen_nonces: VecDeque::new(),
+            last_error: None,
+            stop_flag: None,
+        }
+    }
 }
 
 pub struct P2pSquadMesh {
     pub inner: Mutex<P2pMeshInner>,
+    pub packets_sent: AtomicU64,
+    pub packets_received: AtomicU64,
+    pub auth_rejections: AtomicU64,
+    pub replay_rejections: AtomicU64,
+    pub rate_drop_count: AtomicU64,
 }
 
 impl Default for P2pSquadMesh {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(P2pMeshInner {
-                active: false,
-                peer_id: Uuid::new_v4().to_string()[..12].to_string(),
-                callsign: "ALPHA-LEAD".into(),
-                invite_code: String::new(),
-                room_token: String::new(),
-                local_addr: String::new(),
-                external_addr: String::new(),
-                peers: HashMap::new(),
-                peer_allies: HashMap::new(),
-                seen_nonces: VecDeque::new(),
-                last_error: None,
-                stop_flag: None,
-                packets_sent: AtomicU64::new(0),
-                packets_received: AtomicU64::new(0),
-                auth_rejections: AtomicU64::new(0),
-                replay_rejections: AtomicU64::new(0),
-            }),
+            inner: Mutex::new(P2pMeshInner::default()),
+            packets_sent: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            auth_rejections: AtomicU64::new(0),
+            replay_rejections: AtomicU64::new(0),
+            rate_drop_count: AtomicU64::new(0),
         }
     }
 }
 
+pub fn prune_stale_peers_locked(g: &mut P2pMeshInner, now: f64) {
+    g.peers.retain(|_, r| {
+        let age = now - r.last_seen_epoch;
+        if r.packets_rx == 0 {
+            age <= STALE_HANDSHAKE_TIMEOUT_SECS
+        } else {
+            age <= STALE_PEER_TIMEOUT_SECS
+        }
+    });
+    g.peer_allies.retain(|_, a| now - a.last_seen <= 20.0);
+}
+
 /// Process a single raw encrypted UDP datagram from `from_addr` against an active `P2pSquadMesh`.
+/// Decrypts outside the state mutex using cached HKDF key material to prevent lock contention.
 pub fn process_incoming_udp_datagram(
     mesh: &Arc<P2pSquadMesh>,
     from_addr: SocketAddr,
     bytes: &[u8],
 ) -> Result<SquadStatePacket, String> {
     if bytes.is_empty() || bytes.len() > MAX_WIRE_BYTES {
+        mesh.auth_rejections.fetch_add(1, Ordering::Relaxed);
         return Err("datagram size out of bounds".into());
     }
-    let val: Value = serde_json::from_slice(bytes).map_err(|_| "invalid JSON datagram".to_string())?;
-    let addr_str = from_addr.to_string();
+    let val: Value = serde_json::from_slice(bytes).map_err(|_| {
+        mesh.auth_rejections.fetch_add(1, Ordering::Relaxed);
+        "invalid JSON datagram".to_string()
+    })?;
+    let nonce_b64 = val["n"].as_str().unwrap_or("").trim().to_string();
     let ts_now = now_epoch();
 
-    let mut g = mesh.inner.lock().unwrap_or_else(|e| e.into_inner());
-    if !g.active || g.invite_code.is_empty() {
-        return Err("P2P mesh is not active".into());
-    }
-    let invite_code = g.invite_code.clone();
-    let self_peer_id = g.peer_id.clone();
+    // 1. Snapshot key + early replay check under short mutex lock
+    let (room_token, aes_key, self_peer_id) = {
+        let g = mesh.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.active || g.room_token.is_empty() {
+            return Err("P2P mesh is not active".into());
+        }
+        if !nonce_b64.is_empty()
+            && g.seen_nonces
+                .iter()
+                .any(|(s, ts)| s == &nonce_b64 && ts_now - *ts <= 35.0)
+        {
+            mesh.replay_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err("Replayed packet nonce rejected.".into());
+        }
+        (g.room_token.clone(), g.aes_key, g.peer_id.clone())
+    };
 
-    let pkt = match decrypt_state_packet(&val, &invite_code, 30.0, Some(&mut g.seen_nonces)) {
+    // 2. AEAD decrypt + schema validate completely off the lock
+    let pkt = match decrypt_state_packet_with_key(&val, &room_token, &aes_key, 30.0, None) {
         Ok(p) => p,
         Err(e) => {
             if e.to_ascii_lowercase().contains("replay") {
-                g.replay_rejections.fetch_add(1, Ordering::Relaxed);
+                mesh.replay_rejections.fetch_add(1, Ordering::Relaxed);
             } else {
-                g.auth_rejections.fetch_add(1, Ordering::Relaxed);
+                mesh.auth_rejections.fetch_add(1, Ordering::Relaxed);
             }
             return Err(e);
         }
@@ -246,11 +317,34 @@ pub fn process_incoming_udp_datagram(
         return Err("ignored self loopback packet".into());
     }
 
+    // 3. Atomic commit of nonce + peer table under lock
+    let addr_str = from_addr.to_string();
+    let mut g = mesh.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.active {
+        return Err("P2P mesh stopped during packet decode".into());
+    }
+    if g.seen_nonces
+        .iter()
+        .any(|(s, ts)| s == &nonce_b64 && ts_now - *ts <= 35.0)
+    {
+        mesh.replay_rejections.fetch_add(1, Ordering::Relaxed);
+        return Err("Replayed packet nonce rejected.".into());
+    }
+    while let Some((_, front_ts)) = g.seen_nonces.front() {
+        if ts_now - *front_ts > 35.0 || g.seen_nonces.len() >= 4096 {
+            g.seen_nonces.pop_front();
+        } else {
+            break;
+        }
+    }
+    g.seen_nonces.push_back((nonce_b64, ts_now));
+
+    prune_stale_peers_locked(&mut g, ts_now);
     if !g.peers.contains_key(&addr_str) && g.peers.len() >= MAX_PEERS_PER_ROOM {
         return Err("P2P room peer cap reached".into());
     }
 
-    g.packets_received.fetch_add(1, Ordering::Relaxed);
+    mesh.packets_received.fetch_add(1, Ordering::Relaxed);
     let prev_rx = g.peers.get(&addr_str).map(|r| r.packets_rx).unwrap_or(0);
     g.peers.insert(
         addr_str.clone(),
@@ -310,7 +404,7 @@ impl P2pSquadMesh {
     pub fn live_peer_allies(&self) -> Vec<AllyShipState> {
         let now = now_epoch();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.peer_allies.retain(|_, a| now - a.last_seen < 20.0);
+        prune_stale_peers_locked(&mut g, now);
         g.peer_allies.values().cloned().collect()
     }
 
@@ -319,18 +413,21 @@ impl P2pSquadMesh {
         let addr = if trimmed.starts_with("AETHER-P2P:") {
             decode_p2p_invite(trimmed)?.endpoint
         } else {
-            trimmed
+            let parsed = trimmed
                 .parse::<SocketAddr>()
-                .map_err(|_| "Invalid UDP peer endpoint (expected ip:port or AETHER-P2P:...)".to_string())?
+                .map_err(|_| "Invalid UDP peer endpoint (expected ip:port or AETHER-P2P:...)".to_string())?;
+            validate_peer_addr(parsed)?
         };
+        let now = now_epoch();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.active {
             return Err("P2P mesh is not active".into());
         }
-        if g.peers.len() >= MAX_PEERS_PER_ROOM {
-            return Err("P2P room peer cap reached".into());
-        }
+        prune_stale_peers_locked(&mut g, now);
         let key = addr.to_string();
+        if !g.peers.contains_key(&key) && g.peers.len() >= MAX_PEERS_PER_ROOM {
+            return Err("P2P room peer cap reached (24 peers).".into());
+        }
         g.peers.entry(key.clone()).or_insert_with(|| P2pPeerRecord {
             addr: key.clone(),
             peer_id: String::new(),
@@ -344,7 +441,7 @@ impl P2pSquadMesh {
             master_mode: "SCM".into(),
             status: "HANDSHAKING".into(),
             packets_rx: 0,
-            last_seen_epoch: now_epoch(),
+            last_seen_epoch: now,
         });
         Ok(key)
     }
@@ -356,6 +453,7 @@ impl P2pSquadMesh {
         }
         g.active = false;
         g.stop_flag = None;
+        g.aes_key = [0u8; 32];
         g.peers.clear();
         g.peer_allies.clear();
         g.seen_nonces.clear();
@@ -389,10 +487,11 @@ impl P2pSquadMesh {
             "callsign": g.callsign,
             "peer_count": peers.len(),
             "peers": peers,
-            "packets_sent": g.packets_sent.load(Ordering::Relaxed),
-            "packets_received": g.packets_received.load(Ordering::Relaxed),
-            "auth_rejections": g.auth_rejections.load(Ordering::Relaxed),
-            "replay_rejections": g.replay_rejections.load(Ordering::Relaxed),
+            "packets_sent": self.packets_sent.load(Ordering::Relaxed),
+            "packets_received": self.packets_received.load(Ordering::Relaxed),
+            "auth_rejections": self.auth_rejections.load(Ordering::Relaxed),
+            "replay_rejections": self.replay_rejections.load(Ordering::Relaxed),
+            "rate_drop_count": self.rate_drop_count.load(Ordering::Relaxed),
             "last_error": g.last_error,
         })
     }
@@ -425,12 +524,15 @@ impl P2pSquadMesh {
             (generate_invite_code(), None)
         };
 
-        let (room_token, _) = match derive_lobby_keys(&code) {
+        let (room_token, aes_key) = match derive_lobby_keys(&code) {
             Ok(v) => v,
             Err(e) => return json!({"ok": false, "detail": e}),
         };
 
         let ip = bind_ip.filter(|s| !s.trim().is_empty()).unwrap_or("0.0.0.0");
+        if ip.parse::<IpAddr>().is_err() {
+            return json!({"ok": false, "detail": "Invalid bind_ip address."});
+        }
         let port = bind_port.unwrap_or(0);
         let sock = match UdpSocket::bind(format!("{ip}:{port}")).await {
             Ok(s) => s,
@@ -467,15 +569,17 @@ impl P2pSquadMesh {
             g.callsign = final_callsign.clone();
             g.invite_code = code.clone();
             g.room_token = room_token;
+            g.aes_key = aes_key;
             g.local_addr = local_addr;
             g.external_addr = external_addr;
             g.last_error = None;
             g.stop_flag = Some(Arc::clone(&stop));
-            g.packets_sent.store(0, Ordering::Relaxed);
-            g.packets_received.store(0, Ordering::Relaxed);
-            g.auth_rejections.store(0, Ordering::Relaxed);
-            g.replay_rejections.store(0, Ordering::Relaxed);
         }
+        mesh.packets_sent.store(0, Ordering::Relaxed);
+        mesh.packets_received.store(0, Ordering::Relaxed);
+        mesh.auth_rejections.store(0, Ordering::Relaxed);
+        mesh.replay_rejections.store(0, Ordering::Relaxed);
+        mesh.rate_drop_count.store(0, Ordering::Relaxed);
 
         if let Some(p) = maybe_peer_from_token.as_deref().or(initial_peer) {
             if !p.trim().is_empty() {
@@ -492,12 +596,23 @@ impl P2pSquadMesh {
         let mesh_rx = Arc::clone(&mesh);
         let stop_rx = Arc::clone(&stop);
 
-        // Receiver loop
+        // Receiver loop with per-second flood cap (120 datagrams/sec)
         tokio::spawn(async move {
             let mut buf = [0u8; MAX_WIRE_BYTES + 128];
+            let mut win_start = Instant::now();
+            let mut win_count = 0u32;
             while !stop_rx.load(Ordering::Relaxed) {
                 match tokio::time::timeout(Duration::from_millis(250), sock_rx.recv_from(&mut buf)).await {
                     Ok(Ok((n, from_addr))) => {
+                        if win_start.elapsed() >= Duration::from_secs(1) {
+                            win_start = Instant::now();
+                            win_count = 0;
+                        }
+                        win_count += 1;
+                        if win_count > MAX_UDP_RX_PER_SEC {
+                            mesh_rx.rate_drop_count.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let _ = process_incoming_udp_datagram(&mesh_rx, from_addr, &buf[..n]);
                     }
                     Ok(Err(_)) => break,
@@ -506,7 +621,7 @@ impl P2pSquadMesh {
             }
         });
 
-        // 1 Hz encrypted telemetry & hole-punch keepalive sender loop
+        // 1 Hz encrypted telemetry & hole-punch keepalive sender loop using cached AEAD key
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(850));
             while !stop.load(Ordering::Relaxed) {
@@ -514,19 +629,21 @@ impl P2pSquadMesh {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let (peer_addrs, inv, pid, cs) = {
-                    let g = mesh_loop.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let now = now_epoch();
+                let (peer_addrs, rtoken, cached_key, pid, cs) = {
+                    let mut g = mesh_loop.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if !g.active {
                         break;
                     }
+                    prune_stale_peers_locked(&mut g, now);
                     let addrs: Vec<String> = g.peers.keys().cloned().collect();
-                    (addrs, g.invite_code.clone(), g.peer_id.clone(), g.callsign.clone())
+                    (addrs, g.room_token.clone(), g.aes_key, g.peer_id.clone(), g.callsign.clone())
                 };
                 if peer_addrs.is_empty() {
                     continue;
                 }
                 let pkt = packet_provider(&pid, &cs);
-                let Ok(enc) = encrypt_state_packet(&pkt, &inv) else {
+                let Ok(enc) = encrypt_state_packet_with_key(&pkt, &rtoken, &cached_key) else {
                     continue;
                 };
                 let bytes = match serde_json::to_vec(&enc) {
@@ -536,8 +653,7 @@ impl P2pSquadMesh {
                 for raw_addr in peer_addrs {
                     if let Ok(dest) = raw_addr.parse::<SocketAddr>() {
                         if sock.send_to(&bytes, dest).await.is_ok() {
-                            let g = mesh_loop.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            g.packets_sent.fetch_add(1, Ordering::Relaxed);
+                            mesh_loop.packets_sent.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }

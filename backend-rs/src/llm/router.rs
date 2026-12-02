@@ -1985,6 +1985,18 @@ pub async fn execute_single_tool_with_utterance(
             .await
             .unwrap_or_else(|e| json!({"ok": false, "detail": format!("Vision task failed: {e}")}));
 
+            let eco_saved = if scan["ok"].as_bool() == Some(true) {
+                let planet = resolve_active_planet(ctx);
+                crate::telemetry::vision::ingest_vision_tdd_rows(
+                    ctx.uex,
+                    ctx.store,
+                    &planet,
+                    &scan["terminal_scan"],
+                )
+            } else {
+                0
+            };
+
             let msg = if scan["ok"].as_bool() != Some(true) {
                 scan["detail"].as_str().unwrap_or("Screen capture failed.").to_string()
             } else if scan["mining_scan"]["matched"].as_bool() == Some(true) {
@@ -2003,8 +2015,8 @@ pub async fn execute_single_tool_with_utterance(
             } else if scan["terminal_scan"]["matched"].as_bool() == Some(true) {
                 let rows = scan["terminal_scan"]["row_count"].as_u64().unwrap_or(0);
                 format!(
-                    "Vision TDD scan ({}ms) detected {rows} commodity rows: {}.",
-                    scan["capture_ms"], scan["terminal_scan"]["rows"]
+                    "Vision TDD scan ({}ms) detected {rows} commodity rows ({} logged to local Trade Advisor): {}.",
+                    scan["capture_ms"], eco_saved, scan["terminal_scan"]["rows"]
                 )
             } else {
                 format!(

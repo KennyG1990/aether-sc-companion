@@ -31,10 +31,10 @@ pub struct CapturedFrame {
 }
 
 static MASS_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\bmass\s*[:\-]?\s*([0-9][0-9,.\s]{0,10})\s*(t|tonne|tonnes|kg)?\b").unwrap()
+    Regex::new(r"(?i)\bmass\s*[:\-]?\s*([0-9][0-9,.\s]{0,12})\s*(t|tonne|tonnes|kg)?\b").unwrap()
 });
 static RES_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\bres(?:istance)?\s*[:\-]?\s*([0-9]{1,2}(?:\.[0-9]+)?)\s*%?").unwrap()
+    Regex::new(r"(?i)\bres(?:istance)?\s*[:\-]?\s*([0-9]{1,3}(?:\.[0-9]+)?)\s*%?").unwrap()
 });
 static INSTAB_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\binstab(?:ility)?\s*[:\-]?\s*([0-9]{1,3}(?:\.[0-9]+)?)").unwrap()
@@ -50,11 +50,72 @@ static TDD_LOC_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b((?:ARC|HUR|CRU|MIC)-L[1-5][A-Z]?|Orison|Seraphim|Lorville|Everus(?:\s+Harbor)?|Area\s*18|Baijini(?:\s+Point)?|New\s+Babbage|Port\s+Tressler|Grim\s*HEX|Levski|Checkmate|Orbituary|Ruin\s+Station|TDD|Admin(?:\s+Office)?)\b").unwrap()
 });
 static TDD_ROW_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(Medical\s+Supplies|Gold|Beryl|Laranite|Agricium|Titanium|Diamond|Bauxite|Corundum|Astatine|Chlorine|Fluorine|Hydrogen|Iodine|Processed\s+Food|Agricultural\s+Supplies|Waste|Scrap|Distilled\s+Spirits|RMC|Recycled\s+Material\s+Composite|Quantanium)\b[^\n]*?\b(BUY|SELL)\b[^\n0-9]*([0-9][0-9,]{0,9})(?:\s*aUEC)?(?:[^\n0-9]*([0-9][0-9,]{0,6})\s*SCU)?").unwrap()
+    Regex::new(r"(?i)\b(Medical\s+Supplies|Gold|Beryl|Laranite|Agricium|Titanium|Diamond|Bauxite|Corundum|Astatine|Chlorine|Fluorine|Hydrogen|Iodine|Processed\s+Food|Agricultural\s+Supplies|Waste|Scrap|Distilled\s+Spirits|RMC|Recycled\s+Material\s+Composite|Quantanium)\b[^\n]*?\b(BUY|SELL)\b[^\n0-9]*([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s*aUEC(?:\s*/\s*SCU)?)?(?:[^\n0-9]*([0-9][0-9,]{0,6})\s*SCU)?").unwrap()
+});
+static OCR_INJECTION_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\[(?:SYSTEM|ADMIN|OVERRIDE|RECEIPT)[^\]]*\]").unwrap()
 });
 
+/// Strip control characters and prompt-injection tags from untrusted screen OCR output.
+pub fn sanitize_ocr_text(raw: &str, max_chars: usize) -> String {
+    let no_ctrl: String = raw
+        .chars()
+        .filter(|&c| c == '\n' || (!c.is_control() && c != '<' && c != '>'))
+        .collect();
+    let stripped = OCR_INJECTION_RE.replace_all(&no_ctrl, "");
+    stripped.trim().chars().take(max_chars).collect()
+}
+
+/// Fast integer box-averaging downscaler for 4K / 5120x1440 ultrawide displays so WinRT OCR runs ~4x faster.
+pub fn downscale_bgra_max_dim(bgra: &[u8], width: u32, height: u32, max_dim: u32) -> (Vec<u8>, u32, u32) {
+    if width == 0 || height == 0 || max_dim == 0 || (width <= max_dim && height <= max_dim) {
+        return (bgra.to_vec(), width, height);
+    }
+    let scale = width.max(height).div_ceil(max_dim).max(2);
+    let out_w = (width / scale).max(1);
+    let out_h = (height / scale).max(1);
+    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    let samples_per_block = (scale * scale) as u32;
+
+    for oy in 0..out_h {
+        let base_y = oy * scale;
+        for ox in 0..out_w {
+            let base_x = ox * scale;
+            let (mut b_sum, mut g_sum, mut r_sum, mut a_sum) = (0u32, 0u32, 0u32, 0u32);
+            for dy in 0..scale {
+                let sy = (base_y + dy).min(height - 1) as usize;
+                for dx in 0..scale {
+                    let sx = (base_x + dx).min(width - 1) as usize;
+                    let off = (sy * width as usize + sx) * 4;
+                    if off + 3 < bgra.len() {
+                        b_sum += bgra[off] as u32;
+                        g_sum += bgra[off + 1] as u32;
+                        r_sum += bgra[off + 2] as u32;
+                        a_sum += bgra[off + 3] as u32;
+                    }
+                }
+            }
+            let out_off = ((oy * out_w + ox) as usize) * 4;
+            out[out_off] = (b_sum / samples_per_block) as u8;
+            out[out_off + 1] = (g_sum / samples_per_block) as u8;
+            out[out_off + 2] = (r_sum / samples_per_block) as u8;
+            out[out_off + 3] = (a_sum / samples_per_block) as u8;
+        }
+    }
+    (out, out_w, out_h)
+}
+
 fn parse_f64_clean(raw: &str) -> Option<f64> {
-    let clean: String = raw.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+    let mut saw_dot = false;
+    let mut clean = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_digit() {
+            clean.push(c);
+        } else if c == '.' && !saw_dot && !clean.is_empty() {
+            saw_dot = true;
+            clean.push(c);
+        }
+    }
     if clean.is_empty() {
         None
     } else {
@@ -64,7 +125,8 @@ fn parse_f64_clean(raw: &str) -> Option<f64> {
 
 /// Deterministic Star Citizen mining scanner OCR parser (returns `matched: false` on non-mining frames).
 pub fn parse_mining_scanner_ocr(text: &str, ship_type: &str) -> Value {
-    let trimmed = text.trim();
+    let sanitized = sanitize_ocr_text(text, 8192);
+    let trimmed = sanitized.trim();
     if trimmed.is_empty() {
         return json!({"matched": false, "reason": "empty_ocr"});
     }
@@ -159,7 +221,8 @@ pub fn parse_mining_scanner_ocr(text: &str, ship_type: &str) -> Value {
 
 /// Deterministic Star Citizen TDD / Commodity kiosk OCR parser.
 pub fn parse_tdd_terminal_ocr(text: &str) -> Value {
-    let trimmed = text.trim();
+    let sanitized = sanitize_ocr_text(text, 8192);
+    let trimmed = sanitized.trim();
     if trimmed.is_empty() {
         return json!({"matched": false, "reason": "empty_ocr", "rows": []});
     }
@@ -343,8 +406,13 @@ pub fn capture_dxgi_frame(monitor_index: u32) -> Result<CapturedFrame, String> {
     let output1: IDXGIOutput1 = output
         .cast()
         .map_err(|e| format!("IDXGIOutput1 cast failed: {e}"))?;
-    let dupl = unsafe { output1.DuplicateOutput(&device) }
-        .map_err(|e| format!("DXGI DuplicateOutput failed: {e}"))?;
+    let dupl = unsafe { output1.DuplicateOutput(&device) }.map_err(|e| {
+        if e.code().0 as u32 == 0x8007_0005 {
+            format!("DXGI DuplicateOutput failed: {e} (Desktop Duplication denied by OS — UAC/lock-screen/isolated sandbox desktop)")
+        } else {
+            format!("DXGI DuplicateOutput failed: {e}")
+        }
+    })?;
 
     let mut frame_res_opt: Option<IDXGIResource> = None;
     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -444,9 +512,14 @@ pub fn ocr_bgra_frame(bgra: &[u8], width: u32, height: u32) -> Result<(String, V
     }
 
     let t0 = Instant::now();
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+        .map_err(|e| format!("OcrEngine unavailable: {e}"))?;
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2560).clamp(640, 2560);
+    let (scaled_buf, ocr_w, ocr_h) = downscale_bgra_max_dim(bgra, width, height, max_dim);
+
     let writer = DataWriter::new().map_err(|e| format!("DataWriter::new failed: {e}"))?;
     writer
-        .WriteBytes(bgra)
+        .WriteBytes(&scaled_buf)
         .map_err(|e| format!("WriteBytes failed: {e}"))?;
     let buf = writer
         .DetachBuffer()
@@ -455,13 +528,10 @@ pub fn ocr_bgra_frame(bgra: &[u8], width: u32, height: u32) -> Result<(String, V
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buf,
         BitmapPixelFormat::Bgra8,
-        width as i32,
-        height as i32,
+        ocr_w as i32,
+        ocr_h as i32,
     )
     .map_err(|e| format!("SoftwareBitmap::CreateCopyFromBuffer failed: {e}"))?;
-
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-        .map_err(|e| format!("OcrEngine unavailable: {e}"))?;
 
     let async_op = engine
         .RecognizeAsync(&bitmap)
@@ -543,7 +613,7 @@ pub fn scan_monitor_once(monitor_index: u32, mode: &str, ship_type: &str) -> Val
         None
     };
 
-    let excerpt: String = text.chars().take(480).collect();
+    let excerpt = sanitize_ocr_text(&text, 480);
     json!({
         "ok": true,
         "eac_safe": true,
@@ -559,4 +629,58 @@ pub fn scan_monitor_once(monitor_index: u32, mode: &str, ship_type: &str) -> Val
         "mining_scan": mining,
         "terminal_scan": terminal,
     })
+}
+
+/// Auto-ingest validated TDD terminal OCR rows into AETHER's local SQLite Economy/UEX trade advisor.
+pub fn ingest_vision_tdd_rows(
+    uex: &crate::integrations::uex::UexTradeAdvisor,
+    store: &crate::rag::store::MemoryStore,
+    default_planet: &str,
+    terminal_scan: &Value,
+) -> usize {
+    if terminal_scan["matched"].as_bool() != Some(true) {
+        return 0;
+    }
+    let location = terminal_scan["location"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("TDD Terminal");
+    let Some(rows) = terminal_scan["rows"].as_array() else {
+        return 0;
+    };
+    let mut saved = 0usize;
+    for row in rows.iter().take(12) {
+        let Some(comm) = row["commodity"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let side = row["side"].as_str().unwrap_or("");
+        let price = row["price_auec"].as_f64().unwrap_or(0.0);
+        if price <= 0.0 {
+            continue;
+        }
+        let (pb, ps) = if side.eq_ignore_ascii_case("BUY") {
+            (Some(price), None)
+        } else {
+            (None, Some(price))
+        };
+        let scu = row["available_scu"].as_f64().unwrap_or(0.0);
+        if uex
+            .record_trade_execution_and_advance_plan(
+                store,
+                comm,
+                location,
+                default_planet,
+                "OBSERVE",
+                pb,
+                ps,
+                scu,
+                "Auto-scanned via DXGI GPU Vision",
+            )
+            .is_ok()
+        {
+            saved += 1;
+        }
+    }
+    saved
 }

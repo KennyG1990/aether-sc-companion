@@ -226,6 +226,76 @@ const ID_TRAY_QUIT: usize = 1003;
 struct TrayContext {
     proxy: tao::event_loop::EventLoopProxy<DesktopCommand>,
     ui_state: Arc<DesktopUiState>,
+    taskbar_created_msg: u32,
+    nid: windows_sys::Win32::UI::Shell::NOTIFYICONDATAW,
+}
+
+/// Build a 32x32 top-down premultiplied ARGB `HICON` via `CreateDIBSection` + `CreateIconIndirect`.
+#[cfg(windows)]
+pub unsafe fn create_orb_hicon_32x32() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIcon, CreateIconIndirect, ICONINFO};
+
+    let rgba = synthesize_orb_rgba_32x32();
+    let mut bgra = vec![0u8; rgba.len()];
+    for (i, ch) in rgba.chunks_exact(4).enumerate() {
+        let a = ch[3] as f32 / 255.0;
+        let o = i * 4;
+        bgra[o] = (ch[2] as f32 * a).round() as u8;
+        bgra[o + 1] = (ch[1] as f32 * a).round() as u8;
+        bgra[o + 2] = (ch[0] as f32 * a).round() as u8;
+        bgra[o + 3] = ch[3];
+    }
+
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = 32;
+    bmi.bmiHeader.biHeight = -32; // top-down DIB
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let hdc = CreateCompatibleDC(std::ptr::null_mut());
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let hbm_color = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    if !hdc.is_null() {
+        DeleteDC(hdc);
+    }
+
+    let mut hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON = std::ptr::null_mut();
+    if !hbm_color.is_null() && !bits.is_null() {
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+        let hbm_mask = CreateBitmap(32, 32, 1, 1, std::ptr::null());
+        if !hbm_mask.is_null() {
+            let ii = ICONINFO {
+                fIcon: 1,
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hbm_mask,
+                hbmColor: hbm_color,
+            };
+            hicon = CreateIconIndirect(&ii);
+            let _ = DeleteObject(hbm_mask);
+        }
+        let _ = DeleteObject(hbm_color);
+    }
+
+    if hicon.is_null() {
+        let and_mask = vec![0u8; 32 * 32 / 8];
+        hicon = CreateIcon(
+            std::ptr::null_mut(),
+            32,
+            32,
+            1,
+            32,
+            and_mask.as_ptr(),
+            bgra.as_ptr(),
+        );
+    }
+    hicon
 }
 
 #[cfg(windows)]
@@ -236,6 +306,7 @@ unsafe extern "system" fn tray_wnd_proc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_ADD};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetCursorPos, GetWindowLongPtrW,
         PostMessageW, PostQuitMessage, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
@@ -252,65 +323,74 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext;
-    if msg == WM_TRAY_CALLBACK && !ctx_ptr.is_null() {
+    if !ctx_ptr.is_null() {
         let ctx = &*ctx_ptr;
-        let ev = (lparam as u32) & 0xffff;
-        if ev == WM_LBUTTONDBLCLK {
-            let _ = ctx.proxy.send_event(DesktopCommand::ToggleMainWindow);
-            return 0;
-        }
-        if ev == WM_RBUTTONUP {
-            let hmenu = CreatePopupMenu();
-            if !hmenu.is_null() {
-                let show_lbl: Vec<u16> = if ctx.ui_state.main_visible.load(Ordering::Relaxed) {
-                    "Hide AETHER Deck to Tray\0".encode_utf16().collect()
-                } else {
-                    "Show AETHER Deck\0".encode_utf16().collect()
-                };
-                let ov_lbl: Vec<u16> = if ctx.ui_state.overlay_visible.load(Ordering::Relaxed) {
-                    "Hide Click-Through HUD Overlay\0".encode_utf16().collect()
-                } else {
-                    "Show Click-Through HUD Overlay\0".encode_utf16().collect()
-                };
-                let quit_lbl: Vec<u16> = "Quit AETHER\0".encode_utf16().collect();
-
-                AppendMenuW(hmenu, MF_STRING, ID_TRAY_TOGGLE_DECK, show_lbl.as_ptr());
-                AppendMenuW(hmenu, MF_STRING, ID_TRAY_TOGGLE_OVERLAY, ov_lbl.as_ptr());
-                AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-                AppendMenuW(hmenu, MF_STRING, ID_TRAY_QUIT, quit_lbl.as_ptr());
-
-                let mut pt = POINT { x: 0, y: 0 };
-                let _ = GetCursorPos(&mut pt);
-                let _ = SetForegroundWindow(hwnd);
-                let cmd_id = TrackPopupMenu(
-                    hmenu,
-                    TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                    pt.x,
-                    pt.y,
-                    0,
-                    hwnd,
-                    std::ptr::null(),
-                );
-                let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
-                let _ = DestroyMenu(hmenu);
-
-                match cmd_id as usize {
-                    ID_TRAY_TOGGLE_DECK => {
-                        let _ = ctx.proxy.send_event(DesktopCommand::ToggleMainWindow);
-                    }
-                    ID_TRAY_TOGGLE_OVERLAY => {
-                        let cur = ctx.ui_state.overlay_visible.load(Ordering::Relaxed);
-                        let _ = ctx.proxy.send_event(DesktopCommand::SetOverlayVisible(!cur));
-                    }
-                    ID_TRAY_QUIT => {
-                        let _ = ctx.proxy.send_event(DesktopCommand::Quit);
-                    }
-                    _ => {}
-                }
+        if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
+            if ctx.nid.cbSize > 0 && Shell_NotifyIconW(NIM_ADD, &ctx.nid) != 0 {
+                ctx.ui_state.tray_active.store(true, Ordering::Relaxed);
             }
             return 0;
         }
-    } else if msg == WM_CLOSE {
+        if msg == WM_TRAY_CALLBACK {
+            let ev = (lparam as u32) & 0xffff;
+            if ev == WM_LBUTTONDBLCLK {
+                let _ = ctx.proxy.send_event(DesktopCommand::ToggleMainWindow);
+                return 0;
+            }
+            if ev == WM_RBUTTONUP {
+                let hmenu = CreatePopupMenu();
+                if !hmenu.is_null() {
+                    let show_lbl: Vec<u16> = if ctx.ui_state.main_visible.load(Ordering::Relaxed) {
+                        "Hide AETHER Deck to Tray\0".encode_utf16().collect()
+                    } else {
+                        "Show AETHER Deck\0".encode_utf16().collect()
+                    };
+                    let ov_lbl: Vec<u16> = if ctx.ui_state.overlay_visible.load(Ordering::Relaxed) {
+                        "Hide Click-Through HUD Overlay\0".encode_utf16().collect()
+                    } else {
+                        "Show Click-Through HUD Overlay\0".encode_utf16().collect()
+                    };
+                    let quit_lbl: Vec<u16> = "Quit AETHER\0".encode_utf16().collect();
+
+                    AppendMenuW(hmenu, MF_STRING, ID_TRAY_TOGGLE_DECK, show_lbl.as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, ID_TRAY_TOGGLE_OVERLAY, ov_lbl.as_ptr());
+                    AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+                    AppendMenuW(hmenu, MF_STRING, ID_TRAY_QUIT, quit_lbl.as_ptr());
+
+                    let mut pt = POINT { x: 0, y: 0 };
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = SetForegroundWindow(hwnd);
+                    let cmd_id = TrackPopupMenu(
+                        hmenu,
+                        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        std::ptr::null(),
+                    );
+                    let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+                    let _ = DestroyMenu(hmenu);
+
+                    match cmd_id as usize {
+                        ID_TRAY_TOGGLE_DECK => {
+                            let _ = ctx.proxy.send_event(DesktopCommand::ToggleMainWindow);
+                        }
+                        ID_TRAY_TOGGLE_OVERLAY => {
+                            let cur = ctx.ui_state.overlay_visible.load(Ordering::Relaxed);
+                            let _ = ctx.proxy.send_event(DesktopCommand::SetOverlayVisible(!cur));
+                        }
+                        ID_TRAY_QUIT => {
+                            let _ = ctx.proxy.send_event(DesktopCommand::Quit);
+                        }
+                        _ => {}
+                    }
+                }
+                return 0;
+            }
+        }
+    }
+    if msg == WM_CLOSE {
         windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
         return 0;
     } else if msg == WM_DESTROY {
@@ -339,8 +419,8 @@ fn spawn_tray_icon_thread(
                 NOTIFYICONDATAW,
             };
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                CreateIcon, CreateWindowExW, DestroyIcon, DispatchMessageW, GetMessageW,
-                RegisterClassW, TranslateMessage, MSG, WNDCLASSW,
+                CreateWindowExW, DestroyIcon, DispatchMessageW, GetMessageW, RegisterClassW,
+                RegisterWindowMessageW, TranslateMessage, MSG, WNDCLASSW,
             };
 
             let hinst = GetModuleHandleW(std::ptr::null());
@@ -359,9 +439,14 @@ fn spawn_tray_icon_thread(
             };
             let _ = RegisterClassW(&wc);
 
+            let taskbar_msg_name: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
+
             let ctx = Box::into_raw(Box::new(TrayContext {
                 proxy,
                 ui_state: Arc::clone(&ui_state),
+                taskbar_created_msg,
+                nid: std::mem::zeroed(),
             }));
             let title: Vec<u16> = "AETHER Tray\0".encode_utf16().collect();
             let hwnd = CreateWindowExW(
@@ -382,28 +467,9 @@ fn spawn_tray_icon_thread(
                 drop(Box::from_raw(ctx));
                 return;
             }
+            ui_state.tray_hwnd.store(hwnd as isize, Ordering::Relaxed);
 
-            // Build 32x32 BGRA icon from AETHER's atomic orb
-            let rgba = synthesize_orb_rgba_32x32();
-            let mut bgra = vec![0u8; rgba.len()];
-            for (i, ch) in rgba.chunks_exact(4).enumerate() {
-                let o = i * 4;
-                bgra[o] = ch[2];
-                bgra[o + 1] = ch[1];
-                bgra[o + 2] = ch[0];
-                bgra[o + 3] = ch[3];
-            }
-            let and_mask = vec![0u8; 32 * 32 / 8];
-            let hicon = CreateIcon(
-                std::ptr::null_mut(),
-                32,
-                32,
-                1,
-                32,
-                and_mask.as_ptr(),
-                bgra.as_ptr(),
-            );
-
+            let hicon = create_orb_hicon_32x32();
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
@@ -416,9 +482,9 @@ fn spawn_tray_icon_thread(
                 .collect();
             let copy_len = tip_utf16.len().min(nid.szTip.len());
             nid.szTip[..copy_len].copy_from_slice(&tip_utf16[..copy_len]);
+            (*ctx).nid = nid;
 
             if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
-                ui_state.tray_hwnd.store(hwnd as isize, Ordering::Relaxed);
                 ui_state.tray_active.store(true, Ordering::Relaxed);
             }
 
@@ -515,6 +581,7 @@ pub fn run_native_desktop(
                 ui_state.apply_state_command(&cmd);
                 match cmd {
                     DesktopCommand::ShowMainWindow => {
+                        main_win.set_minimized(false);
                         main_win.set_visible(true);
                         main_win.set_focus();
                     }
@@ -523,6 +590,9 @@ pub fn run_native_desktop(
                     }
                     DesktopCommand::ToggleMainWindow => {
                         let visible = ui_state.main_visible.load(Ordering::Relaxed);
+                        if visible {
+                            main_win.set_minimized(false);
+                        }
                         main_win.set_visible(visible);
                         if visible {
                             main_win.set_focus();
