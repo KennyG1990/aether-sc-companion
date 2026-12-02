@@ -313,6 +313,24 @@ export interface AetherConfigData {
   global_ptt_enabled?: boolean;
   global_ptt_key?: string;
   show_launcher_on_startup?: boolean;
+  minimize_to_tray?: boolean;
+  auto_duck_enabled?: boolean;
+  auto_duck_level_pct?: number;
+  duck_target_processes?: string[];
+  radio_dsp_enabled?: boolean;
+  vision_enabled?: boolean;
+  vision_monitor_index?: number;
+  p2p_auto_stun?: boolean;
+  auto_update_check_enabled?: boolean;
+  tray?: {
+    supported: boolean;
+    tray_active: boolean;
+    main_visible: boolean;
+    minimize_to_tray: boolean;
+    overlay_visible: boolean;
+  };
+  p2p?: any;
+  updater?: any;
   persona: PersonaProfile;
   game_link?: GameLinkStatus;
   gamelog?: {

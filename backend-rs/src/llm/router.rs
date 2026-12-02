@@ -741,6 +741,21 @@ pub fn tool_definitions() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "scan_cockpit_screen",
+                "description": "100% EAC-safe single-frame DXGI GPU capture + offline Windows WinRT OCR for reading Star Citizen mining rock HUDs (Quantanium/Bexalite/Mass/Resistance) or TDD commodity terminals when Opt-In Vision is enabled.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["auto", "mining", "terminal", "raw"]},
+                        "monitor_index": {"type": "integer"},
+                        "spoken_reply": spoken,
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "inspect_ship_and_upgrades",
                 "description": "Open the 3D Ship Viewer & scunpacked Component Library (use action='open_viewer' when asked to bring up the ship's loadout and explain current components), recommend upgrades across one or multiple systems at once (use action='recommend_upgrades' with comma-separated categories='QuantumDrive, WeaponGun' when asked to upgrade multiple parts like quantum drive and weapons), filter components (pass planet_filter='current' when asked what is sold at this planet/here), advise where to buy upgrades, save the pilot's owned/fitted parts to their persistent Hangar Profile (action='save_installed_profile'), commit planned swaps (action='commit_loadout'), or virtually preview swaps (action='swap_loadout'). Virtual swaps are safe planner previews — NEVER ask confirmation when an exact item is named; execute immediately! When asked about a broad class (e.g. 'laser cannons'), leave item_name empty to list real matching models.",
                 "parameters": {
@@ -1950,6 +1965,55 @@ pub async fn execute_single_tool_with_utterance(
             };
             let rcpt = ctx.store.record_receipt("toggle_hud_overlay", args, "CONFIRMED", msg, "llm_tool");
             (msg.into(), Some(rcpt), Some(json!({"type": "overlay_state", "visible": next})))
+        }
+        "scan_cockpit_screen" => {
+            let (enabled, def_mon) = {
+                let c = ctx.config.lock().unwrap_or_else(|e| e.into_inner());
+                (c.vision_enabled, c.vision_monitor_index)
+            };
+            if !enabled {
+                let msg = "Opt-In DXGI Screen Vision is turned off. Enable it in Settings -> Config before scanning your screen.";
+                let rcpt = ctx.store.record_receipt("scan_cockpit_screen", args, "REJECTED", msg, "vision_opt_in_guard");
+                return (msg.into(), Some(rcpt), None);
+            }
+            let mode = args["mode"].as_str().unwrap_or("auto").to_string();
+            let mon = args["monitor_index"].as_u64().map(|v| v as u32).unwrap_or(def_mon);
+            let ship = resolve_active_ship(ctx);
+            let scan = tokio::task::spawn_blocking(move || {
+                crate::telemetry::vision::scan_monitor_once(mon, &mode, &ship)
+            })
+            .await
+            .unwrap_or_else(|e| json!({"ok": false, "detail": format!("Vision task failed: {e}")}));
+
+            let msg = if scan["ok"].as_bool() != Some(true) {
+                scan["detail"].as_str().unwrap_or("Screen capture failed.").to_string()
+            } else if scan["mining_scan"]["matched"].as_bool() == Some(true) {
+                let a = &scan["mining_scan"]["analysis"];
+                format!(
+                    "Vision mining scan ({}ms): {} ({}%), mass {}, resistance {}% — {} (est. {} aUEC). {}",
+                    scan["capture_ms"],
+                    a["ore_name"].as_str().unwrap_or("Ore"),
+                    a["composition_pct"],
+                    a["mass"],
+                    a["resistance_pct"],
+                    a["verdict"].as_str().unwrap_or("SCANNED"),
+                    a["estimated_payout_auec"],
+                    a["recommended_setup"].as_str().unwrap_or("")
+                )
+            } else if scan["terminal_scan"]["matched"].as_bool() == Some(true) {
+                let rows = scan["terminal_scan"]["row_count"].as_u64().unwrap_or(0);
+                format!(
+                    "Vision TDD scan ({}ms) detected {rows} commodity rows: {}.",
+                    scan["capture_ms"], scan["terminal_scan"]["rows"]
+                )
+            } else {
+                format!(
+                    "Captured {}x{} frame in {}ms (OCR {} chars), but found no mining scanner or TDD terminal layout.",
+                    scan["width"], scan["height"], scan["capture_ms"], scan["text_length"]
+                )
+            };
+            let rcpt = ctx.store.record_receipt("scan_cockpit_screen", args, "CONFIRMED", &msg, "dxgi_winrt_ocr");
+            (msg, Some(rcpt), None)
         }
         "inspect_ship_and_upgrades" => {
             let act = args["action"].as_str().unwrap_or("open_viewer");

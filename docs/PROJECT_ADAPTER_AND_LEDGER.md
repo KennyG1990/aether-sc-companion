@@ -46,6 +46,8 @@
 - **Hazard — `.trim_start_matches('/')` Before `Path::components` SPA Sanitization (`main.rs`):** Stripping all leading `'/'` enabled protocol-relative `//host/share` inputs and left Windows drive-letter `C:/Windows/win.ini` paths able to resolve on Windows hosts when serving disk fallbacks. Check `raw.contains("//")` before stripping at most one `'/'`, reject `:`, `\`, `\0`, `..`, and non-`Normal` components in `sanitize_spa_relative_path`, and enforce canonical prefix containment.
 - **Lesson — Packaged `.exe` Data & WebView2 Cache Isolation + Static CRT (`config.rs`, `desktop.rs`, `.cargo/config.toml`):** Gate dev-workspace fallback with explicit `is_dev_workspace()` so standalone `AETHER.exe` defaults to `%LOCALAPPDATA%\AETHER\data` (unless `AETHER_DATA_DIR` or `portable_data.flag` is set), initialize WebView2 via `wry::WebContext::new(Some(resolve_data_dir().join("webview2")))` so `AETHER.exe.WebView2` never litters beside the binary, and link MSVC CRT statically (`+crt-static`) with `0` `VCRUNTIME`/`UCRT` DLL imports.
 - **Hazard — Personal Test Handles in UI Screenshots & Raw Markdown Backticks in HTML (`docs/assets/`, `docs/index.html`):** Always inspect every screenshot binary directly (`read_file`) and re-capture Settings/Tactical panels under generic fictional crew handles (`ValkyrieTwo, NovaSix`) before staging into public `docs/assets/`, and scan `docs/index.html` outside `<script>` blocks for literal Markdown backticks inside headings/cards.
+- **Hazard — `is_dev_workspace()` Parent Depth & Unisolated `cargo test` Settings Writes (`config.rs`, `main.rs`):** Modern Cargo test artifacts under `target/debug/build/<pkg>/<hash>/out/` sit 7 directory levels deep; walk `0..10` parents in `is_dev_workspace()` / `repo_root_dir()`. Always pass an isolated temporary `AETHER_DATA_DIR` when running `cargo test` so `test_hard_model_switch_*` (`confirm_pending` -> `save_to_disk`) never overwrites workspace `backend/data/aether_settings.json` or `%LOCALAPPDATA%\AETHER\data\aether_settings.json`.
+- **Lesson — Sandbox Loopback Proxy (`NO_PROXY`), Desktop Duplication (`exebox-*`), & Git OpenSSL Backend:** Local loopback `reqwest::Client::new()` calls honor `http_proxy` unless `NO_PROXY=127.0.0.1,localhost` or `.no_proxy()` is configured; DXGI `DuplicateOutput` returns `E_ACCESSDENIED (0x80070005)` when invoked inside non-interactive sandbox desktops (`exebox-*`) so unit tests must pair monitor enumeration with direct BGRA-bitmap WinRT `OcrEngine` verification.
 
 ---
 
@@ -56,6 +58,51 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ---
 
 ## Task History
+
+```text
+Task: AETHER v0.10.0 — SPEC-001..005 (Win32 Tray, WASAPI Ducking/DSP/Mic, DXGI GPU Vision OCR, P2P UDP Mesh & SHA-256 Updater)
+Lane: FULL | Status: SPECIFIED -> PARTIAL (core builds/tests/2-process P2P/WASAPI/WinRT-OCR/UI VERIFIED; interactive Explorer tray click, WAN CGNAT traversal, interactive-desktop DXGI frame capture, and live GitHub Release/Issue API calls PARTIAL/BLOCKED in sandbox) | Checkpoint: 2026-12-02 04:08 America/Toronto
+
+BASELINE:
+- Branch `dev` started at `e16bb01`, `main` frozen at `e16bb01` (untouched); `LISTEN_8785=0`, `LISTEN_8786=0`, `LISTEN_8787=0`; retail `<StarCitizen>\LIVE\Game.log` (`11859` bytes) intact.
+- Host hardware observed: 3 displays (`2560x1440` primary, `1920x1080`, `1280x720`), active WASAPI render/capture endpoints; zero `cmake`/`clang`/`llvm-config` on host; `github-mcp-server` unauthenticated and `gh` CLI blocked by sandbox proxy TLS (`x509`).
+
+RECONCILE:
+- Audited prior specs vs codebase: direct Win32/HID HOSAS listener (`hosas.rs`) and click-through HUD overlay (`desktop.rs`) were already implemented (`v0.9.x`), whereas native Win32 system tray, WASAPI audio engine (auto-ducking/DSP/mic capture), DXGI GPU screen vision + OCR, zero-server direct UDP P2P mesh, and verified auto-updater were missing.
+- Documented intentional architecture scope for `SPEC-002`: in-process `whisper-rs` C++ build deferred due to missing CMake/LLVM toolchain on host and 75-150 MB GGML binary bloat; native WASAPI capture + energy/ZCR VAD + WAV encoder + Web Audio Radio DSP built while keeping local Whisper pluggable over loopback HTTP.
+
+PLAN:
+- Lock `SPEC-001`..`SPEC-005` public spec sheets in `docs/specs/` (committed on `dev` @ `b56d68c`), implement across Rust (`backend-rs/`) + React (`frontend/`), bump `AETHER_VERSION` to `0.10.0`, validate via `cargo test --offline`, `pytest`, `npm run build`, `build-exe.ps1` + PE static-CRT scan, isolated 2-process QA (`:8786` & `:8787`), and `1280x800` Chromium WebUI check, then push strictly to `dev`.
+
+IMPLEMENT:
+- Specs (`b56d68c`): Added `docs/specs/{README,SPEC-001-system-tray-and-overlay,SPEC-002-local-audio-wasapi-dsp,SPEC-003-eac-safe-gpu-screen-vision,SPEC-004-p2p-encrypted-squad-mesh,SPEC-005-verified-auto-updater}.md`.
+- Rust (`backend-rs/`): Added `windows = "0.62"` Win32/WinRT features (`Cargo.toml`); 9 `#[serde(default)]` settings + `0..10` workspace walk depth (`config.rs`); `Shell_NotifyIconW` popup tray & `DesktopUiState` (`desktop.rs`); `AudioDucker` WASAPI + `CreateToolhelp32Snapshot` + 30s watchdog & `probe_mic_capture`/VAD/WAV (`voice/audio_engine.rs`); DXGI monitor enum/Duplication + offline WinRT `OcrEngine` + Mining/TDD parsers (`telemetry/vision.rs`) + `scan_cockpit_screen` tool (`llm/router.rs`); UDP `P2pSquadMesh` reusing `AES-256-GCM` + `HKDF-SHA256` + `seen_nonces` + RFC 5389 STUN (`network/p2p_mesh.rs`); SemVer + GitHub allowlist + constant-time SHA-256 updater (`updater.rs`); wired 13 endpoints + `v0.10.0` + 5 unit test suites (`main.rs`).
+- Frontend (`frontend/`): Added `v0.10.0` types (`types.ts`), auto-ducking & Web Audio 320-3400 Hz intercom bandpass + WaveShaper DSP (`App.tsx`), Launcher `v0.10.0` fallback (`LauncherExperience.tsx`), and Settings Config / Ship & Sim / Tactical cards (`InspectorPanel.tsx`).
+
+VALIDATE:
+- `cargo test --offline` (with `NO_PROXY=127.0.0.1,localhost` and isolated `AETHER_DATA_DIR`): `50 passed; 0 failed` (`1.23s`, zero new compiler warnings), including direct WinRT `OcrEngine` decoding on rendered `640x140` BGRA pixels, live 2-node UDP mesh exchange, replay/tamper AEAD rejection, WASAPI duck/restore & WAV/VAD, and mock release SemVer + SHA-256 tamper auto-deletion.
+- Python parity `pytest -q`: `30 passed`.
+- Frontend `npm run build` (`tsc -b && vite build`): exit `0`, zero TS errors, largest chunk `324.92 kB` (`< 500 kB`).
+- Native build (`.\build-exe.ps1`): `dist\AETHER.exe` `16.84 MB`, headless smoke `ok: true` (`root_status: 200`), PE static-CRT scan `ALL_CRT_DLL_HITS: []`, `WEBVIEW2_SIDECAR_EXISTS=False`.
+- Live 2-process real-environment QA (`dist\AETHER.exe --headless-server` on `:8786` & `:8787`):
+  - `SPEC-001` (`VERIFIED` API/UI, `PARTIAL` GUI shell right-click): `GET/POST /api/desktop/tray` persisted `minimize_to_tray` toggle.
+  - `SPEC-002` (`VERIFIED` WASAPI/DSP/Mic, `whisper-rs` in-process deferred per spec): Real host `WASAPI Capture #1` mic probe (`ok: true`, `48000 Hz`, `1 ch`, `33644` WAV bytes) and WASAPI AudioDucker `ducking_active` `true -> false`.
+  - `SPEC-003` (`PARTIAL`): Live DXGI enumerated `3` monitors (`2560x1440`, `1920x1080`, `1280x720`), opt-in privacy guard rejected unforced scan (`HTTP 403`), WinRT `OcrEngine` verified in unit tests; live desktop frame grab returned `E_ACCESSDENIED (0x80070005)` from inside isolated sandbox desktop (`exebox-*`).
+  - `SPEC-004` (`VERIFIED` local 2-process mesh, `PARTIAL` WAN symmetric CGNAT): Live `:8786 <-> :8787` AES-256-GCM UDP exchange succeeded (`Node A: sent 2/rx 3`; `Node B: sent 3/rx 2`; `0` auth/replay rejections).
+  - `SPEC-005` (`VERIFIED` allowlist/mocked staging, `PARTIAL` live GitHub HTTPS check under proxy): Non-GitHub staging URL rejected (`ok: false`).
+- Live `1280x800` Chromium WebUI check (`http://127.0.0.1:8786/`, host-verified `final_step_610.png`): `DESKTOP EXE · v0.10.0` Launcher -> Config (`5. System Tray, Audio DSP, Vision & Verified Updater`), Ship & Sim (`Direct UDP P2P Encrypted Squad Mesh & WASAPI Mic`), Tactical (`EAC-Safe GPU Screen Vision`), `0` console/page/HTTP `>=400` errors, `0px` overlap.
+- Cleanup verified: `:8785`, `:8786`, `:8787` free (`LISTEN=0`), scratch dirs removed, `<StarCitizen>\LIVE\Game.log` unchanged (`11859` bytes).
+
+REVIEW & CLOSE:
+- Privacy scan over staged diff `STAGED_PRIVACY_HITS=0`; `main` untouched at `e16bb01`; GitHub Issue API comments `BLOCKED` by unauthenticated `github-mcp-server` / proxy TLS on `gh` CLI (documented directly in `docs/specs/` and this ledger on `dev`).
+- Suggested commit title: `feat(v0.10.0): implement & verify SPEC-001..005 (Win32 tray, WASAPI audio/DSP, DXGI GPU vision OCR, P2P UDP mesh & SHA-256 updater)`
+
+AAR:
+- Triggers: Post-plan discovery of Cargo deep target path (`is_dev_workspace()`), sandbox `http_proxy` intercepting loopback `reqwest` calls, `exebox-*` desktop denying `DuplicateOutput`, early unit test run mutating workspace `aether_settings.json` default fields (keys remained unset/`False`), and Windows CLI expecting `--port` rather than `AETHER_PORT`.
+- Sustain: Strict localhost CSRF/host/URL allowlists, reusing `lobby.rs` AEAD + `tactical.rs` analyzer, and isolated `:8786`/`:8787` daemon verification caught real runtime bugs (`E_ACCESSDENIED` in sandbox desktop, `--port` arg mismatch) before shipping.
+- Improve approach & tools: Add an `#[cfg(test)]` `AETHER_DATA_DIR` / in-memory save guard so `cargo test` cannot write workspace/AppData settings, and test both HTTP proxy + headless-desktop edge cases early.
+- Highest-risk evidenced weakness: End-to-end `IDXGIOutput1::DuplicateOutput` desktop pixels on an interactive user desktop (vs `exebox-*` sandbox) and cross-NAT WAN UDP hole-punching remain unexercised from this isolated environment -> user smoke launch on interactive desktop will close those two `PARTIAL` witnesses cleanly.
+```
 
 ```text
 Task: AETHER v0.9.5 Public Launch — GPL-3.0 License, README Overhaul, Holographic GitHub Pages Site, main Promotion & Pre-Release

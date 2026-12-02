@@ -453,7 +453,7 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
               </span>
             </div>
             <span className="launcher-version-pill">
-              {preflight?.is_frozen_exe ? "DESKTOP EXE" : "DEV MODE"} · v{preflight?.version || "0.9.5"}
+              {preflight?.is_frozen_exe ? "DESKTOP EXE" : "DEV MODE"} · v{preflight?.version || "0.10.0"}
             </span>
           </div>
 

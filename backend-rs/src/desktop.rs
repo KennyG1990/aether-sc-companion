@@ -1,12 +1,98 @@
-//! Native Rust Desktop Shell (`tao` + `wry` Edge WebView2) & 100% EAC-Safe Click-Through Star Citizen HUD Overlay.
+//! Native Rust Desktop Shell (`tao` + `wry` Edge WebView2), Win32 System Tray (`Shell_NotifyIconW`),
+//! and 100% EAC-Safe Click-Through Star Citizen HUD Overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`).
 
 use std::net::TcpListener;
 use std::process::Command;
+use std::sync::{
+    atomic::{AtomicBool, AtomicIsize, Ordering},
+    Arc,
+};
 type PathBufCandidate = std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub enum DesktopCommand {
     SetOverlayVisible(bool),
+    ShowMainWindow,
+    HideToTray,
+    ToggleMainWindow,
+    SetMinimizeToTray(bool),
+    Quit,
+}
+
+#[derive(Debug)]
+pub struct DesktopUiState {
+    pub tray_supported: AtomicBool,
+    pub tray_active: AtomicBool,
+    pub main_visible: AtomicBool,
+    pub minimize_to_tray: AtomicBool,
+    pub overlay_visible: AtomicBool,
+    pub quit_requested: AtomicBool,
+    #[cfg(windows)]
+    tray_hwnd: AtomicIsize,
+}
+
+impl DesktopUiState {
+    pub fn new(minimize_to_tray: bool) -> Arc<Self> {
+        Arc::new(Self {
+            tray_supported: AtomicBool::new(cfg!(windows)),
+            tray_active: AtomicBool::new(false),
+            main_visible: AtomicBool::new(true),
+            minimize_to_tray: AtomicBool::new(minimize_to_tray),
+            overlay_visible: AtomicBool::new(false),
+            quit_requested: AtomicBool::new(false),
+            #[cfg(windows)]
+            tray_hwnd: AtomicIsize::new(0),
+        })
+    }
+
+    /// Deterministic state-machine transition used by both the desktop event loop and HTTP API tests.
+    pub fn apply_state_command(&self, cmd: &DesktopCommand) {
+        match cmd {
+            DesktopCommand::SetOverlayVisible(v) => {
+                self.overlay_visible.store(*v, Ordering::Relaxed);
+            }
+            DesktopCommand::ShowMainWindow => {
+                self.main_visible.store(true, Ordering::Relaxed);
+            }
+            DesktopCommand::HideToTray => {
+                self.main_visible.store(false, Ordering::Relaxed);
+            }
+            DesktopCommand::ToggleMainWindow => {
+                let prev = self.main_visible.load(Ordering::Relaxed);
+                self.main_visible.store(!prev, Ordering::Relaxed);
+            }
+            DesktopCommand::SetMinimizeToTray(v) => {
+                self.minimize_to_tray.store(*v, Ordering::Relaxed);
+            }
+            DesktopCommand::Quit => {
+                self.quit_requested.store(true, Ordering::Relaxed);
+                self.tray_active.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "supported": self.tray_supported.load(Ordering::Relaxed),
+            "tray_active": self.tray_active.load(Ordering::Relaxed),
+            "main_visible": self.main_visible.load(Ordering::Relaxed),
+            "minimize_to_tray": self.minimize_to_tray.load(Ordering::Relaxed),
+            "overlay_visible": self.overlay_visible.load(Ordering::Relaxed),
+        })
+    }
+
+    #[cfg(windows)]
+    fn close_tray_window(&self) {
+        let raw = self.tray_hwnd.swap(0, Ordering::Relaxed);
+        self.tray_active.store(false, Ordering::Relaxed);
+        if raw != 0 {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+            unsafe {
+                PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+            }
+        }
+    }
 }
 
 pub fn find_free_port(start: u16, end: u16) -> u16 {
@@ -128,7 +214,236 @@ fn apply_clickthrough_overlay_styles(window: &tao::window::Window) {
 }
 
 #[cfg(windows)]
-pub fn run_native_desktop(port: u16, event_loop: tao::event_loop::EventLoop<DesktopCommand>) {
+const WM_TRAY_CALLBACK: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 42;
+#[cfg(windows)]
+const ID_TRAY_TOGGLE_DECK: usize = 1001;
+#[cfg(windows)]
+const ID_TRAY_TOGGLE_OVERLAY: usize = 1002;
+#[cfg(windows)]
+const ID_TRAY_QUIT: usize = 1003;
+
+#[cfg(windows)]
+struct TrayContext {
+    proxy: tao::event_loop::EventLoopProxy<DesktopCommand>,
+    ui_state: Arc<DesktopUiState>,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetCursorPos, GetWindowLongPtrW,
+        PostMessageW, PostQuitMessage, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
+        GWLP_USERDATA, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+        TPM_RETURNCMD, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NULL, WM_RBUTTONUP,
+    };
+
+    if msg == WM_NCCREATE {
+        let cs = lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+        if !cs.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+        }
+        return 1;
+    }
+
+    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayContext;
+    if msg == WM_TRAY_CALLBACK && !ctx_ptr.is_null() {
+        let ctx = &*ctx_ptr;
+        let ev = (lparam as u32) & 0xffff;
+        if ev == WM_LBUTTONDBLCLK {
+            let _ = ctx.proxy.send_event(DesktopCommand::ToggleMainWindow);
+            return 0;
+        }
+        if ev == WM_RBUTTONUP {
+            let hmenu = CreatePopupMenu();
+            if !hmenu.is_null() {
+                let show_lbl: Vec<u16> = if ctx.ui_state.main_visible.load(Ordering::Relaxed) {
+                    "Hide AETHER Deck to Tray\0".encode_utf16().collect()
+                } else {
+                    "Show AETHER Deck\0".encode_utf16().collect()
+                };
+                let ov_lbl: Vec<u16> = if ctx.ui_state.overlay_visible.load(Ordering::Relaxed) {
+                    "Hide Click-Through HUD Overlay\0".encode_utf16().collect()
+                } else {
+                    "Show Click-Through HUD Overlay\0".encode_utf16().collect()
+                };
+                let quit_lbl: Vec<u16> = "Quit AETHER\0".encode_utf16().collect();
+
+                AppendMenuW(hmenu, MF_STRING, ID_TRAY_TOGGLE_DECK, show_lbl.as_ptr());
+                AppendMenuW(hmenu, MF_STRING, ID_TRAY_TOGGLE_OVERLAY, ov_lbl.as_ptr());
+                AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+                AppendMenuW(hmenu, MF_STRING, ID_TRAY_QUIT, quit_lbl.as_ptr());
+
+                let mut pt = POINT { x: 0, y: 0 };
+                let _ = GetCursorPos(&mut pt);
+                let _ = SetForegroundWindow(hwnd);
+                let cmd_id = TrackPopupMenu(
+                    hmenu,
+                    TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    std::ptr::null(),
+                );
+                let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+                let _ = DestroyMenu(hmenu);
+
+                match cmd_id as usize {
+                    ID_TRAY_TOGGLE_DECK => {
+                        let _ = ctx.proxy.send_event(DesktopCommand::ToggleMainWindow);
+                    }
+                    ID_TRAY_TOGGLE_OVERLAY => {
+                        let cur = ctx.ui_state.overlay_visible.load(Ordering::Relaxed);
+                        let _ = ctx.proxy.send_event(DesktopCommand::SetOverlayVisible(!cur));
+                    }
+                    ID_TRAY_QUIT => {
+                        let _ = ctx.proxy.send_event(DesktopCommand::Quit);
+                    }
+                    _ => {}
+                }
+            }
+            return 0;
+        }
+    } else if msg == WM_CLOSE {
+        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+        return 0;
+    } else if msg == WM_DESTROY {
+        if !ctx_ptr.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ctx_ptr));
+        }
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(windows)]
+fn spawn_tray_icon_thread(
+    proxy: tao::event_loop::EventLoopProxy<DesktopCommand>,
+    ui_state: Arc<DesktopUiState>,
+) {
+    std::thread::Builder::new()
+        .name("aether-tray".into())
+        .spawn(move || unsafe {
+            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows_sys::Win32::UI::Shell::{
+                Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+                NOTIFYICONDATAW,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateIcon, CreateWindowExW, DestroyIcon, DispatchMessageW, GetMessageW,
+                RegisterClassW, TranslateMessage, MSG, WNDCLASSW,
+            };
+
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let class_name: Vec<u16> = "AetherTrayHostClass\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(tray_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            let _ = RegisterClassW(&wc);
+
+            let ctx = Box::into_raw(Box::new(TrayContext {
+                proxy,
+                ui_state: Arc::clone(&ui_state),
+            }));
+            let title: Vec<u16> = "AETHER Tray\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                ctx as *const core::ffi::c_void,
+            );
+            if hwnd.is_null() {
+                drop(Box::from_raw(ctx));
+                return;
+            }
+
+            // Build 32x32 BGRA icon from AETHER's atomic orb
+            let rgba = synthesize_orb_rgba_32x32();
+            let mut bgra = vec![0u8; rgba.len()];
+            for (i, ch) in rgba.chunks_exact(4).enumerate() {
+                let o = i * 4;
+                bgra[o] = ch[2];
+                bgra[o + 1] = ch[1];
+                bgra[o + 2] = ch[0];
+                bgra[o + 3] = ch[3];
+            }
+            let and_mask = vec![0u8; 32 * 32 / 8];
+            let hicon = CreateIcon(
+                std::ptr::null_mut(),
+                32,
+                32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                bgra.as_ptr(),
+            );
+
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAY_CALLBACK;
+            nid.hIcon = hicon;
+            let tip_utf16: Vec<u16> = "AETHER — Star Citizen AI Co-Pilot\0"
+                .encode_utf16()
+                .collect();
+            let copy_len = tip_utf16.len().min(nid.szTip.len());
+            nid.szTip[..copy_len].copy_from_slice(&tip_utf16[..copy_len]);
+
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                ui_state.tray_hwnd.store(hwnd as isize, Ordering::Relaxed);
+                ui_state.tray_active.store(true, Ordering::Relaxed);
+            }
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            ui_state.tray_hwnd.store(0, Ordering::Relaxed);
+            ui_state.tray_active.store(false, Ordering::Relaxed);
+            if !hicon.is_null() {
+                let _ = DestroyIcon(hicon);
+            }
+        })
+        .ok();
+}
+
+#[cfg(windows)]
+pub fn run_native_desktop(
+    port: u16,
+    event_loop: tao::event_loop::EventLoop<DesktopCommand>,
+    ui_state: Arc<DesktopUiState>,
+) {
     use tao::dpi::{LogicalPosition, LogicalSize};
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::ControlFlow;
@@ -142,6 +457,8 @@ pub fn run_native_desktop(port: u16, event_loop: tao::event_loop::EventLoop<Desk
     let _ = std::fs::create_dir_all(&wv_data_dir);
     let mut web_context = WebContext::new(Some(wv_data_dir));
 
+    spawn_tray_icon_thread(event_loop.create_proxy(), Arc::clone(&ui_state));
+
     let main_win = match WindowBuilder::new()
         .with_title("AETHER — Star Citizen AI Co-Pilot")
         .with_inner_size(LogicalSize::new(1280.0, 840.0))
@@ -151,6 +468,7 @@ pub fn run_native_desktop(port: u16, event_loop: tao::event_loop::EventLoop<Desk
     {
         Ok(w) => w,
         Err(_) => {
+            ui_state.close_tray_window();
             launch_browser_app_fallback(&main_url);
             return;
         }
@@ -164,6 +482,7 @@ pub fn run_native_desktop(port: u16, event_loop: tao::event_loop::EventLoop<Desk
         Ok(wv) => wv,
         Err(_) => {
             drop(main_win);
+            ui_state.close_tray_window();
             launch_browser_app_fallback(&main_url);
             return;
         }
@@ -181,46 +500,83 @@ pub fn run_native_desktop(port: u16, event_loop: tao::event_loop::EventLoop<Desk
                 window_id,
                 ..
             } if window_id == main_id => {
-                *control_flow = ControlFlow::Exit;
+                if ui_state.minimize_to_tray.load(Ordering::Relaxed)
+                    && ui_state.tray_active.load(Ordering::Relaxed)
+                {
+                    main_win.set_visible(false);
+                    ui_state.apply_state_command(&DesktopCommand::HideToTray);
+                } else {
+                    ui_state.apply_state_command(&DesktopCommand::Quit);
+                    ui_state.close_tray_window();
+                    *control_flow = ControlFlow::Exit;
+                }
             }
-            Event::UserEvent(DesktopCommand::SetOverlayVisible(visible)) => {
-                if visible {
-                    if overlay_win.is_none() {
-                        let screen_w = main_win
-                            .primary_monitor()
-                            .or_else(|| main_win.current_monitor())
-                            .map(|m| m.size().width as f64 / m.scale_factor().max(1.0))
-                            .unwrap_or(1920.0);
-                        let ow = 430.0;
-                        let oh = 260.0;
-                        if let Ok(owin) = WindowBuilder::new()
-                            .with_title("AETHER HUD Overlay")
-                            .with_decorations(false)
-                            .with_transparent(true)
-                            .with_always_on_top(true)
-                            .with_focused(false)
-                            .with_inner_size(LogicalSize::new(ow, oh))
-                            .with_position(LogicalPosition::new((screen_w - ow - 16.0).max(20.0), 16.0))
-                            .build(elwt)
-                        {
-                            apply_clickthrough_overlay_styles(&owin);
-                            if let Ok(owv) = WebViewBuilder::new_with_web_context(&mut web_context)
-                                .with_transparent(true)
-                                .with_background_color((0, 0, 0, 0))
-                                .with_url(&overlay_url)
-                                .build(&owin)
-                            {
-                                _overlay_wv = Some(owv);
-                                overlay_win = Some(owin);
-                            }
+            Event::UserEvent(cmd) => {
+                ui_state.apply_state_command(&cmd);
+                match cmd {
+                    DesktopCommand::ShowMainWindow => {
+                        main_win.set_visible(true);
+                        main_win.set_focus();
+                    }
+                    DesktopCommand::HideToTray => {
+                        main_win.set_visible(false);
+                    }
+                    DesktopCommand::ToggleMainWindow => {
+                        let visible = ui_state.main_visible.load(Ordering::Relaxed);
+                        main_win.set_visible(visible);
+                        if visible {
+                            main_win.set_focus();
                         }
                     }
-                    if let Some(ref w) = overlay_win {
-                        w.set_visible(true);
-                        apply_clickthrough_overlay_styles(w);
+                    DesktopCommand::SetMinimizeToTray(_) => {}
+                    DesktopCommand::Quit => {
+                        ui_state.close_tray_window();
+                        *control_flow = ControlFlow::Exit;
                     }
-                } else if let Some(ref w) = overlay_win {
-                    w.set_visible(false);
+                    DesktopCommand::SetOverlayVisible(visible) => {
+                        if visible {
+                            if overlay_win.is_none() {
+                                let screen_w = main_win
+                                    .primary_monitor()
+                                    .or_else(|| main_win.current_monitor())
+                                    .map(|m| m.size().width as f64 / m.scale_factor().max(1.0))
+                                    .unwrap_or(1920.0);
+                                let ow = 430.0;
+                                let oh = 260.0;
+                                if let Ok(owin) = WindowBuilder::new()
+                                    .with_title("AETHER HUD Overlay")
+                                    .with_decorations(false)
+                                    .with_transparent(true)
+                                    .with_always_on_top(true)
+                                    .with_focused(false)
+                                    .with_inner_size(LogicalSize::new(ow, oh))
+                                    .with_position(LogicalPosition::new(
+                                        (screen_w - ow - 16.0).max(20.0),
+                                        16.0,
+                                    ))
+                                    .build(elwt)
+                                {
+                                    apply_clickthrough_overlay_styles(&owin);
+                                    if let Ok(owv) =
+                                        WebViewBuilder::new_with_web_context(&mut web_context)
+                                            .with_transparent(true)
+                                            .with_background_color((0, 0, 0, 0))
+                                            .with_url(&overlay_url)
+                                            .build(&owin)
+                                    {
+                                        _overlay_wv = Some(owv);
+                                        overlay_win = Some(owin);
+                                    }
+                                }
+                            }
+                            if let Some(ref w) = overlay_win {
+                                w.set_visible(true);
+                                apply_clickthrough_overlay_styles(w);
+                            }
+                        } else if let Some(ref w) = overlay_win {
+                            w.set_visible(false);
+                        }
+                    }
                 }
             }
             _ => {
@@ -231,4 +587,4 @@ pub fn run_native_desktop(port: u16, event_loop: tao::event_loop::EventLoop<Desk
 }
 
 #[cfg(not(windows))]
-pub fn run_native_desktop(_port: u16, _event_loop: ()) {}
+pub fn run_native_desktop(_port: u16, _event_loop: (), _ui_state: Arc<DesktopUiState>) {}
