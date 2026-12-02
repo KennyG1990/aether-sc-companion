@@ -208,6 +208,13 @@ export default function App() {
   const wakeWindowRef = useRef<boolean>(false);
   const configRef = useRef<AetherConfigData | null>(null);
   const launcherInitDoneRef = useRef<boolean>(false);
+  const autoDuckRef = useRef<boolean>(true);
+  const radioDspRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    autoDuckRef.current = config?.auto_duck_enabled ?? true;
+    radioDspRef.current = Boolean(config?.radio_dsp_enabled);
+  }, [config]);
 
   useEffect(() => {
     ttsEnabledRef.current = isOverlayMode ? false : ttsEnabled;
@@ -328,6 +335,16 @@ export default function App() {
       audio.crossOrigin = "anonymous";
 
       let rafId = 0;
+      const shouldDuck = autoDuckRef.current;
+      const useRadioDsp = radioDspRef.current;
+      if (shouldDuck) {
+        void fetch("/api/audio/duck", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ active: true }),
+        }).catch(() => undefined);
+      }
+
       try {
         const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
         if (!audioCtxRef.current && AudioCtx) {
@@ -339,7 +356,49 @@ export default function App() {
           const source = ctx.createMediaElementSource(audio);
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 256;
-          source.connect(analyser);
+
+          if (useRadioDsp) {
+            // Cockpit Intercom DSP: 300-3400 Hz bandpass + warmth saturation + squelch chirp
+            const hp = ctx.createBiquadFilter();
+            hp.type = "highpass";
+            hp.frequency.value = 320;
+            const mid = ctx.createBiquadFilter();
+            mid.type = "peaking";
+            mid.frequency.value = 1650;
+            mid.Q.value = 1.1;
+            mid.gain.value = 5.5;
+            const lp = ctx.createBiquadFilter();
+            lp.type = "lowpass";
+            lp.frequency.value = 3400;
+            const shaper = ctx.createWaveShaper();
+            const curve = new Float32Array(256);
+            for (let i = 0; i < 256; i++) {
+              const x = (i * 2) / 255 - 1;
+              curve[i] = Math.tanh(x * 1.85);
+            }
+            shaper.curve = curve;
+
+            source.connect(hp);
+            hp.connect(mid);
+            mid.connect(lp);
+            lp.connect(shaper);
+            shaper.connect(analyser);
+
+            const osc = ctx.createOscillator();
+            const og = ctx.createGain();
+            osc.type = "triangle";
+            osc.frequency.setValueAtTime(1180, ctx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(760, ctx.currentTime + 0.045);
+            og.gain.setValueAtTime(0.035, ctx.currentTime);
+            og.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.055);
+            osc.connect(og);
+            og.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.06);
+          } else {
+            source.connect(analyser);
+          }
+
           analyser.connect(ctx.destination);
           const timeBins = new Uint8Array(analyser.frequencyBinCount);
           const freqBins = new Uint8Array(analyser.frequencyBinCount);
@@ -371,6 +430,13 @@ export default function App() {
           settled = true;
           activeAudioCleanupRef.current = null;
           if (rafId) cancelAnimationFrame(rafId);
+          if (shouldDuck) {
+            void fetch("/api/audio/duck", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ active: false }),
+            }).catch(() => undefined);
+          }
           try {
             audio.pause();
             audio.src = "";

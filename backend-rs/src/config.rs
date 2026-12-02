@@ -95,7 +95,7 @@ pub const BIRTH_ARCHETYPES: &[BirthArchetype] = &[
 pub fn repo_root_dir() -> PathBuf {
     if let Ok(exe) = env::current_exe() {
         let mut cur = exe.parent().map(Path::to_path_buf);
-        for _ in 0..5 {
+        for _ in 0..10 {
             if let Some(ref p) = cur {
                 if p.join("frontend").join("dist").is_dir() || p.join("docs").join("STAR_CITIZEN_AND_AETHER_API.md").is_file() {
                     return p.clone();
@@ -122,7 +122,7 @@ pub fn is_dev_workspace() -> bool {
         let exe_norm = exe.to_string_lossy().replace('\\', "/").to_lowercase();
         if exe_norm.contains("/backend-rs/target/") {
             let mut cur = exe.parent().map(Path::to_path_buf);
-            for _ in 0..5 {
+            for _ in 0..10 {
                 if let Some(ref p) = cur {
                     if p.join("Cargo.toml").is_file() && p.join("src").join("main.rs").is_file() {
                         return true;
@@ -341,6 +341,15 @@ pub struct AetherConfig {
     pub hosas_ptt_device: String,
     pub hosas_ptt_button: u16,
     pub show_launcher_on_startup: bool,
+    pub minimize_to_tray: bool,
+    pub auto_duck_enabled: bool,
+    pub auto_duck_level_pct: u8,
+    pub duck_target_processes: Vec<String>,
+    pub radio_dsp_enabled: bool,
+    pub vision_enabled: bool,
+    pub vision_monitor_index: u32,
+    pub p2p_auto_stun: bool,
+    pub auto_update_check_enabled: bool,
     pub persona: PersonaProfile,
 }
 
@@ -385,6 +394,15 @@ impl Default for AetherConfig {
             hosas_ptt_device: String::new(),
             hosas_ptt_button: 0,
             show_launcher_on_startup: true,
+            minimize_to_tray: false,
+            auto_duck_enabled: true,
+            auto_duck_level_pct: 40,
+            duck_target_processes: vec!["StarCitizen.exe".to_string(), "Spotify.exe".to_string()],
+            radio_dsp_enabled: false,
+            vision_enabled: false,
+            vision_monitor_index: 0,
+            p2p_auto_stun: false,
+            auto_update_check_enabled: true,
             persona: PersonaProfile::default(),
         }
     }

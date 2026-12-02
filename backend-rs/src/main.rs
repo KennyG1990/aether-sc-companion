@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 //! AETHER Native Rust Application (v0.8.0 — Axum + Tokio + SQLite FTS5 Hybrid RAG + Local Economy DB + Voice Trade Planner + Zero-Default Fuzzy Shipyard + rust-embed + tao/wry WebView2).
 
-pub const AETHER_VERSION: &str = "0.9.5";
+pub const AETHER_VERSION: &str = "0.10.0";
 
 mod config;
 mod desktop;
@@ -13,6 +13,7 @@ mod network;
 mod rag;
 mod security;
 mod telemetry;
+mod updater;
 mod voice;
 
 use axum::{
@@ -47,7 +48,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::cors::CorsLayer;
 
 use crate::config::{resolve_data_dir, resolve_resource_path, AetherConfig, PersonaProfile, VALID_ORB_STYLES};
-use crate::desktop::DesktopCommand;
+use crate::desktop::{DesktopCommand, DesktopUiState};
 use crate::installer::{
     enable_grpc_env_hkcu, get_desktop_shortcut_path, get_install_status,
     get_start_menu_shortcut_path, install_aether_to_directory, open_folder_in_explorer,
@@ -65,6 +66,7 @@ use crate::llm::router::{
 use crate::network::lobby::{
     generate_invite_code, EncryptedLobbyClient, EncryptedLobbyRelayHub, SquadStatePacket,
 };
+use crate::network::p2p_mesh::P2pSquadMesh;
 use crate::rag::compiler::compile_turn_prompt;
 use crate::rag::store::{parse_markdown_api_sections, MemoryStore, TradePlanRecord};
 use crate::security::{
@@ -84,6 +86,12 @@ use crate::telemetry::tactical::{
     calculate_klescher_parole, plan_quantum_route, QuantaniumTimer,
 };
 use crate::telemetry::triggers::ProactiveTriggerEngine;
+use crate::telemetry::vision;
+use crate::updater::{
+    check_latest_release, default_updates_dir, stage_verified_update, UpdaterState,
+    DEFAULT_RELEASE_API_URL,
+};
+use crate::voice::audio_engine::{probe_mic_capture, AudioDucker};
 use crate::voice::tts::VoiceEngine;
 
 #[derive(RustEmbed)]
@@ -121,6 +129,10 @@ struct AppState {
     overlay_visible: Arc<AtomicBool>,
     #[cfg(windows)]
     desktop_proxy: Mutex<Option<tao::event_loop::EventLoopProxy<DesktopCommand>>>,
+    desktop_ui: Arc<DesktopUiState>,
+    audio_ducker: Arc<AudioDucker>,
+    p2p_mesh: Arc<P2pSquadMesh>,
+    updater: Arc<UpdaterState>,
     bound_port: AtomicU16,
     api_doc_path: PathBuf,
     spa_dist_dir: PathBuf,
@@ -149,8 +161,9 @@ impl AppState {
             .timeout(Duration::from_secs(30))
             .build()
             .expect("reqwest client");
+        let min_tray = cfg.minimize_to_tray;
 
-        Arc::new(Self {
+        let st = Arc::new(Self {
             config: Mutex::new(cfg),
             store,
             simulator: Mutex::new(TelemetrySimulator::default()),
@@ -179,14 +192,21 @@ impl AppState {
             overlay_visible: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             desktop_proxy: Mutex::new(None),
+            desktop_ui: DesktopUiState::new(false),
+            audio_ducker: AudioDucker::new(),
+            p2p_mesh: P2pSquadMesh::new(),
+            updater: Arc::new(UpdaterState::default()),
             bound_port: AtomicU16::new(port),
             api_doc_path,
             spa_dist_dir,
-        })
+        });
+        st.desktop_ui.minimize_to_tray.store(min_tray, Ordering::Relaxed);
+        st
     }
 
     fn set_overlay_visible(&self, visible: bool) {
         self.overlay_visible.store(visible, Ordering::Relaxed);
+        self.desktop_ui.apply_state_command(&DesktopCommand::SetOverlayVisible(visible));
         #[cfg(windows)]
         {
             if let Some(ref proxy) = *self.desktop_proxy.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -332,6 +352,12 @@ async fn api_health(State(st): State<Arc<AppState>>) -> Json<Value> {
         "fleet_count": fleet_count,
         "hosas_device_count": hosas_count,
         "overlay_visible": st.overlay_visible.load(Ordering::Relaxed),
+        "tray_active": st.desktop_ui.tray_active.load(Ordering::Relaxed),
+        "minimize_to_tray": cfg.minimize_to_tray,
+        "auto_duck_enabled": cfg.auto_duck_enabled,
+        "radio_dsp_enabled": cfg.radio_dsp_enabled,
+        "vision_enabled": cfg.vision_enabled,
+        "p2p_active": st.p2p_mesh.inner.lock().map(|g| g.active).unwrap_or(false),
     }))
 }
 
@@ -363,6 +389,9 @@ async fn api_get_config(State(st): State<Arc<AppState>>) -> Json<Value> {
         obj.insert("codex_count".into(), json!(st.store.codex_count()));
         obj.insert("mood".into(), json!(st.mood.lock().unwrap().clone()));
         obj.insert("overlay_visible".into(), json!(st.overlay_visible.load(Ordering::Relaxed)));
+        obj.insert("tray".into(), st.desktop_ui.status_json());
+        obj.insert("p2p".into(), st.p2p_mesh.status_json(false));
+        obj.insert("updater".into(), st.updater.status_json(AETHER_VERSION, cfg.auto_update_check_enabled));
         obj.insert("engine".into(), json!("rust-axum"));
     }
     Json(val)
@@ -426,6 +455,33 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             if let Some(b) = obj.get("tts_enabled").and_then(Value::as_bool) { cfg.tts_enabled = b; }
             if let Some(b) = obj.get("wake_word_enabled").and_then(Value::as_bool) { cfg.wake_word_enabled = b; }
             if let Some(b) = obj.get("global_ptt_enabled").and_then(Value::as_bool) { cfg.global_ptt_enabled = b; }
+            if let Some(b) = obj.get("minimize_to_tray").and_then(Value::as_bool) {
+                cfg.minimize_to_tray = b;
+                st.desktop_ui.apply_state_command(&DesktopCommand::SetMinimizeToTray(b));
+                #[cfg(windows)]
+                if let Some(ref proxy) = *st.desktop_proxy.lock().unwrap_or_else(|e| e.into_inner()) {
+                    let _ = proxy.send_event(DesktopCommand::SetMinimizeToTray(b));
+                }
+            }
+            if let Some(b) = obj.get("auto_duck_enabled").and_then(Value::as_bool) { cfg.auto_duck_enabled = b; }
+            if let Some(n) = obj.get("auto_duck_level_pct").and_then(Value::as_u64) {
+                cfg.auto_duck_level_pct = (n as u8).clamp(10, 85);
+            }
+            if let Some(arr) = obj.get("duck_target_processes").and_then(Value::as_array) {
+                let list: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                    .take(12)
+                    .collect();
+                if !list.is_empty() {
+                    cfg.duck_target_processes = list;
+                }
+            }
+            if let Some(b) = obj.get("radio_dsp_enabled").and_then(Value::as_bool) { cfg.radio_dsp_enabled = b; }
+            if let Some(b) = obj.get("vision_enabled").and_then(Value::as_bool) { cfg.vision_enabled = b; }
+            if let Some(n) = obj.get("vision_monitor_index").and_then(Value::as_u64) { cfg.vision_monitor_index = n as u32; }
+            if let Some(b) = obj.get("p2p_auto_stun").and_then(Value::as_bool) { cfg.p2p_auto_stun = b; }
+            if let Some(b) = obj.get("auto_update_check_enabled").and_then(Value::as_bool) { cfg.auto_update_check_enabled = b; }
             st.hosas.set_ptt_binding(cfg.hosas_ptt_device.clone(), cfg.hosas_ptt_button);
             cfg.save_to_disk();
         }
@@ -573,6 +629,290 @@ async fn api_overlay_toggle(State(st): State<Arc<AppState>>, body: Option<Json<O
         .unwrap_or_else(|| !st.overlay_visible.load(Ordering::Relaxed));
     st.set_overlay_visible(next);
     Json(json!({"ok": true, "visible": next, "url": "/?overlay=1"}))
+}
+
+// === SPEC-001..005: SYSTEM TRAY, WASAPI AUDIO, DXGI VISION, P2P MESH & AUTO-UPDATER ===
+
+async fn api_desktop_tray_get(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(st.desktop_ui.status_json())
+}
+
+#[derive(Deserialize, Default)]
+struct TrayActionReq {
+    action: Option<String>,
+    minimize_to_tray: Option<bool>,
+}
+
+async fn api_desktop_tray_post(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<TrayActionReq>,
+) -> Json<Value> {
+    if let Some(m) = req.minimize_to_tray {
+        st.desktop_ui.apply_state_command(&DesktopCommand::SetMinimizeToTray(m));
+        #[cfg(windows)]
+        if let Some(ref proxy) = *st.desktop_proxy.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = proxy.send_event(DesktopCommand::SetMinimizeToTray(m));
+        }
+        let mut cfg = st.config.lock().unwrap();
+        cfg.minimize_to_tray = m;
+        cfg.save_to_disk();
+    }
+    if let Some(act) = req.action.as_deref() {
+        let cmd = match act.trim().to_lowercase().as_str() {
+            "show" => Some(DesktopCommand::ShowMainWindow),
+            "hide" => Some(DesktopCommand::HideToTray),
+            "toggle" => Some(DesktopCommand::ToggleMainWindow),
+            "quit" => Some(DesktopCommand::Quit),
+            _ => None,
+        };
+        if let Some(c) = cmd {
+            st.desktop_ui.apply_state_command(&c);
+            #[cfg(windows)]
+            if let Some(ref proxy) = *st.desktop_proxy.lock().unwrap_or_else(|e| e.into_inner()) {
+                let _ = proxy.send_event(c);
+            }
+        }
+    }
+    let mut out = st.desktop_ui.status_json();
+    out["ok"] = json!(true);
+    Json(out)
+}
+
+async fn api_audio_status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let targets = st.config.lock().unwrap().duck_target_processes.clone();
+    let ducker = Arc::clone(&st.audio_ducker);
+    let st_res = tokio::task::spawn_blocking(move || ducker.status_json(&targets))
+        .await
+        .unwrap_or_else(|e| json!({"wasapi_supported": false, "detail": format!("{e}")}));
+    Json(st_res)
+}
+
+#[derive(Deserialize)]
+struct DuckReq {
+    active: bool,
+    level_pct: Option<u8>,
+}
+
+async fn api_audio_duck(State(st): State<Arc<AppState>>, Json(req): Json<DuckReq>) -> impl IntoResponse {
+    let (targets, default_pct) = {
+        let cfg = st.config.lock().unwrap();
+        (cfg.duck_target_processes.clone(), cfg.auto_duck_level_pct)
+    };
+    let ducker = Arc::clone(&st.audio_ducker);
+    let level = req.level_pct.unwrap_or(default_pct).clamp(10, 85);
+    let active = req.active;
+    let res = tokio::task::spawn_blocking(move || {
+        if active {
+            ducker.duck_targets(&targets, level)
+        } else {
+            ducker.restore()
+        }
+    })
+    .await
+    .unwrap_or_else(|e| json!({"ok": false, "detail": format!("{e}")}));
+    Json(res)
+}
+
+#[derive(Deserialize, Default)]
+struct MicProbeReq {
+    duration_ms: Option<u64>,
+}
+
+async fn api_audio_mic_probe(body: Option<Json<MicProbeReq>>) -> impl IntoResponse {
+    let ms = body.and_then(|b| b.0.duration_ms).unwrap_or(250).clamp(100, 1500);
+    let res = tokio::task::spawn_blocking(move || probe_mic_capture(ms))
+        .await
+        .unwrap_or_else(|e| json!({"ok": false, "detail": format!("{e}")}));
+    Json(res)
+}
+
+async fn api_vision_monitors() -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(|| {
+        let mons = vision::list_monitors();
+        json!({"ok": true, "eac_safe": true, "count": mons.len(), "monitors": mons})
+    })
+    .await
+    .unwrap_or_else(|e| json!({"ok": false, "detail": format!("{e}")}));
+    Json(res)
+}
+
+#[derive(Deserialize, Default)]
+struct VisionScanReq {
+    mode: Option<String>,
+    monitor_index: Option<u32>,
+    ship_type: Option<String>,
+    force: Option<bool>,
+}
+
+async fn api_vision_scan(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<VisionScanReq>>,
+) -> impl IntoResponse {
+    if !st.rate_limiter.allow("vision_scan") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "detail": "Screen scan rate limited."})),
+        )
+            .into_response();
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let (enabled, def_mon, active_ship) = {
+        let cfg = st.config.lock().unwrap();
+        (cfg.vision_enabled, cfg.vision_monitor_index, cfg.ship_name.clone())
+    };
+    if !enabled && req.force != Some(true) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "detail": "Opt-In DXGI Screen Vision is disabled (enable in Settings -> Config or pass force=true for single manual scan).",
+            })),
+        )
+            .into_response();
+    }
+    let mon = req.monitor_index.unwrap_or(def_mon);
+    let mode = req.mode.unwrap_or_else(|| "auto".to_string());
+    let ship = req.ship_type.unwrap_or_else(|| {
+        if active_ship.trim().is_empty() {
+            "Prospector".to_string()
+        } else {
+            active_ship
+        }
+    });
+    let res = tokio::task::spawn_blocking(move || vision::scan_monitor_once(mon, &mode, &ship))
+        .await
+        .unwrap_or_else(|e| json!({"ok": false, "detail": format!("{e}")}));
+    Json(res).into_response()
+}
+
+async fn api_p2p_status(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> Json<Value> {
+    let reveal = p.get("reveal").map(String::as_str) == Some("true");
+    Json(st.p2p_mesh.status_json(reveal))
+}
+
+#[derive(Deserialize, Default)]
+struct P2pStartReq {
+    invite_or_token: Option<String>,
+    bind_ip: Option<String>,
+    bind_port: Option<u16>,
+    callsign: Option<String>,
+    use_stun: Option<bool>,
+    peer_addr: Option<String>,
+}
+
+async fn api_p2p_start(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<P2pStartReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let (def_callsign, def_stun) = {
+        let cfg = st.config.lock().unwrap();
+        (cfg.pilot_callsign.clone(), cfg.p2p_auto_stun)
+    };
+    let callsign = req.callsign.unwrap_or(def_callsign);
+    let use_stun = req.use_stun.unwrap_or(def_stun);
+    let st_cap = Arc::clone(&st);
+    let res = P2pSquadMesh::start_mesh(
+        Arc::clone(&st.p2p_mesh),
+        req.invite_or_token.as_deref(),
+        req.bind_ip.as_deref(),
+        req.bind_port,
+        &callsign,
+        use_stun,
+        req.peer_addr.as_deref(),
+        move |pid, _cs| build_local_squad_pkt(&st_cap, pid),
+    )
+    .await;
+    Json(res)
+}
+
+#[derive(Deserialize)]
+struct P2pPeerReq {
+    peer: String,
+}
+
+async fn api_p2p_add_peer(State(st): State<Arc<AppState>>, Json(req): Json<P2pPeerReq>) -> Json<Value> {
+    match st.p2p_mesh.add_peer(&req.peer) {
+        Ok(addr) => {
+            let mut out = st.p2p_mesh.status_json(true);
+            out["ok"] = json!(true);
+            out["added_peer"] = json!(addr);
+            Json(out)
+        }
+        Err(e) => Json(json!({"ok": false, "detail": e})),
+    }
+}
+
+async fn api_p2p_stop(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(st.p2p_mesh.stop())
+}
+
+async fn api_updater_status(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let auto = st.config.lock().unwrap().auto_update_check_enabled;
+    Json(st.updater.status_json(AETHER_VERSION, auto))
+}
+
+async fn api_updater_check(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let res = check_latest_release(&st.http, AETHER_VERSION, Some(DEFAULT_RELEASE_API_URL), false).await;
+    if res["ok"].as_bool() == Some(true) {
+        let mut g = st.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.last_checked_at = res["last_checked_at"].as_str().map(str::to_string);
+        g.update_available = res["update_available"].as_bool().unwrap_or(false);
+        g.latest_version = res["latest_version"].as_str().unwrap_or("").to_string();
+        g.release_url = res["release_url"].as_str().unwrap_or("").to_string();
+        g.exe_download_url = res["exe_download_url"].as_str().unwrap_or("").to_string();
+        g.exe_size_bytes = res["exe_size_bytes"].as_u64().unwrap_or(0);
+        g.sha256_url = res["sha256_url"].as_str().unwrap_or("").to_string();
+        g.notes_preview = res["notes_preview"].as_str().unwrap_or("").to_string();
+        g.detail = res["detail"].as_str().unwrap_or("").to_string();
+    } else if let Some(d) = res["detail"].as_str() {
+        let mut g = st.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.detail = d.to_string();
+    }
+    Json(res)
+}
+
+#[derive(Deserialize, Default)]
+struct UpdaterStageReq {
+    exe_url: Option<String>,
+    sha256_url: Option<String>,
+}
+
+async fn api_updater_stage(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<UpdaterStageReq>>,
+) -> impl IntoResponse {
+    if !st.rate_limiter.allow("updater_stage") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "detail": "Updater stage requests are rate limited."})),
+        )
+            .into_response();
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let (def_exe, def_sha) = {
+        let g = st.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.exe_download_url.clone(), g.sha256_url.clone())
+    };
+    let exe_url = req.exe_url.unwrap_or(def_exe);
+    let sha_url = req.sha256_url.unwrap_or(def_sha);
+    if exe_url.trim().is_empty() || sha_url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "detail": "Run Check Updates first (no exe_download_url / sha256_url found)."})),
+        )
+            .into_response();
+    }
+    let res = stage_verified_update(&st.http, &exe_url, &sha_url, &default_updates_dir(), false).await;
+    if res["ok"].as_bool() == Some(true) {
+        let mut g = st.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.staged_ready = true;
+        g.staged_exe_path = res["staged_exe_path"].as_str().unwrap_or("").to_string();
+        g.staged_sha256 = res["staged_sha256"].as_str().unwrap_or("").to_string();
+        g.apply_cmd_path = res["apply_cmd_path"].as_str().unwrap_or("").to_string();
+        g.detail = res["detail"].as_str().unwrap_or("").to_string();
+    }
+    Json(res).into_response()
 }
 
 // === LAUNCHER, PING & CUSTOM INSTALLER ===
@@ -2606,6 +2946,19 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/hosas/bind-ptt", post(api_hosas_bind_ptt))
         .route("/api/overlay/status", get(api_overlay_status))
         .route("/api/overlay/toggle", post(api_overlay_toggle))
+        .route("/api/desktop/tray", get(api_desktop_tray_get).post(api_desktop_tray_post))
+        .route("/api/audio/status", get(api_audio_status))
+        .route("/api/audio/duck", post(api_audio_duck))
+        .route("/api/audio/mic/probe", post(api_audio_mic_probe))
+        .route("/api/vision/monitors", get(api_vision_monitors))
+        .route("/api/vision/scan", post(api_vision_scan))
+        .route("/api/p2p/status", get(api_p2p_status))
+        .route("/api/p2p/start", post(api_p2p_start))
+        .route("/api/p2p/add-peer", post(api_p2p_add_peer))
+        .route("/api/p2p/stop", post(api_p2p_stop))
+        .route("/api/updater/status", get(api_updater_status))
+        .route("/api/updater/check", post(api_updater_check))
+        .route("/api/updater/stage", post(api_updater_stage))
         .route("/api/launcher/preflight", get(api_launcher_preflight))
         .route("/api/launcher/ping-llm", post(api_launcher_ping_llm))
         .route("/api/launcher/browse-folder", post(api_browse_folder))
@@ -2765,6 +3118,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                             (sim.ship.clone(), sim.allies.clone())
                         };
                         fleet.extend(st_loop.lobby.live_peer_allies());
+                        fleet.extend(st_loop.p2p_mesh.live_peer_allies());
 
                         let mut events: Vec<Value> = Vec::new();
                         if tick_count % 17 == 0 {
@@ -3137,7 +3491,7 @@ fn main() {
     }
 
     #[cfg(windows)]
-    crate::desktop::run_native_desktop(port, event_loop);
+    crate::desktop::run_native_desktop(port, event_loop, Arc::clone(&state.desktop_ui));
 }
 
 #[cfg(test)]
@@ -3476,6 +3830,10 @@ mod tests {
             overlay_visible: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             desktop_proxy: Mutex::new(None),
+            desktop_ui: DesktopUiState::new(false),
+            audio_ducker: AudioDucker::new(),
+            p2p_mesh: P2pSquadMesh::new(),
+            updater: Arc::new(UpdaterState::default()),
             bound_port: AtomicU16::new(port),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -4757,6 +5115,10 @@ mod tests {
             overlay_visible: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             desktop_proxy: Mutex::new(None),
+            desktop_ui: DesktopUiState::new(false),
+            audio_ducker: AudioDucker::new(),
+            p2p_mesh: P2pSquadMesh::new(),
+            updater: Arc::new(UpdaterState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -4891,6 +5253,10 @@ mod tests {
             overlay_visible: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             desktop_proxy: Mutex::new(None),
+            desktop_ui: DesktopUiState::new(false),
+            audio_ducker: AudioDucker::new(),
+            p2p_mesh: P2pSquadMesh::new(),
+            updater: Arc::new(UpdaterState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5054,6 +5420,10 @@ mod tests {
             overlay_visible: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             desktop_proxy: Mutex::new(None),
+            desktop_ui: DesktopUiState::new(false),
+            audio_ducker: AudioDucker::new(),
+            p2p_mesh: P2pSquadMesh::new(),
+            updater: Arc::new(UpdaterState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5165,6 +5535,10 @@ mod tests {
             overlay_visible: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             desktop_proxy: Mutex::new(None),
+            desktop_ui: DesktopUiState::new(false),
+            audio_ducker: AudioDucker::new(),
+            p2p_mesh: P2pSquadMesh::new(),
+            updater: Arc::new(UpdaterState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5290,6 +5664,10 @@ mod tests {
             overlay_visible: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             desktop_proxy: Mutex::new(None),
+            desktop_ui: DesktopUiState::new(false),
+            audio_ducker: AudioDucker::new(),
+            p2p_mesh: P2pSquadMesh::new(),
+            updater: Arc::new(UpdaterState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5341,6 +5719,10 @@ mod tests {
             overlay_visible: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             desktop_proxy: Mutex::new(None),
+            desktop_ui: DesktopUiState::new(false),
+            audio_ducker: AudioDucker::new(),
+            p2p_mesh: P2pSquadMesh::new(),
+            updater: Arc::new(UpdaterState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5438,5 +5820,416 @@ mod tests {
             "5,088 aUEC on Nov 28 2026"
         );
         assert_eq!(sanitize_for_speech_and_display("43.4\u{202f}Gm"), "43.4 Gm");
+    }
+
+    #[test]
+    fn test_v010_tray_and_overlay_state_transitions() {
+        let st = DesktopUiState::new(true);
+        assert!(st.main_visible.load(Ordering::Relaxed));
+        assert!(st.minimize_to_tray.load(Ordering::Relaxed));
+
+        st.apply_state_command(&DesktopCommand::HideToTray);
+        assert!(!st.main_visible.load(Ordering::Relaxed));
+        st.apply_state_command(&DesktopCommand::ToggleMainWindow);
+        assert!(st.main_visible.load(Ordering::Relaxed));
+        st.apply_state_command(&DesktopCommand::SetOverlayVisible(true));
+        assert!(st.overlay_visible.load(Ordering::Relaxed));
+        st.apply_state_command(&DesktopCommand::SetMinimizeToTray(false));
+        assert!(!st.minimize_to_tray.load(Ordering::Relaxed));
+        st.apply_state_command(&DesktopCommand::Quit);
+        assert!(st.quit_requested.load(Ordering::Relaxed));
+        assert!(!st.tray_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_v010_audio_wasapi_ducker_and_wav_vad() {
+        use crate::voice::audio_engine::{analyze_pcm_vad, encode_pcm16_wav, AudioDucker};
+
+        // 1. Deterministic VAD + WAV encoding
+        let silence = vec![0.0f32; 1600];
+        let sil_vad = analyze_pcm_vad(&silence, 16_000);
+        assert!(!sil_vad.speech_detected);
+        assert!(sil_vad.rms_db < -80.0);
+
+        let speech: Vec<f32> = (0..1600)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 300.0 * (i as f32 / 16_000.0)).sin())
+            .collect();
+        let sp_vad = analyze_pcm_vad(&speech, 16_000);
+        assert!(sp_vad.speech_detected, "300Hz speech-band tone should trigger VAD: {sp_vad:?}");
+        let wav = encode_pcm16_wav(&speech, 16_000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 1600 * 2);
+
+        // 2. Live host WASAPI session & capture enumeration + clean duck/restore round-trip
+        let ducker = AudioDucker::new();
+        let targets = vec!["NonExistentTestProcess.exe".to_string()];
+        let snap = ducker.status_json(&targets);
+        assert_eq!(snap["wasapi_supported"], cfg!(windows));
+        let duck_res = ducker.duck_targets(&targets, 40);
+        assert_eq!(duck_res["ok"], true);
+        assert!(ducker.is_active());
+        let rst = ducker.restore();
+        assert_eq!(rst["ok"], true);
+        assert!(!ducker.is_active());
+    }
+
+    #[test]
+    fn test_v010_vision_parsers_negative_guard_and_live_dxgi_ocr() {
+        use crate::telemetry::vision::{
+            capture_dxgi_frame, list_monitors, ocr_bgra_frame, parse_mining_scanner_ocr,
+            parse_tdd_terminal_ocr,
+        };
+
+        // 1. Mining rock HUD OCR parsing -> tactical verdict
+        let rock_ocr = "PROSPECTOR SCAN\nMASS: 7200 t\nRESISTANCE: 32%\nINSTABILITY: 8.2\nQUANTANIUM 44.5%\nINERT MATERIAL 55.5%";
+        let parsed = parse_mining_scanner_ocr(rock_ocr, "Prospector");
+        assert_eq!(parsed["matched"], true);
+        assert_eq!(parsed["analysis"]["volatile_15m"], true);
+        assert_eq!(parsed["analysis"]["ore_name"], "Quantanium");
+
+        // 2. TDD commodity terminal OCR parsing
+        let tdd_ocr = "ARC-L4 ADMIN OFFICE\nMedical Supplies SELL 5,500 aUEC 120 SCU\nBeryl BUY 4,200 aUEC 300 SCU";
+        let tdd = parse_tdd_terminal_ocr(tdd_ocr);
+        assert_eq!(tdd["matched"], true);
+        assert_eq!(tdd["location"], "ARC-L4");
+        assert_eq!(tdd["row_count"], 2);
+
+        // 3. Negative path: non-game desktop text never fabricates mining/TDD hits
+        assert_eq!(parse_mining_scanner_ocr("File Edit View Help README.md", "Prospector")["matched"], false);
+        assert_eq!(parse_tdd_terminal_ocr("Welcome to Windows Desktop")["matched"], false);
+
+        // 4. Live DXGI multi-monitor enumeration + unconditional Windows WinRT offline OCR pixel test
+        #[cfg(windows)]
+        {
+            let mons = list_monitors();
+            assert!(!mons.is_empty(), "Expected >= 1 live DXGI monitor on Windows host");
+            let idx = mons.iter().find(|m| m.primary).map(|m| m.index).unwrap_or(0);
+            if let Ok(frame) = capture_dxgi_frame(idx) {
+                assert!(frame.width >= 640 && frame.height >= 480);
+                let ocr_res = ocr_bgra_frame(&frame.bgra, frame.width, frame.height);
+                assert!(ocr_res.is_ok(), "Offline WinRT OCR failed on live DXGI frame: {ocr_res:?}");
+            }
+
+            // Unconditional real Windows.Media.Ocr.OcrEngine proof using crisp 640x140 BGRA glyphs ("MASS 7200")
+            let glyph = |ch: char| -> [&'static str; 7] {
+                match ch {
+                    'M' => ["10001", "11011", "10101", "10001", "10001", "10001", "10001"],
+                    'A' => ["00100", "01010", "10001", "11111", "10001", "10001", "10001"],
+                    'S' => ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+                    '7' => ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+                    '2' => ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+                    '0' => ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+                    _ => ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+                }
+            };
+            let (w, h, scale) = (640usize, 140usize, 6usize);
+            let mut bgra = vec![255u8; w * h * 4];
+            let label = "MASS 7200";
+            let start_x = 120usize;
+            let start_y = 48usize;
+            for (ci, ch) in label.chars().enumerate() {
+                let rows = glyph(ch);
+                for (ry, row) in rows.iter().enumerate() {
+                    for (rx, bit) in row.bytes().enumerate() {
+                        if bit == b'1' {
+                            for sy in 0..scale {
+                                for sx in 0..scale {
+                                    let px = start_x + ci * 44 + rx * scale + sx;
+                                    let py = start_y + ry * scale + sy;
+                                    if px < w && py < h {
+                                        let off = (py * w + px) * 4;
+                                        bgra[off] = 0;
+                                        bgra[off + 1] = 0;
+                                        bgra[off + 2] = 0;
+                                        bgra[off + 3] = 255;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (ocr_txt, _lines, _ocr_ms) = ocr_bgra_frame(&bgra, w as u32, h as u32)
+                .expect("Windows WinRT OcrEngine must decode synthetic BGRA bitmap");
+            let up = ocr_txt.to_ascii_uppercase();
+            assert!(
+                up.contains("MASS") || up.contains("7200"),
+                "Expected WinRT OCR to read 'MASS' or '7200' from BGRA pixels, got: {ocr_txt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_v010_p2p_udp_mesh_encrypted_exchange_and_tamper_replay_guard() {
+        use crate::network::lobby::encrypt_state_packet;
+        use crate::network::p2p_mesh::{
+            build_stun_binding_request, decode_p2p_invite, encode_p2p_invite,
+            parse_stun_binding_response, process_incoming_udp_datagram, P2pSquadMesh,
+        };
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // 1. Invite & RFC 5389 STUN codec tests
+        let addr: SocketAddr = "203.0.113.42:49152".parse().unwrap();
+        let token = encode_p2p_invite("ABCD-EF23-4567", addr);
+        let decoded = decode_p2p_invite(&token).expect("valid P2P token");
+        assert_eq!(decoded.invite_code, "ABCD-EF23-4567");
+        assert_eq!(decoded.endpoint, addr);
+
+        let tx_id = [7u8; 12];
+        let req = build_stun_binding_request(tx_id);
+        assert_eq!(req.len(), 20);
+        // Synthesize STUN Binding Success Response with XOR-MAPPED-ADDRESS for 203.0.113.42:49152
+        let mut stun_resp = Vec::new();
+        stun_resp.extend_from_slice(&0x0101u16.to_be_bytes());
+        stun_resp.extend_from_slice(&12u16.to_be_bytes());
+        stun_resp.extend_from_slice(&0x2112_A442u32.to_be_bytes());
+        stun_resp.extend_from_slice(&tx_id);
+        stun_resp.extend_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+        stun_resp.extend_from_slice(&8u16.to_be_bytes());
+        stun_resp.push(0);
+        stun_resp.push(0x01); // IPv4
+        stun_resp.extend_from_slice(&(49152u16 ^ 0x2112u16).to_be_bytes());
+        let ip_u32 = u32::from(Ipv4Addr::new(203, 0, 113, 42)) ^ 0x2112_A442u32;
+        stun_resp.extend_from_slice(&ip_u32.to_be_bytes());
+        let parsed_stun = parse_stun_binding_response(&stun_resp, &tx_id).expect("STUN XOR parse");
+        assert_eq!(parsed_stun, addr);
+
+        // 2. Real 2-node UDP mesh encrypted exchange + tamper + replay rejection
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let m1 = P2pSquadMesh::new();
+            let m2 = P2pSquadMesh::new();
+            let st1 = P2pSquadMesh::start_mesh(
+                Arc::clone(&m1),
+                Some("ZXCV-BN23-4567"),
+                Some("127.0.0.1"),
+                Some(0),
+                "WING-1",
+                false,
+                None,
+                |pid, cs| SquadStatePacket {
+                    peer_id: pid.into(),
+                    callsign: cs.into(),
+                    pilot_name: "Wing1".into(),
+                    ship_name: "Gladius".into(),
+                    ship_class: "Fighter".into(),
+                    squad: "Alpha".into(),
+                    role: "ESCORT".into(),
+                    planet: "Crusader".into(),
+                    zone: "Yela".into(),
+                    orbit_angle_rad: 0.4,
+                    orbit_radius: 2.5,
+                    shields_pct: 94.0,
+                    hull_pct: 100.0,
+                    fuel_pct: 82.0,
+                    ammo_pct: 100.0,
+                    health_pct: 100.0,
+                    oxygen_pct: 100.0,
+                    master_mode: "SCM".into(),
+                    status: "PATROL".into(),
+                    under_fire: false,
+                    radar_locked: false,
+                    incoming_missile: false,
+                    incapacitated: false,
+                    shard_id: "pub_test".into(),
+                    kos_alert_handle: String::new(),
+                    timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
+                },
+            )
+            .await;
+            let addr1 = st1["local_addr"].as_str().unwrap().to_string();
+
+            let st2 = P2pSquadMesh::start_mesh(
+                Arc::clone(&m2),
+                Some("ZXCV-BN23-4567"),
+                Some("127.0.0.1"),
+                Some(0),
+                "WING-2",
+                false,
+                Some(&addr1),
+                |pid, cs| SquadStatePacket {
+                    peer_id: pid.into(),
+                    callsign: cs.into(),
+                    pilot_name: "Wing2".into(),
+                    ship_name: "Cutlass Black".into(),
+                    ship_class: "Medium Fighter".into(),
+                    squad: "Alpha".into(),
+                    role: "CAPTAIN".into(),
+                    planet: "Crusader".into(),
+                    zone: "Orison".into(),
+                    orbit_angle_rad: 1.2,
+                    orbit_radius: 2.7,
+                    shields_pct: 88.0,
+                    hull_pct: 99.0,
+                    fuel_pct: 70.0,
+                    ammo_pct: 100.0,
+                    health_pct: 100.0,
+                    oxygen_pct: 100.0,
+                    master_mode: "SCM".into(),
+                    status: "PATROL".into(),
+                    under_fire: false,
+                    radar_locked: false,
+                    incoming_missile: false,
+                    incapacitated: false,
+                    shard_id: "pub_test".into(),
+                    kos_alert_handle: String::new(),
+                    timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
+                },
+            )
+            .await;
+            let addr2 = st2["local_addr"].as_str().unwrap().to_string();
+            m1.add_peer(&addr2).unwrap();
+
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let allies1 = m1.live_peer_allies();
+            assert!(!allies1.is_empty(), "m1 must receive m2 encrypted UDP packet");
+            assert_eq!(allies1[0].ship_name, "Cutlass Black");
+
+            // Negative checks: replay nonce + wrong-key tamper rejection
+            let pkt = SquadStatePacket {
+                peer_id: "rogue999".into(),
+                callsign: "ROGUE".into(),
+                pilot_name: "Rogue".into(),
+                ship_name: "Gladius".into(),
+                ship_class: "Fighter".into(),
+                squad: "Alpha".into(),
+                role: "PILOT".into(),
+                planet: "Hurston".into(),
+                zone: "Lorville".into(),
+                orbit_angle_rad: 0.1,
+                orbit_radius: 2.2,
+                shields_pct: 100.0,
+                hull_pct: 100.0,
+                fuel_pct: 100.0,
+                ammo_pct: 100.0,
+                health_pct: 100.0,
+                oxygen_pct: 100.0,
+                master_mode: "SCM".into(),
+                status: "PATROL".into(),
+                under_fire: false,
+                radar_locked: false,
+                incoming_missile: false,
+                incapacitated: false,
+                shard_id: String::new(),
+                kos_alert_handle: String::new(),
+                timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
+            };
+            let good_wire = serde_json::to_vec(&encrypt_state_packet(&pkt, "ZXCV-BN23-4567").unwrap()).unwrap();
+            let src_sa = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000));
+            assert!(process_incoming_udp_datagram(&m1, src_sa, &good_wire).is_ok());
+            assert!(process_incoming_udp_datagram(&m1, src_sa, &good_wire).is_err(), "Replay nonce must be rejected");
+
+            let bad_wire = serde_json::to_vec(&encrypt_state_packet(&pkt, "WRONG-KEY-9999").unwrap()).unwrap();
+            assert!(process_incoming_udp_datagram(&m1, src_sa, &bad_wire).is_err(), "Wrong key AEAD must fail");
+
+            m1.stop();
+            m2.stop();
+        });
+    }
+
+    #[test]
+    fn test_v010_updater_semver_verified_stage_and_sha256_tamper_rejection() {
+        use crate::updater::{check_latest_release, is_allowed_update_url, is_newer_version, stage_verified_update};
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(is_newer_version("0.10.0", "v0.10.1"));
+        assert!(!is_newer_version("0.10.0", "0.10.0"));
+        assert!(!is_newer_version("0.10.0", "0.9.5"));
+        assert!(is_allowed_update_url("https://github.com/KennyG1990/aether-sc-companion/releases/latest", false));
+        assert!(!is_allowed_update_url("http://evil.example.com/AETHER.exe", false));
+        assert!(!is_allowed_update_url("http://127.0.0.1:8080/AETHER.exe", false));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let good_payload = b"MZ-MOCK-AETHER-BINARY-0101".to_vec();
+            let bad_payload = b"MZ-TAMPERED-BINARY-XXXXX".to_vec();
+            let mut h = Sha256::new();
+            h.update(&good_payload);
+            let good_sha = format!("{:x}", h.finalize());
+            let sha_body = format!("{good_sha}  AETHER.exe\n");
+
+            let feed_json = serde_json::json!({
+                "tag_name": "v0.10.1",
+                "html_url": format!("http://127.0.0.1:{port}/release"),
+                "body": "Mock release notes",
+                "assets": [
+                    {"name": "AETHER.exe", "size": good_payload.len(), "browser_download_url": format!("http://127.0.0.1:{port}/good.exe")},
+                    {"name": "AETHER.exe.sha256", "size": sha_body.len(), "browser_download_url": format!("http://127.0.0.1:{port}/good.sha256")}
+                ]
+            })
+            .to_string();
+
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let feed = feed_json.clone();
+                    let sbody = sha_body.clone();
+                    let gp = good_payload.clone();
+                    let bp = bad_payload.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_str.split_whitespace().nth(1).unwrap_or("/");
+                        let (ctype, body): (&str, Vec<u8>) = match path {
+                            "/latest" => ("application/json", feed.into_bytes()),
+                            "/good.sha256" => ("text/plain", sbody.into_bytes()),
+                            "/good.exe" => ("application/octet-stream", gp),
+                            "/tampered.exe" => ("application/octet-stream", bp),
+                            _ => ("text/plain", b"not found".to_vec()),
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let feed_url = format!("http://127.0.0.1:{port}/latest");
+            let chk = check_latest_release(&http, "0.10.0", Some(&feed_url), true).await;
+            assert_eq!(chk["ok"], true);
+            assert_eq!(chk["update_available"], true);
+            assert_eq!(chk["latest_version"], "0.10.1");
+
+            let temp_dir = std::env::temp_dir().join(format!("aether_upd_test_{}", uuid::Uuid::new_v4().simple()));
+            let ok_stage = stage_verified_update(
+                &http,
+                chk["exe_download_url"].as_str().unwrap(),
+                chk["sha256_url"].as_str().unwrap(),
+                &temp_dir,
+                true,
+            )
+            .await;
+            assert_eq!(ok_stage["ok"], true);
+            assert_eq!(ok_stage["staged_ready"], true);
+            assert!(std::path::Path::new(ok_stage["staged_exe_path"].as_str().unwrap()).is_file());
+
+            // Negative path: tampered executable MUST fail checksum and delete staged file immediately
+            let tampered_dir = temp_dir.join("tamper");
+            let bad_stage = stage_verified_update(
+                &http,
+                &format!("http://127.0.0.1:{port}/tampered.exe"),
+                chk["sha256_url"].as_str().unwrap(),
+                &tampered_dir,
+                true,
+            )
+            .await;
+            assert_eq!(bad_stage["ok"], false);
+            assert_eq!(bad_stage["staged_ready"], false);
+            assert!(!tampered_dir.join("AETHER.staged.exe").exists(), "Tampered binary must be deleted!");
+
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            srv.abort();
+        });
     }
 }

@@ -164,6 +164,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [asopClaims, setAsopClaims] = useState<any[]>([]);
   const [radioLine, setRadioLine] = useState<string>("");
   const [macroNotice, setMacroNotice] = useState<string>("");
+  const [p2pState, setP2pState] = useState<any>(null);
+  const [p2pInviteInput, setP2pInviteInput] = useState<string>("");
+  const [p2pPeerInput, setP2pPeerInput] = useState<string>("");
+  const [p2pNotice, setP2pNotice] = useState<string | null>(null);
+  const [micProbe, setMicProbe] = useState<any>(null);
+  const [visionMonitors, setVisionMonitors] = useState<any[]>([]);
+  const [visionResult, setVisionResult] = useState<any>(null);
+  const [visionBusy, setVisionBusy] = useState<boolean>(false);
+  const [updaterState, setUpdaterState] = useState<any>(null);
+  const [updaterBusy, setUpdaterBusy] = useState<boolean>(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -372,6 +382,26 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     if (tab === "systems") {
       loadLobby();
       loadClock();
+      fetch("/api/p2p/status?reveal=true")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d) setP2pState(d);
+        })
+        .catch(() => undefined);
+    }
+    if (tab === "config") {
+      fetch("/api/updater/status")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d) setUpdaterState(d);
+        })
+        .catch(() => undefined);
+      fetch("/api/vision/monitors")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d?.monitors) setVisionMonitors(d.monitors);
+        })
+        .catch(() => undefined);
     }
     if (tab === "tactical") {
       void runRouteCalc(false);
@@ -927,6 +957,119 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
               )}
               {lobbyNotice && <div style={{ fontSize: 11, color: "#6ee7b7", marginTop: 8 }}>{lobbyNotice}</div>}
+            </div>
+
+            <div className="card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <div className="card-title" style={{ marginBottom: 0 }}>Direct UDP P2P Encrypted Squad Mesh &amp; WASAPI Mic</div>
+                <span style={{ fontSize: 10, fontWeight: 700, color: p2pState?.active ? "#6ee7b7" : "#94a3b8" }}>
+                  {p2pState?.active ? `MESH LIVE (${p2pState?.peer_count || 0} PEERS)` : "UDP STANDBY"}
+                </span>
+              </div>
+              {p2pState?.active ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, padding: "6px 8px", borderRadius: 6, background: "rgba(4,24,28,0.7)", border: "1px solid rgba(94,234,212,0.25)" }}>
+                    <code style={{ fontSize: 10.5, color: "#5eead4", wordBreak: "break-all" }}>
+                      {p2pState.p2p_invite_token || p2pState.local_addr}
+                    </code>
+                    <button
+                      className="btn active"
+                      onClick={() => {
+                        const tok = p2pState.p2p_invite_token || p2pState.local_addr;
+                        navigator.clipboard?.writeText(tok);
+                        setP2pNotice("Copied P2P UDP token!");
+                      }}
+                    >
+                      <Copy size={11} /> Copy
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 10, color: "var(--teal-dim)" }}>
+                    UDP: <code>{p2pState.local_addr}</code> · Tx: {p2pState.packets_sent} · Rx: {p2pState.packets_received} · Reject: {(p2pState.auth_rejections || 0) + (p2pState.replay_rejections || 0)}
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="text-input"
+                      value={p2pPeerInput}
+                      onChange={(e) => setP2pPeerInput(e.target.value)}
+                      placeholder="Add peer IP:Port or AETHER-P2P:..."
+                    />
+                    <button
+                      className="btn"
+                      onClick={async () => {
+                        const res = await fetch("/api/p2p/add-peer", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ peer: p2pPeerInput }),
+                        });
+                        const d = await res.json();
+                        setP2pState(d.ok ? d : p2pState);
+                        setP2pNotice(d.ok ? `Added UDP peer ${d.added_peer}` : (d.detail || "Failed to add peer"));
+                      }}
+                    >
+                      ADD PEER
+                    </button>
+                    <button
+                      className="btn danger"
+                      onClick={async () => {
+                        await fetch("/api/p2p/stop", { method: "POST" });
+                        setP2pState({ active: false });
+                        setP2pNotice("Stopped direct P2P UDP socket.");
+                      }}
+                    >
+                      STOP
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 8 }}>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="text-input"
+                      value={p2pInviteInput}
+                      onChange={(e) => setP2pInviteInput(e.target.value)}
+                      placeholder="Optional: paste AETHER-P2P:... token to join peer"
+                    />
+                    <button
+                      className="btn active"
+                      onClick={async () => {
+                        const res = await fetch("/api/p2p/start", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ invite_or_token: p2pInviteInput || undefined }),
+                        });
+                        const d = await res.json();
+                        if (d.ok) setP2pState(d);
+                        setP2pNotice(d.ok ? `P2P UDP active on ${d.local_addr}` : (d.detail || "P2P failed"));
+                      }}
+                    >
+                      {p2pInviteInput.trim() ? "JOIN P2P" : "START P2P"}
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                <button
+                  className="btn"
+                  onClick={async () => {
+                    const res = await fetch("/api/audio/mic/probe", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ duration_ms: 250 }),
+                    });
+                    setMicProbe(await res.json());
+                  }}
+                >
+                  PROBE NATIVE WASAPI MIC (250ms)
+                </button>
+                {micProbe && (
+                  <span style={{ fontSize: 10.5, color: micProbe.ok ? "#6ee7b7" : "#fbbf24" }}>
+                    {micProbe.ok
+                      ? `${micProbe.sample_rate}Hz · ${micProbe.rms_db} dBFS · Speech: ${micProbe.speech_detected ? "YES" : "QUIET"}`
+                      : micProbe.detail}
+                  </span>
+                )}
+              </div>
+              {p2pNotice && <div style={{ fontSize: 10.5, color: "#6ee7b7", marginTop: 6 }}>{p2pNotice}</div>}
             </div>
 
             <div className="card">
@@ -1900,6 +2043,111 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <div style={{ fontSize: 11, color: "#6ee7b7", marginTop: 6, lineHeight: 1.4 }}>{spotifyNotice}</div>
               )}
             </div>
+
+            <div className="card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <div className="card-title" style={{ marginBottom: 0 }}>
+                  5. System Tray, Audio DSP, Vision &amp; Verified Updater
+                </div>
+                <span style={{ fontSize: 10, color: "#5eead4", fontFamily: "Consolas, monospace" }}>
+                  v0.10.0
+                </span>
+              </div>
+
+              <div className="toggle-grid" style={{ marginBottom: 8 }}>
+                <button
+                  className={`btn ${config?.minimize_to_tray ? "active" : ""}`}
+                  onClick={() => onSaveConfig({ minimize_to_tray: !config?.minimize_to_tray })}
+                >
+                  MINIMIZE TO TRAY: {config?.minimize_to_tray ? "ON" : "OFF"}
+                </button>
+                <button
+                  className={`btn ${(config?.auto_duck_enabled ?? true) ? "active" : ""}`}
+                  onClick={() => onSaveConfig({ auto_duck_enabled: !(config?.auto_duck_enabled ?? true) })}
+                >
+                  WASAPI DUCK ({config?.auto_duck_level_pct ?? 40}%): {(config?.auto_duck_enabled ?? true) ? "ON" : "OFF"}
+                </button>
+                <button
+                  className={`btn ${config?.radio_dsp_enabled ? "active" : ""}`}
+                  onClick={() => onSaveConfig({ radio_dsp_enabled: !config?.radio_dsp_enabled })}
+                >
+                  RADIO INTERCOM DSP: {config?.radio_dsp_enabled ? "ON" : "OFF"}
+                </button>
+                <button
+                  className={`btn ${config?.vision_enabled ? "active" : ""}`}
+                  onClick={async () => {
+                    const next = !config?.vision_enabled;
+                    await onSaveConfig({ vision_enabled: next });
+                    if (next && visionMonitors.length === 0) {
+                      const r = await fetch("/api/vision/monitors");
+                      if (r.ok) {
+                        const d = await r.json();
+                        setVisionMonitors(d.monitors || []);
+                      }
+                    }
+                  }}
+                >
+                  DXGI GPU VISION: {config?.vision_enabled ? "ON" : "OFF"}
+                </button>
+              </div>
+
+              {visionMonitors.length > 0 && (
+                <div className="field-group" style={{ marginBottom: 8 }}>
+                  <label>Vision Capture Display</label>
+                  <select
+                    className="select-input"
+                    value={config?.vision_monitor_index ?? 0}
+                    onChange={(e) => onSaveConfig({ vision_monitor_index: Number(e.target.value) })}
+                  >
+                    {visionMonitors.map((m: any) => (
+                      <option key={m.index} value={m.index}>
+                        Display {m.index}: {m.width}x{m.height} {m.primary ? "(Primary)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <button
+                  className="btn active"
+                  disabled={updaterBusy}
+                  onClick={async () => {
+                    setUpdaterBusy(true);
+                    try {
+                      const r = await fetch("/api/updater/check", { method: "POST" });
+                      setUpdaterState(await r.json());
+                    } finally {
+                      setUpdaterBusy(false);
+                    }
+                  }}
+                >
+                  {updaterBusy ? "CHECKING..." : "CHECK GITHUB UPDATES"}
+                </button>
+                {updaterState?.update_available && (
+                  <button
+                    className="btn amber"
+                    disabled={updaterBusy}
+                    onClick={async () => {
+                      setUpdaterBusy(true);
+                      try {
+                        const r = await fetch("/api/updater/stage", { method: "POST" });
+                        setUpdaterState(await r.json());
+                      } finally {
+                        setUpdaterBusy(false);
+                      }
+                    }}
+                  >
+                    STAGE VERIFIED SHA-256 UPDATE
+                  </button>
+                )}
+              </div>
+              {updaterState?.detail && (
+                <div style={{ fontSize: 10.5, color: updaterState.ok === false ? "#fca5a5" : "#6ee7b7", marginTop: 6 }}>
+                  {updaterState.detail}
+                </div>
+              )}
+            </div>
           </>
         )}
 
@@ -2512,6 +2760,62 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                 ))}
               </div>
+            </div>
+
+            <div className="card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <div className="card-title" style={{ marginBottom: 0 }}>
+                  EAC-Safe GPU Screen Vision (DXGI + Offline WinRT OCR)
+                </div>
+                <span style={{ fontSize: 10, color: "#5eead4" }}>Single-Frame On-Demand</span>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+                <button
+                  className="btn active"
+                  disabled={visionBusy}
+                  onClick={async () => {
+                    setVisionBusy(true);
+                    try {
+                      const r = await fetch("/api/vision/scan", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ mode: "mining", force: true }),
+                      });
+                      setVisionResult(await r.json());
+                    } finally {
+                      setVisionBusy(false);
+                    }
+                  }}
+                >
+                  {visionBusy ? "SCANNING..." : "SCAN MINING ROCK"}
+                </button>
+                <button
+                  className="btn"
+                  disabled={visionBusy}
+                  onClick={async () => {
+                    setVisionBusy(true);
+                    try {
+                      const r = await fetch("/api/vision/scan", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ mode: "terminal", force: true }),
+                      });
+                      setVisionResult(await r.json());
+                    } finally {
+                      setVisionBusy(false);
+                    }
+                  }}
+                >
+                  SCAN TDD TERMINAL
+                </button>
+              </div>
+              {visionResult && (
+                <div style={{ fontSize: 10.5, color: visionResult.ok ? "#6ee7b7" : "#fca5a5", lineHeight: 1.45 }}>
+                  {visionResult.ok
+                    ? `Captured ${visionResult.width}x${visionResult.height} in ${visionResult.capture_ms}ms + OCR ${visionResult.ocr_ms}ms (${visionResult.line_count} lines) — Mining match: ${String(Boolean(visionResult.mining_scan?.matched))}, TDD match: ${String(Boolean(visionResult.terminal_scan?.matched))}`
+                    : visionResult.detail}
+                </div>
+              )}
             </div>
           </>
         )}

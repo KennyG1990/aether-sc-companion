@@ -7,3 +7,4 @@ pub mod sandbox_ops;
 pub mod simulator;
 pub mod tactical;
 pub mod triggers;
+pub mod vision;
