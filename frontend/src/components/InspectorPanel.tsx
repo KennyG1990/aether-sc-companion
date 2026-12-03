@@ -783,7 +783,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
               ))}
               <div style={{ fontSize: 11, color: "#7ea3c4", marginTop: 6 }}>
-                Heart Rate: {ship.vitals.heart_rate_bpm.toFixed(0)} BPM · Seat: {ship.vitals.locomotion}
+                Heart Rate: {Number(ship?.vitals?.heart_rate_bpm ?? 72).toFixed(0)} BPM · Seat: {ship?.vitals?.locomotion || "PILOT_SEAT"}
               </div>
             </div>
 
@@ -1308,7 +1308,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <span>
                     {m.domain.toUpperCase()} · {m.truth_class}
                   </span>
-                  {m.rrf_score !== undefined && <span>RRF {m.rrf_score.toFixed(4)}</span>}
+                  {m.rrf_score !== undefined && <span>RRF {Number(m.rrf_score ?? 0).toFixed(4)}</span>}
                 </div>
                 <div style={{ marginTop: 4, lineHeight: 1.4 }}>{m.content}</div>
                 <div style={{ fontSize: 10, color: "#7ea3c4", marginTop: 4 }}>Source: {m.provenance}</div>
@@ -2494,7 +2494,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <Navigation size={13} color="#5eead4" /> Quantum Route &amp; Pyro/Nyx Jump Planner
                 </div>
                 <span style={{ fontSize: 10, fontWeight: 700, color: "#5eead4" }}>
-                  TANK: {ship.quantum_fuel_pct.toFixed(0)}% QT
+                  TANK: {Number(ship?.quantum_fuel_pct ?? 0).toFixed(0)}% QT
                 </span>
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 110px", gap: 8, marginBottom: 8 }}>

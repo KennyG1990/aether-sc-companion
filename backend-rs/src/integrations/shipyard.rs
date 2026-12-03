@@ -1994,10 +1994,9 @@ pub fn clean_component_query(raw: &str) -> String {
         ("guns", "gun"),
         ("weapons", "weapon"),
     ] {
-        if s.ends_with(plur) {
-            let prefix_len = s.len() - plur.len();
-            if prefix_len == 0 || s.as_bytes()[prefix_len - 1] == b' ' {
-                s = format!("{}{}", &s[..prefix_len], sing);
+        if let Some(prefix) = s.strip_suffix(plur) {
+            if prefix.is_empty() || prefix.ends_with(' ') {
+                s = format!("{prefix}{sing}");
             }
         }
     }
@@ -2071,7 +2070,9 @@ pub fn extract_hull_query(raw: &str) -> String {
     let trimmed = raw.trim();
     if let (Some(open), Some(close)) = (trimmed.rfind('('), trimmed.rfind(')')) {
         if close > open + 2 {
-            return trimmed[open + 1..close].trim().to_string();
+            if let Some(inner) = trimmed.get(open + 1..close) {
+                return inner.trim().to_string();
+            }
         }
     }
     trimmed.to_string()

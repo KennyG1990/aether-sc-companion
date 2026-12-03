@@ -25,6 +25,7 @@ import {
 import { JarvisCore3D } from "./components/JarvisCore3D";
 import type { HologramCommand } from "./components/HoloDeck3D";
 import { LauncherExperience } from "./components/LauncherExperience";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 
 const HoloDeck3D = lazy(() =>
   import("./components/HoloDeck3D").then((m) => ({ default: m.HoloDeck3D }))
@@ -1464,18 +1465,24 @@ export default function App() {
       {/* === STAGE 2: FULL-VIEWPORT FRIENDS HOLOGRAM + MINI FLOATING CORNER ORB === */}
       {stageMode === "hologram" && (
         <>
-          <Suspense fallback={<div className="stage-lazy-fallback" />}>
-            <HoloDeck3D
-              ship={ship}
-              fleet={fleet}
-              selectedAlly={selectedAlly}
-              onSelectAlly={setSelectedAlly}
-              shipName={config?.ship_name}
-              holoCommand={holoCommand}
-              lastDeath={lastDeath}
-              localShard={localShard}
-            />
-          </Suspense>
+          <ErrorBoundary
+            title="3D Holo-Deck"
+            resetKey={stageMode}
+            onReset={() => setStageMode("core")}
+          >
+            <Suspense fallback={<div className="stage-lazy-fallback" />}>
+              <HoloDeck3D
+                ship={ship}
+                fleet={fleet}
+                selectedAlly={selectedAlly}
+                onSelectAlly={setSelectedAlly}
+                shipName={config?.ship_name}
+                holoCommand={holoCommand}
+                lastDeath={lastDeath}
+                localShard={localShard}
+              />
+            </Suspense>
+          </ErrorBoundary>
           {(subtitle || busy) && (
             <div className="subtitle-stage stage-overlay-sub holo-sub">
               {subtitle && (
@@ -1521,25 +1528,31 @@ export default function App() {
       {/* === STAGE 3: SLEEK 3D SHIP VIEWER, COMPONENT UPGRADES & SHOPPING LIST === */}
       {stageMode === "shipyard" && (
         <>
-          <Suspense fallback={<div className="stage-lazy-fallback" />}>
-            <ShipBay3D
-              shipTelemetry={ship}
-              configuredShipName={config?.ship_name}
-              shipyardCommand={shipyardCommand}
-              onAnnounce={(m) => setSubtitleMeta(m)}
-              onPlotRouteOnHolo={(route) => {
-                setStageMode("hologram");
-                holoCmdSeqRef.current += 1;
-                setHoloCommand({
-                  id: holoCmdSeqRef.current,
-                  action: "plot_route",
-                  system: route.system,
-                  target: route.to_node,
-                  route,
-                });
-              }}
-            />
-          </Suspense>
+          <ErrorBoundary
+            title="Ship Builder & Loadout Viewer"
+            resetKey={stageMode}
+            onReset={() => setStageMode("core")}
+          >
+            <Suspense fallback={<div className="stage-lazy-fallback" />}>
+              <ShipBay3D
+                shipTelemetry={ship}
+                configuredShipName={config?.ship_name}
+                shipyardCommand={shipyardCommand}
+                onAnnounce={(m) => setSubtitleMeta(m)}
+                onPlotRouteOnHolo={(route) => {
+                  setStageMode("hologram");
+                  holoCmdSeqRef.current += 1;
+                  setHoloCommand({
+                    id: holoCmdSeqRef.current,
+                    action: "plot_route",
+                    system: route.system,
+                    target: route.to_node,
+                    route,
+                  });
+                }}
+              />
+            </Suspense>
+          </ErrorBoundary>
           {(subtitle || busy) && (
             <div className="subtitle-stage stage-overlay-sub shipyard-sub">
               {subtitle && (
@@ -1747,83 +1760,101 @@ export default function App() {
 
       {/* Dedicated CIG / Star Citizen API Changes & Extracted .proto Window */}
       {apiUpdatesOpen && (
-        <Suspense fallback={null}>
-          <ApiUpdatesModal
-            visible={apiUpdatesOpen}
-            status={apiWatchStatus}
-            config={config}
-            onClose={() => setApiUpdatesOpen(false)}
-            onStatusChange={setApiWatchStatus}
-            onSaveConfig={saveConfig}
-          />
-        </Suspense>
+        <ErrorBoundary
+          title="CIG API Monitor"
+          resetKey={apiUpdatesOpen ? "open" : "closed"}
+          onReset={() => setApiUpdatesOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <ApiUpdatesModal
+              visible={apiUpdatesOpen}
+              status={apiWatchStatus}
+              config={config}
+              onClose={() => setApiUpdatesOpen(false)}
+              onStatusChange={setApiWatchStatus}
+              onSaveConfig={saveConfig}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Hidden Settings & Diagnostics Modal (Systems, RAG, Receipts, Persona, Config) */}
       {settingsOpen && (
-        <Suspense fallback={null}>
-          <SettingsModal
-            visible={settingsOpen}
-            activeTab={settingsTab}
-            onTabChange={setSettingsTab}
-            ship={ship}
-            config={config}
-            heartbeat={heartbeat}
-            gameLink={gameLink}
-            currentMood={mood}
-            voices={voices}
-            voicesNote={voicesNote}
-            refreshTick={refreshTick}
-            onClose={() => setSettingsOpen(false)}
-            onStartCalibration={runCalibration}
-            onOpenPersonaInterview={() => setShowPersonaModal(true)}
-            onExecuteAction={executeAction}
-            onTriggerScenario={triggerScenario}
-            onPreviewGameLink={previewGameLink}
-            onSetMood={applyMood}
-            onSaveConfig={saveConfig}
-            onSavePersona={handleSavePersonaDirect}
-            onPingHeartbeat={pingHeartbeat}
-            onRefreshVoices={refreshVoices}
-            onTestVoice={() =>
-              speak(`Hello ${persona.pilot_name}. ${persona.ai_name} vocal synthesizer is online and calibrated.`)
-            }
-            onOpenApiUpdates={() => {
-              setSettingsOpen(false);
-              setApiUpdatesOpen(true);
-            }}
-            onPlotRouteOnHolo={(route: HoloRouteDescriptor) => {
-              setSettingsOpen(false);
-              setStageMode("hologram");
-              holoCmdSeqRef.current += 1;
-              setHoloCommand({
-                id: holoCmdSeqRef.current,
-                action: "plot_route",
-                system: route.system,
-                target: route.to_node,
-                route,
-              });
-            }}
-          />
-        </Suspense>
+        <ErrorBoundary
+          title="Settings & Diagnostics"
+          resetKey={settingsOpen ? "open" : "closed"}
+          onReset={() => setSettingsOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <SettingsModal
+              visible={settingsOpen}
+              activeTab={settingsTab}
+              onTabChange={setSettingsTab}
+              ship={ship}
+              config={config}
+              heartbeat={heartbeat}
+              gameLink={gameLink}
+              currentMood={mood}
+              voices={voices}
+              voicesNote={voicesNote}
+              refreshTick={refreshTick}
+              onClose={() => setSettingsOpen(false)}
+              onStartCalibration={runCalibration}
+              onOpenPersonaInterview={() => setShowPersonaModal(true)}
+              onExecuteAction={executeAction}
+              onTriggerScenario={triggerScenario}
+              onPreviewGameLink={previewGameLink}
+              onSetMood={applyMood}
+              onSaveConfig={saveConfig}
+              onSavePersona={handleSavePersonaDirect}
+              onPingHeartbeat={pingHeartbeat}
+              onRefreshVoices={refreshVoices}
+              onTestVoice={() =>
+                speak(`Hello ${persona.pilot_name}. ${persona.ai_name} vocal synthesizer is online and calibrated.`)
+              }
+              onOpenApiUpdates={() => {
+                setSettingsOpen(false);
+                setApiUpdatesOpen(true);
+              }}
+              onPlotRouteOnHolo={(route: HoloRouteDescriptor) => {
+                setSettingsOpen(false);
+                setStageMode("hologram");
+                holoCmdSeqRef.current += 1;
+                setHoloCommand({
+                  id: holoCmdSeqRef.current,
+                  action: "plot_route",
+                  system: route.system,
+                  target: route.to_node,
+                  route,
+                });
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Person-to-AI Personality Interview Modal (only shown when invoked) */}
       {showPersonaModal && (
-        <Suspense fallback={null}>
-          <CalibrationOverlay
-            visible={showPersonaModal}
-            initialMode="personality"
-            calibrating={calibrating}
-            steps={calSteps}
-            result={calResult}
-            persona={persona}
-            onStartCalibration={runCalibration}
-            onSpeakPrompt={speak}
-            onCompletePersonaInterview={handleCompletePersonaInterview}
-            onDismiss={() => setShowPersonaModal(false)}
-          />
-        </Suspense>
+        <ErrorBoundary
+          title="Personality Calibration"
+          resetKey={showPersonaModal ? "open" : "closed"}
+          onReset={() => setShowPersonaModal(false)}
+        >
+          <Suspense fallback={null}>
+            <CalibrationOverlay
+              visible={showPersonaModal}
+              initialMode="personality"
+              calibrating={calibrating}
+              steps={calSteps}
+              result={calResult}
+              persona={persona}
+              onStartCalibration={runCalibration}
+              onSpeakPrompt={speak}
+              onCompletePersonaInterview={handleCompletePersonaInterview}
+              onDismiss={() => setShowPersonaModal(false)}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </div>
   );

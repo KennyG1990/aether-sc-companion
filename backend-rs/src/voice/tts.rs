@@ -179,8 +179,9 @@ impl VoiceEngine {
             if cat == "cloned" || cat == "generated" {
                 label = format!("★ {label} [{cat}]");
             }
-            if name_counts.get(&dk).copied().unwrap_or(0) > 1 && vid.len() >= 6 {
-                label = format!("{label} · {}", &vid[..6]);
+            if name_counts.get(&dk).copied().unwrap_or(0) > 1 && vid.chars().count() >= 6 {
+                let short_id: String = vid.chars().take(6).collect();
+                label = format!("{label} · {short_id}");
             }
             if let Some(obj) = item.as_object_mut() {
                 obj.insert("display_name".into(), json!(label));
