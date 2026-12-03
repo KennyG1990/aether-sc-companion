@@ -75,6 +75,7 @@ use crate::security::{
     MAX_AUDIO_UPLOAD_BYTES,
 };
 use crate::telemetry::actions::ActionExecutor;
+use crate::telemetry::api_watcher::{proto_payload_from_store, run_api_watch_cycle, ApiWatcherState};
 use crate::telemetry::gamelog::GameLogWatcher;
 use crate::telemetry::grpc_bridge::GrpcBridge;
 use crate::telemetry::hosas::HosasManager;
@@ -133,6 +134,7 @@ struct AppState {
     audio_ducker: Arc<AudioDucker>,
     p2p_mesh: Arc<P2pSquadMesh>,
     updater: Arc<UpdaterState>,
+    api_watcher: Arc<ApiWatcherState>,
     bound_port: AtomicU16,
     api_doc_path: PathBuf,
     spa_dist_dir: PathBuf,
@@ -196,6 +198,7 @@ impl AppState {
             audio_ducker: AudioDucker::new(),
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
+            api_watcher: Arc::new(ApiWatcherState::default()),
             bound_port: AtomicU16::new(port),
             api_doc_path,
             spa_dist_dir,
@@ -392,6 +395,11 @@ async fn api_get_config(State(st): State<Arc<AppState>>) -> Json<Value> {
         obj.insert("tray".into(), st.desktop_ui.status_json());
         obj.insert("p2p".into(), st.p2p_mesh.status_json(false));
         obj.insert("updater".into(), st.updater.status_json(AETHER_VERSION, cfg.auto_update_check_enabled));
+        obj.insert(
+            "api_watcher".into(),
+            st.api_watcher
+                .status_json(&st.store, cfg.api_watch_enabled, cfg.api_watch_interval_minutes),
+        );
         obj.insert("engine".into(), json!("rust-axum"));
     }
     Json(val)
@@ -482,6 +490,10 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             if let Some(n) = obj.get("vision_monitor_index").and_then(Value::as_u64) { cfg.vision_monitor_index = n as u32; }
             if let Some(b) = obj.get("p2p_auto_stun").and_then(Value::as_bool) { cfg.p2p_auto_stun = b; }
             if let Some(b) = obj.get("auto_update_check_enabled").and_then(Value::as_bool) { cfg.auto_update_check_enabled = b; }
+            if let Some(b) = obj.get("api_watch_enabled").and_then(Value::as_bool) { cfg.api_watch_enabled = b; }
+            if let Some(n) = obj.get("api_watch_interval_minutes").and_then(Value::as_u64) {
+                cfg.api_watch_interval_minutes = (n as u32).clamp(5, 1440);
+            }
             st.hosas.set_ptt_binding(cfg.hosas_ptt_device.clone(), cfg.hosas_ptt_button);
             cfg.save_to_disk();
         }
@@ -1019,6 +1031,162 @@ async fn api_updater_stage(
         g.detail = res["detail"].as_str().unwrap_or("Update stage failed.").to_string();
         (StatusCode::BAD_REQUEST, Json(res)).into_response()
     }
+}
+
+// === SPEC-006: LIVE CIG / STAR CITIZEN API WATCHER & DIFF NOTIFIER ===
+
+#[derive(Deserialize, Default)]
+struct CigApiCheckReq {
+    force_rescan: Option<bool>,
+    include_remote: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct CigApiHistoryQuery {
+    limit: Option<usize>,
+    unread_only: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct CigApiAckReq {
+    id: Option<String>,
+}
+
+async fn run_and_broadcast_cig_api_check(
+    st: &Arc<AppState>,
+    force_rescan: bool,
+    include_remote: bool,
+) -> Value {
+    let exe_path = {
+        let cfg = st.config.lock().unwrap();
+        cfg.star_citizen_exe_path.clone()
+    };
+    let res = run_api_watch_cycle(
+        &st.store,
+        &st.api_watcher,
+        &exe_path,
+        force_rescan,
+        include_remote,
+        None,
+        None,
+        false,
+    )
+    .await;
+
+    let (enabled, interval_mins) = {
+        let cfg = st.config.lock().unwrap();
+        (cfg.api_watch_enabled, cfg.api_watch_interval_minutes)
+    };
+    let status = st.api_watcher.status_json(&st.store, enabled, interval_mins);
+    if res["new_changes_count"].as_u64().unwrap_or(0) > 0 {
+        let _ = st.ws_tx.send(
+            json!({
+                "type": "api_changes_detected",
+                "new_changes_count": res["new_changes_count"],
+                "new_events": res["new_events"],
+                "status": status,
+            })
+            .to_string(),
+        );
+    }
+    if res["should_refresh_shipyard"].as_bool() == Some(true) {
+        let st_sync = Arc::clone(st);
+        tokio::spawn(async move {
+            let _ = tokio::join!(
+                st_sync.shipyard.ensure_synced(&st_sync.http, &st_sync.store),
+                st_sync.shipyard.ensure_vehicle_index_synced(&st_sync.http, &st_sync.store)
+            );
+        });
+    }
+    if res["should_refresh_uex"].as_bool() == Some(true) {
+        let st_econ = Arc::clone(st);
+        tokio::spawn(async move {
+            let _ = st_econ.uex.sync_uex_to_store(&st_econ.http, &st_econ.store, true).await;
+        });
+    }
+
+    json!({
+        "ok": res["ok"],
+        "busy": res.get("busy").cloned().unwrap_or(json!(false)),
+        "new_changes_count": res["new_changes_count"],
+        "new_events": res["new_events"],
+        "status": status,
+    })
+}
+
+async fn api_cig_api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let (enabled, interval_mins) = {
+        let cfg = st.config.lock().unwrap();
+        (cfg.api_watch_enabled, cfg.api_watch_interval_minutes)
+    };
+    Json(st.api_watcher.status_json(&st.store, enabled, interval_mins))
+}
+
+async fn api_cig_api_check(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<CigApiCheckReq>>,
+) -> impl IntoResponse {
+    if !st.rate_limiter.allow("cig_api_check") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "detail": "CIG API check requests are rate limited."})),
+        )
+            .into_response();
+    }
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let res = run_and_broadcast_cig_api_check(
+        &st,
+        req.force_rescan.unwrap_or(true),
+        req.include_remote.unwrap_or(true),
+    )
+    .await;
+    (StatusCode::OK, Json(res)).into_response()
+}
+
+async fn api_cig_api_history(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<CigApiHistoryQuery>,
+) -> Json<Value> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let unread_only = q.unread_only.unwrap_or(false);
+    let events = st.store.list_api_change_events(limit, unread_only);
+    let (unread_count, breaking_unread_count) = st.store.count_unread_api_changes();
+    Json(json!({
+        "ok": true,
+        "unread_count": unread_count,
+        "breaking_unread_count": breaking_unread_count,
+        "events": events,
+    }))
+}
+
+async fn api_cig_api_ack(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<CigApiAckReq>>,
+) -> Json<Value> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let acked = st.store.acknowledge_api_changes(req.id.as_deref());
+    let (enabled, interval_mins) = {
+        let cfg = st.config.lock().unwrap();
+        (cfg.api_watch_enabled, cfg.api_watch_interval_minutes)
+    };
+    let status = st.api_watcher.status_json(&st.store, enabled, interval_mins);
+    let _ = st.ws_tx.send(
+        json!({
+            "type": "api_changes_updated",
+            "acknowledged": acked,
+            "status": status,
+        })
+        .to_string(),
+    );
+    Json(json!({
+        "ok": true,
+        "acknowledged": acked,
+        "status": status,
+    }))
+}
+
+async fn api_cig_api_proto(State(st): State<Arc<AppState>>) -> Json<Value> {
+    Json(proto_payload_from_store(&st.store))
 }
 
 // === LAUNCHER, PING & CUSTOM INSTALLER ===
@@ -3078,6 +3246,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/updater/status", get(api_updater_status))
         .route("/api/updater/check", post(api_updater_check))
         .route("/api/updater/stage", post(api_updater_stage))
+        .route("/api/cig-api/status", get(api_cig_api_status))
+        .route("/api/cig-api/check", post(api_cig_api_check))
+        .route("/api/cig-api/history", get(api_cig_api_history))
+        .route("/api/cig-api/ack", post(api_cig_api_ack))
+        .route("/api/cig-api/proto", get(api_cig_api_proto))
         .route("/api/launcher/preflight", get(api_launcher_preflight))
         .route("/api/launcher/ping-llm", post(api_launcher_ping_llm))
         .route("/api/launcher/browse-folder", post(api_browse_folder))
@@ -3196,6 +3369,41 @@ fn spawn_background_loops(st: &Arc<AppState>) {
             loop {
                 interval.tick().await;
                 let _ = st_econ.uex.sync_uex_to_store(&st_econ.http, &st_econ.store, true).await;
+            }
+        });
+    }
+
+    // Periodic CIG / Star Citizen API Drift Watcher (local exe FileDescriptorProto + Game.log + Wiki/UEX schemas)
+    {
+        let st_watch = Arc::clone(st);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let mut last_run: Option<Instant> = None;
+            {
+                let enabled = st_watch.config.lock().unwrap().api_watch_enabled;
+                if enabled {
+                    let _ = run_and_broadcast_cig_api_check(&st_watch, false, true).await;
+                    last_run = Some(Instant::now());
+                }
+            }
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let (enabled, interval_mins) = {
+                    let cfg = st_watch.config.lock().unwrap();
+                    (cfg.api_watch_enabled, cfg.api_watch_interval_minutes.clamp(5, 1440))
+                };
+                if !enabled {
+                    continue;
+                }
+                let due = last_run
+                    .map(|t| t.elapsed() >= Duration::from_secs((interval_mins as u64) * 60))
+                    .unwrap_or(true);
+                if due {
+                    let _ = run_and_broadcast_cig_api_check(&st_watch, false, true).await;
+                    last_run = Some(Instant::now());
+                }
             }
         });
     }
@@ -3953,6 +4161,7 @@ mod tests {
             audio_ducker: AudioDucker::new(),
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
+            api_watcher: Arc::new(ApiWatcherState::default()),
             bound_port: AtomicU16::new(port),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5238,6 +5447,7 @@ mod tests {
             audio_ducker: AudioDucker::new(),
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
+            api_watcher: Arc::new(ApiWatcherState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5376,6 +5586,7 @@ mod tests {
             audio_ducker: AudioDucker::new(),
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
+            api_watcher: Arc::new(ApiWatcherState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5543,6 +5754,7 @@ mod tests {
             audio_ducker: AudioDucker::new(),
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
+            api_watcher: Arc::new(ApiWatcherState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5658,6 +5870,7 @@ mod tests {
             audio_ducker: AudioDucker::new(),
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
+            api_watcher: Arc::new(ApiWatcherState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5787,6 +6000,7 @@ mod tests {
             audio_ducker: AudioDucker::new(),
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
+            api_watcher: Arc::new(ApiWatcherState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5842,6 +6056,7 @@ mod tests {
             audio_ducker: AudioDucker::new(),
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
+            api_watcher: Arc::new(ApiWatcherState::default()),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -6656,5 +6871,95 @@ mod tests {
             assert!(!hicon.is_null(), "Win32 DIBSection orb tray icon must succeed");
             let _ = windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
         }
+    }
+
+    #[test]
+    fn test_spec006_cig_api_watcher_router_status_check_history_ack_and_proto() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let st = test_app_state(port);
+            st.store.upsert_api_snapshot(
+                crate::telemetry::api_watcher::SOURCE_CIG_GRPC_PROTO,
+                "fp_test",
+                "4.10.201.48085 · 1 RPCs",
+                "{}",
+                "syntax = \"proto3\";\nservice GameTelemetryService {}\n",
+            );
+            st.store.record_api_change_event(
+                crate::telemetry::api_watcher::SOURCE_CIG_GRPC_PROTO,
+                "BREAKING",
+                "MODIFIED",
+                "TelemetryStreamResponse.vehicle",
+                "VehicleFrame version bumped",
+                "v1",
+                "v2",
+                false,
+            );
+
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, build_router(st)).await;
+            });
+
+            let c = reqwest::Client::builder().no_proxy().build().unwrap();
+            let status: Value = c
+                .get(format!("http://127.0.0.1:{port}/api/cig-api/status"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(status["unread_count"], 1);
+            assert_eq!(status["breaking_unread_count"], 1);
+
+            let hist: Value = c
+                .get(format!("http://127.0.0.1:{port}/api/cig-api/history?unread_only=true"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(hist["events"].as_array().unwrap().len(), 1);
+
+            let proto: Value = c
+                .get(format!("http://127.0.0.1:{port}/api/cig-api/proto"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(proto["available"], true);
+            assert!(proto["proto_text"].as_str().unwrap().contains("GameTelemetryService"));
+
+            let chk: Value = c
+                .post(format!("http://127.0.0.1:{port}/api/cig-api/check"))
+                .json(&json!({"force_rescan": false, "include_remote": false}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(chk["ok"], true);
+
+            let ack: Value = c
+                .post(format!("http://127.0.0.1:{port}/api/cig-api/ack"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(ack["ok"], true);
+            assert_eq!(ack["acknowledged"], 1);
+            assert_eq!(ack["status"]["unread_count"], 0);
+
+            srv.abort();
+        });
     }
 }

@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod api_watcher;
 pub mod gamelog;
 pub mod grpc_bridge;
 pub mod hosas;

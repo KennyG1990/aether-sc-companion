@@ -60,6 +60,36 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: AETHER SPEC-006 — Live CIG / Star Citizen API Drift Watcher, Embedded Protobuf Extractor & API Updates Window
+Lane: FULL | Status: SPECIFIED -> PARTIAL (64/64 zero-warning Rust tests, 30/30 pytest, Vite <325kB, 17.58 MB static-CRT EXE, 0.162s retail StarCitizen.exe FileDescriptorProto extraction, synthetic v2 diff flow, and 1280x800 Chromium UI VERIFIED; live upstream HTTPS probes to api.star-citizen.wiki/api.uexcorp.space gracefully OFFLINE in sandbox proxy -> PARTIAL) | Checkpoint: 2026-12-03 04:02 America/Toronto
+
+BASELINE:
+- `dev` @ `d5709d2`, `main` frozen @ `e16bb01`; retail `<StarCitizen>\LIVE\Game.log` (`11859` bytes, `FileVersion: 4.10.201.48085`, `Build(13220821)`) & `<StarCitizen>\LIVE\Bin64\StarCitizen.exe` (`175,570,944` bytes) present; `LISTEN_8785=0`, `LISTEN_8786=0`, `backend/data/aether_settings.json` unchanged (`<local-settings-sha256-unchanged>`).
+
+RECONCILE:
+- Verified CIG/RSI has no official public REST API or online API changelog; instead CIG embeds full serialized `google.protobuf.FileDescriptorProto` schemas directly inside local `StarCitizen.exe` (`132` `sc/*.proto` paths including `sc/game/telemetry/v1/api.proto` `GameTelemetryService.TelemetryStream` & `types.proto` messages/enums), paired with `Game.log` build headers, `api.star-citizen.wiki/api/v2`, and `api.uexcorp.space/2.0/game_versions`.
+- `[REPRODUCED]` during initial `:8786` live QA: concurrent `POST /api/cig-api/check` while the `t=4s` startup watcher held `rt.checking == true` called `watcher.status_json(...)` while still holding `watcher.inner.lock()`, causing a same-thread mutex self-deadlock. Fixed with `already_busy` scope release + RAII `CheckingGuard`, optimized `scan_reader_for_cig_protos` to single-pass (`0.162s` over `175.5 MB`), and added `concurrent_watch_cycle_busy_does_not_deadlock`.
+
+IMPLEMENT:
+- Specs: Added `docs/specs/SPEC-006-cig-api-watcher-and-diff-notifier.md` and updated `docs/specs/README.md`.
+- Rust (`backend-rs/`): Added `api_watch_enabled` (`true`) + `api_watch_interval_minutes` (`60`) in `config.rs`; added `api_schema_snapshots` & `api_change_events` tables + CRUD/ack/unread counters in `rag/store.rs`; created `telemetry/api_watcher.rs` (pure-Rust `FileDescriptorProto` wire decoder, single-pass EAC-safe disk scanner with `(size, mtime)` skip cache, `proto3` renderer, `Game.log` build header parser, SSRF-hardened `Policy::none()` remote schema probers, structural `BREAKING`/`MINOR`/`INFO` diff engine, Auto-RAG `api_canon.cig_live_proto` updater, `sanitize_api_token`, and 7 unit tests); wired `/api/cig-api/{status,check,history,ack,proto}`, `ws_tx` `api_changes_detected`/`api_changes_updated`, background Tokio loop, shipyard/UEX refresh hooks, and router integration test in `main.rs`.
+- Frontend (`frontend/`): Added `SPEC-006` types (`types.ts`), created `components/ApiUpdatesModal.tsx` (2x2 Watched Sources cards, Auto-Watch interval selector, `SPEC-005` release check trigger, filterable `API Changes` diff cards + individual/`Mark All Read` ack, `Extracted CIG .proto` viewer + copy), wired `.api-watch-fab` + conditional `.api-update-hud-pill` + WS handlers (`App.tsx`), Settings/API buttons (`SettingsModal.tsx`, `InspectorPanel.tsx`), and CSS styles (`styles.css`).
+
+VALIDATE:
+- `cargo test --offline` (`NO_PROXY=127.0.0.1,localhost`): **`64 passed; 0 failed`** (`1.22s`, `0` compiler warnings), incl. `concurrent_watch_cycle_busy_does_not_deadlock` & `test_spec006_cig_api_watcher_router_status_check_history_ack_and_proto`.
+- `python -m pytest tests` (`backend/`): **`30 passed`**.
+- Frontend `npm run build`: exit `0`, `0` TS errors, `ApiUpdatesModal` chunk `10.10 kB`, largest chunk `324.92 kB`.
+- `.\build-exe.ps1`: **`dist\AETHER.exe` `17.58 MB`**, headless smoke `ok: true`, static-CRT `ALL_CRT_DLL_HITS: []`, `WEBVIEW2_SIDECAR_EXISTS=False`.
+- Live isolated `:8786` QA: `POST /api/cig-api/check` scanned retail `175.5 MB` `StarCitizen.exe` in **`0.162s`** -> extracted `132` `sc/*.proto` paths and `5` game descriptors (`GameTelemetryService.TelemetryStream`, `26` types messages, `4` enums), `Game.log` build `4.10.201.48085 · Build 13220821 (LIVE)`, remote `sc_wiki_api`/`uex_economy_api` handled `OFFLINE` without blocking; synthetic v2 `.exe` diff emitted **`13` unread / `7` breaking** diffs.
+- Chromium `1280x800` (`http://127.0.0.1:8786/`, `BROWSER_HOST_FACTS` verified, `final_step_644.png`): `0` console/page/HTTP `>=400` errors, **`0px` overlap** (`CIG API UPDATE (13) BREAKING` pill + `.api-watch-fab` badge + `.gear-fab` + `.ambient-brand` + `.bottom-dock`), `ApiUpdatesModal` (`API Changes` + `Extracted CIG .proto`) verified, `Mark All Read` cleared pill & badge to `0`.
+- Cleanup verified: `LISTEN_8785=0`, `LISTEN_8786=0`, scratch removed, settings SHA256 unchanged, `<StarCitizen>\LIVE\Game.log` `11859` bytes untouched.
+
+REVIEW, CLOSE & AAR:
+- Triggers: Mid-QA re-entrant `watcher.inner.lock()` deadlock during concurrent boot + check (`[REPRODUCED]`). Fixed cleanly with scope drop, RAII `CheckingGuard`, and concurrency regression test; remote upstream HTTPS stays `PARTIAL` inside sandbox proxy.
+- Privacy gate clean (`STAGED_PRIVACY_HITS=0`); `main` untouched at `e16bb01`. Suggested commit title: `feat(spec-006): live CIG API watcher, embedded StarCitizen.exe FileDescriptorProto diff engine & API Updates window`
+```
+
+```text
 Task: AETHER v0.10.0 — Hardening Pass (Security, Performance, Edge Cases, Callsign Override Bugfix & UI Grid Polish)
 Lane: FULL | Status: SPECIFIED -> PARTIAL (56/56 zero-warning Rust tests, 30/30 pytest, Vite <325kB, 16.92 MB static-CRT EXE, live 2-process QA + 1280x800 WebUI VERIFIED; interactive desktop DXGI/Explorer-tray click, WAN symmetric CGNAT traversal, and live GitHub Release/Issue API calls PARTIAL/BLOCKED in isolated sandbox) | Checkpoint: 2026-12-02 04:47 America/Toronto
 

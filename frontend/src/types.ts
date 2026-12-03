@@ -352,6 +352,70 @@ export interface VisionScanResult {
   detail?: string;
 }
 
+export interface CigApiSourceInfo {
+  source: string;
+  label: string;
+  eac_safe: boolean;
+  status: string;
+  version_label: string;
+  fingerprint: string;
+  updated_at: number;
+  detail: string;
+  meta?: Record<string, any>;
+}
+
+export interface CigApiWatchStatus {
+  watch_enabled: boolean;
+  interval_minutes: number;
+  checking: boolean;
+  last_checked_at: string | null;
+  last_error?: string | null;
+  unread_count: number;
+  breaking_unread_count: number;
+  sources: CigApiSourceInfo[];
+}
+
+export interface CigApiChangeEvent {
+  id: string;
+  source: string;
+  severity: "BREAKING" | "MINOR" | "INFO" | string;
+  change_kind: "ADDED" | "MODIFIED" | "REMOVED" | "BUILD_UPDATE" | "BASELINE" | string;
+  target_path: string;
+  summary: string;
+  old_value: string;
+  new_value: string;
+  detected_at: number;
+  acknowledged: boolean;
+}
+
+export interface CigApiProtoPayload {
+  available: boolean;
+  version_label: string;
+  fingerprint: string;
+  updated_at: number;
+  total_sc_proto_count: number;
+  sc_proto_paths: string[];
+  game_protos: Array<{
+    name: string;
+    package: string;
+    syntax: string;
+    dependencies: string[];
+    services: Array<{
+      name: string;
+      methods: Array<{
+        name: string;
+        input_type: string;
+        output_type: string;
+        client_streaming: boolean;
+        server_streaming: boolean;
+      }>;
+    }>;
+    messages: any[];
+    enums: any[];
+  }>;
+  proto_text: string;
+}
+
 export interface AetherConfigData {
   engine?: string;
   overlay_visible?: boolean;
@@ -393,6 +457,9 @@ export interface AetherConfigData {
   vision_monitor_index?: number;
   p2p_auto_stun?: boolean;
   auto_update_check_enabled?: boolean;
+  api_watch_enabled?: boolean;
+  api_watch_interval_minutes?: number;
+  api_watcher?: CigApiWatchStatus;
   tray?: {
     supported: boolean;
     tray_active: boolean;

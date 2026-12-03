@@ -167,6 +167,30 @@ pub struct TradePlanRecord {
     pub updated_at: f64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApiSnapshotRow {
+    pub source: String,
+    pub fingerprint: String,
+    pub version_label: String,
+    pub snapshot_json: String,
+    pub proto_text: String,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApiChangeEventRow {
+    pub id: String,
+    pub source: String,
+    pub severity: String,
+    pub change_kind: String,
+    pub target_path: String,
+    pub summary: String,
+    pub old_value: String,
+    pub new_value: String,
+    pub detected_at: f64,
+    pub acknowledged: bool,
+}
+
 pub fn normalize_econ_key(s: &str) -> String {
     s.trim()
         .split_whitespace()
@@ -532,6 +556,27 @@ impl MemoryStore {
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS api_schema_snapshots (
+                source TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                version_label TEXT NOT NULL,
+                snapshot_json TEXT NOT NULL,
+                proto_text TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS api_change_events (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                change_kind TEXT NOT NULL,
+                target_path TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                old_value TEXT NOT NULL DEFAULT '',
+                new_value TEXT NOT NULL DEFAULT '',
+                detected_at REAL NOT NULL,
+                acknowledged INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_api_change_ack ON api_change_events(acknowledged, detected_at DESC);
             ",
         )?;
         init_codex_schema_and_seed(&conn)?;
@@ -3216,6 +3261,170 @@ impl MemoryStore {
         conn.execute("DELETE FROM trade_plans WHERE id = ?1", params![plan_id])
             .map(|n| n > 0)
             .unwrap_or(false)
+    }
+
+    pub fn get_api_snapshot(&self, source: &str) -> Option<ApiSnapshotRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT source, fingerprint, version_label, snapshot_json, proto_text, updated_at
+             FROM api_schema_snapshots WHERE source = ?1",
+            params![source],
+            |r| {
+                Ok(ApiSnapshotRow {
+                    source: r.get(0)?,
+                    fingerprint: r.get(1)?,
+                    version_label: r.get(2)?,
+                    snapshot_json: r.get(3)?,
+                    proto_text: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            },
+        )
+        .ok()
+    }
+
+    pub fn list_api_snapshots(&self) -> Vec<ApiSnapshotRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT source, fingerprint, version_label, snapshot_json, proto_text, updated_at
+             FROM api_schema_snapshots ORDER BY source ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(ApiSnapshotRow {
+                source: r.get(0)?,
+                fingerprint: r.get(1)?,
+                version_label: r.get(2)?,
+                snapshot_json: r.get(3)?,
+                proto_text: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn upsert_api_snapshot(
+        &self,
+        source: &str,
+        fingerprint: &str,
+        version_label: &str,
+        snapshot_json: &str,
+        proto_text: &str,
+    ) {
+        let ts = now_epoch();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "INSERT INTO api_schema_snapshots
+             (source, fingerprint, version_label, snapshot_json, proto_text, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(source) DO UPDATE SET
+               fingerprint = excluded.fingerprint,
+               version_label = excluded.version_label,
+               snapshot_json = excluded.snapshot_json,
+               proto_text = excluded.proto_text,
+               updated_at = excluded.updated_at",
+            params![source, fingerprint, version_label, snapshot_json, proto_text, ts],
+        );
+    }
+
+    pub fn record_api_change_event(
+        &self,
+        source: &str,
+        severity: &str,
+        change_kind: &str,
+        target_path: &str,
+        summary: &str,
+        old_value: &str,
+        new_value: &str,
+        acknowledged: bool,
+    ) -> String {
+        let id = format!("apichg_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let ts = now_epoch();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "INSERT INTO api_change_events
+             (id, source, severity, change_kind, target_path, summary, old_value, new_value, detected_at, acknowledged)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                source,
+                severity,
+                change_kind,
+                target_path,
+                summary,
+                old_value,
+                new_value,
+                ts,
+                if acknowledged { 1i64 } else { 0i64 },
+            ],
+        );
+        id
+    }
+
+    pub fn list_api_change_events(&self, limit: usize, only_unread: bool) -> Vec<ApiChangeEventRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = if only_unread {
+            "SELECT id, source, severity, change_kind, target_path, summary, old_value, new_value, detected_at, acknowledged
+             FROM api_change_events WHERE acknowledged = 0 ORDER BY detected_at DESC, rowid DESC LIMIT ?1"
+        } else {
+            "SELECT id, source, severity, change_kind, target_path, summary, old_value, new_value, detected_at, acknowledged
+             FROM api_change_events ORDER BY detected_at DESC, rowid DESC LIMIT ?1"
+        };
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![limit.clamp(1, 500) as i64], |r| {
+            Ok(ApiChangeEventRow {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                severity: r.get(2)?,
+                change_kind: r.get(3)?,
+                target_path: r.get(4)?,
+                summary: r.get(5)?,
+                old_value: r.get(6)?,
+                new_value: r.get(7)?,
+                detected_at: r.get(8)?,
+                acknowledged: r.get::<_, i64>(9)? != 0,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn count_unread_api_changes(&self) -> (usize, usize) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM api_change_events WHERE acknowledged = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let breaking: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM api_change_events WHERE acknowledged = 0 AND severity = 'BREAKING'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (total.max(0) as usize, breaking.max(0) as usize)
+    }
+
+    pub fn acknowledge_api_changes(&self, event_id: Option<&str>) -> usize {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        match event_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => conn
+                .execute(
+                    "UPDATE api_change_events SET acknowledged = 1 WHERE id = ?1 AND acknowledged = 0",
+                    params![id],
+                )
+                .unwrap_or(0),
+            None => conn
+                .execute("UPDATE api_change_events SET acknowledged = 1 WHERE acknowledged = 0", [])
+                .unwrap_or(0),
+        }
     }
 }
 

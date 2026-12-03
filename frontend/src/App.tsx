@@ -19,6 +19,7 @@ import {
   Rocket,
   Layers,
   Wrench,
+  Activity,
   X,
 } from "lucide-react";
 import { JarvisCore3D } from "./components/JarvisCore3D";
@@ -37,6 +38,9 @@ const CalibrationOverlay = lazy(() =>
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
 );
+const ApiUpdatesModal = lazy(() =>
+  import("./components/ApiUpdatesModal").then((m) => ({ default: m.ApiUpdatesModal }))
+);
 import { InputSource, parseWakeWord } from "./utils/wakeWord";
 import { AetherMicController } from "./utils/voiceCapture";
 import {
@@ -44,6 +48,7 @@ import {
   AllyShipState,
   CalibrationResult,
   CalibrationStep,
+  CigApiWatchStatus,
   DeathMarker,
   GameLinkStatus,
   HeartbeatState,
@@ -136,6 +141,8 @@ export default function App() {
   const [stageMode, setStageMode] = useState<"core" | "hologram" | "shipyard">("core");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"systems" | "tactical" | "rag" | "receipts" | "persona" | "config" | "api">("config");
+  const [apiUpdatesOpen, setApiUpdatesOpen] = useState(false);
+  const [apiWatchStatus, setApiWatchStatus] = useState<CigApiWatchStatus | null>(null);
   const [holoCommand, setHoloCommand] = useState<HologramCommand | null>(null);
   const [shipyardCommand, setShipyardCommand] = useState<ShipyardCommand | null>(null);
 
@@ -566,6 +573,7 @@ export default function App() {
         if (data.gamelog?.detected_shard) setLocalShard(data.gamelog.detected_shard);
         if (data.mood) setMood(data.mood);
         if (data.orb_style) setOrbStyle(data.orb_style);
+        if (data.api_watcher) setApiWatchStatus(data.api_watcher);
         if (!launcherInitDoneRef.current) {
           launcherInitDoneRef.current = true;
           if (data.show_launcher_on_startup === false) {
@@ -696,6 +704,18 @@ export default function App() {
           }
           if (data.type === "overlay_state") {
             setOverlayActive(Boolean(data.visible));
+            return;
+          }
+          if (data.type === "api_changes_detected") {
+            if (data.status) setApiWatchStatus(data.status);
+            const cnt = Number(data.new_changes_count || 0);
+            if (cnt > 0) {
+              setSubtitleMeta(`CIG API UPDATE DETECTED (${cnt})`);
+            }
+            return;
+          }
+          if (data.type === "api_changes_updated") {
+            if (data.status) setApiWatchStatus(data.status);
             return;
           }
           if (data.type === "global_ptt") {
@@ -1321,6 +1341,22 @@ export default function App() {
         </div>
       )}
 
+      {/* Conditional CIG / Star Citizen API Drift Notification Pill (STRICTLY visible only when unread updates exist) */}
+      {(apiWatchStatus?.unread_count ?? 0) > 0 && (
+        <div
+          className={`api-update-hud-pill ${(apiWatchStatus?.breaking_unread_count ?? 0) > 0 ? "breaking" : ""}`}
+          style={{ top: quantaniumTimer?.active ? 62 : 22 }}
+          title="New CIG / Star Citizen API changes detected — click to inspect diffs"
+          onClick={() => setApiUpdatesOpen(true)}
+        >
+          <Activity size={12} />
+          <span>CIG API UPDATE ({apiWatchStatus?.unread_count})</span>
+          {(apiWatchStatus?.breaking_unread_count ?? 0) > 0 && (
+            <span style={{ fontSize: 9.5, fontWeight: 800 }}>BREAKING</span>
+          )}
+        </div>
+      )}
+
       {/* Floating System Confirmation Gate Pill (Destructive Actions & Model Switches) */}
       {pendingConfirmations.map((p) => {
         const isModelSwitch = p.kind === "model_switch" || p.action_id.startsWith("switch_model:");
@@ -1685,6 +1721,19 @@ export default function App() {
         </button>
       </div>
 
+      {/* Unobtrusive CIG API Drift Watcher FAB beside Settings Gear */}
+      <button
+        className={`api-watch-fab ${(apiWatchStatus?.unread_count ?? 0) > 0 ? "has-unread" : ""} ${(apiWatchStatus?.breaking_unread_count ?? 0) > 0 ? "breaking" : ""}`}
+        onClick={() => setApiUpdatesOpen(true)}
+        title={`CIG / Star Citizen API Monitor (${apiWatchStatus?.unread_count ?? 0} unread changes)`}
+        aria-label="Open CIG API Monitor"
+      >
+        <Activity size={16} />
+        {(apiWatchStatus?.unread_count ?? 0) > 0 && (
+          <span className="api-fab-badge">{apiWatchStatus?.unread_count}</span>
+        )}
+      </button>
+
       {/* Tiny unobtrusive Settings Gear tucked quietly in bottom-right corner */}
       <button
         className="gear-fab"
@@ -1695,6 +1744,20 @@ export default function App() {
         <Settings size={17} />
         {heartbeat?.last_ok && <span className="gear-hb-dot" />}
       </button>
+
+      {/* Dedicated CIG / Star Citizen API Changes & Extracted .proto Window */}
+      {apiUpdatesOpen && (
+        <Suspense fallback={null}>
+          <ApiUpdatesModal
+            visible={apiUpdatesOpen}
+            status={apiWatchStatus}
+            config={config}
+            onClose={() => setApiUpdatesOpen(false)}
+            onStatusChange={setApiWatchStatus}
+            onSaveConfig={saveConfig}
+          />
+        </Suspense>
+      )}
 
       {/* Hidden Settings & Diagnostics Modal (Systems, RAG, Receipts, Persona, Config) */}
       {settingsOpen && (
@@ -1725,6 +1788,10 @@ export default function App() {
             onTestVoice={() =>
               speak(`Hello ${persona.pilot_name}. ${persona.ai_name} vocal synthesizer is online and calibrated.`)
             }
+            onOpenApiUpdates={() => {
+              setSettingsOpen(false);
+              setApiUpdatesOpen(true);
+            }}
             onPlotRouteOnHolo={(route: HoloRouteDescriptor) => {
               setSettingsOpen(false);
               setStageMode("hologram");
