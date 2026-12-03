@@ -363,10 +363,19 @@ impl EncryptedLobbyClient {
     }
 
     fn mask_code(code: &str) -> String {
-        if code.len() < 8 {
+        let char_count = code.chars().count();
+        if char_count < 8 {
             return String::new();
         }
-        format!("AETHER-••••-••••-{}", &code[code.len() - 4..])
+        let tail: String = code
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("AETHER-••••-••••-{tail}")
     }
 
     pub fn status_json(&self, reveal_code: bool) -> Value {
@@ -464,10 +473,10 @@ impl EncryptedLobbyClient {
         let (room_token, _) = derive_lobby_keys(&norm)?;
         let default_relay = self.state.lock().unwrap_or_else(|e| e.into_inner()).relay_url.clone();
         let mut target = relay_url.unwrap_or(&default_relay).trim().trim_end_matches('/').to_string();
-        if target.starts_with("http://") {
-            target = format!("ws://{}", &target[7..]);
-        } else if target.starts_with("https://") {
-            target = format!("wss://{}", &target[8..]);
+        if let Some(rest) = target.strip_prefix("http://") {
+            target = format!("ws://{rest}");
+        } else if let Some(rest) = target.strip_prefix("https://") {
+            target = format!("wss://{rest}");
         }
         if !is_valid_relay_url(&target) {
             return Err("Invalid lobby relay URL (must be ws:// or wss:// endpoint).".into());

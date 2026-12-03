@@ -17,6 +17,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  attachWebGLContextGuards,
+  createSafeWebGLRenderer,
+  disposeObject3D,
+  disposeWebGLResources,
+  safeFetchJson,
+} from "../utils/webglSafe";
+import {
   HangarShipEntry,
   HoloRouteDescriptor,
   ShipComponentItem,
@@ -62,61 +69,66 @@ function fmtAuec(n: number): string {
   return `${n} aUEC`;
 }
 
-function primaryMetricText(comp: ShipComponentItem | null): string {
+function primaryMetricText(comp: ShipComponentItem | null | undefined): string {
   if (!comp) return "Empty";
+  const s = (comp.stats || {}) as Partial<ShipComponentItem["stats"]>;
+  const grade = comp.grade || "C";
+  const size = Number(comp.size ?? 1);
   switch (comp.category) {
     case "WeaponGun": {
-      const spd = Math.round(comp.stats.projectile_speed || 0);
-      return `${Math.round(comp.stats.burst_dps)} DPS · α ${Math.round(comp.stats.alpha_damage)}${spd > 0 ? ` · ${spd}m/s` : ""}`;
+      const spd = Math.round(Number(s.projectile_speed ?? 0));
+      return `${Math.round(Number(s.burst_dps ?? 0))} DPS · α ${Math.round(Number(s.alpha_damage ?? 0))}${spd > 0 ? ` · ${spd}m/s` : ""}`;
     }
     case "Shield":
-      return `${Math.round(comp.stats.shield_hp).toLocaleString()} HP · ${Math.round(comp.stats.shield_regen)}/s`;
+      return `${Math.round(Number(s.shield_hp ?? 0)).toLocaleString()} HP · ${Math.round(Number(s.shield_regen ?? 0))}/s`;
     case "QuantumDrive":
-      return `${Math.round(comp.stats.qt_speed_mms)} Mm/s · ${comp.stats.qt_spool_s.toFixed(1)}s spool`;
+      return `${Math.round(Number(s.qt_speed_mms ?? 0))} Mm/s · ${Number(s.qt_spool_s ?? 0).toFixed(1)}s spool`;
     case "PowerPlant":
-      return `Gen ${comp.stats.power_gen} · Gr ${comp.grade}`;
+      return `Gen ${Number(s.power_gen ?? 0)} · Gr ${grade}`;
     case "Cooler":
-      return `Cool ${comp.stats.cooling_gen} · Gr ${comp.grade}`;
+      return `Cool ${Number(s.cooling_gen ?? 0)} · Gr ${grade}`;
     case "Missile":
-      return `${Math.round(comp.stats.missile_damage || 0)} dmg · ${comp.stats.missile_signal || "IR"}`;
+      return `${Math.round(Number(s.missile_damage ?? 0))} dmg · ${s.missile_signal || "IR"}`;
     case "WeaponMining":
     case "SalvageModifier":
-      return `${Math.round(comp.stats.mining_power || 0)} pwr · ${Math.round(comp.stats.mining_range_m || 0)}m`;
+      return `${Math.round(Number(s.mining_power ?? 0))} pwr · ${Math.round(Number(s.mining_range_m ?? 0))}m`;
     case "Radar":
-      return `${Math.round(comp.stats.range_m || 0)}m · Gr ${comp.grade}`;
+      return `${Math.round(Number(s.range_m ?? 0))}m · Gr ${grade}`;
     case "JumpDrive":
-      return `Gr ${comp.grade} Jump · S${comp.size}`;
+      return `Gr ${grade} Jump · S${size}`;
     default:
-      return `S${comp.size} · Gr ${comp.grade}`;
+      return `S${size} · Gr ${grade}`;
   }
 }
 
-function deltaBadgeText(cand: ShipComponentItem, eq: ShipComponentItem | null): { text: string; pos: boolean } | null {
-  if (!eq) return null;
+function deltaBadgeText(cand: ShipComponentItem, eq: ShipComponentItem | null | undefined): { text: string; pos: boolean } | null {
+  if (!cand || !eq) return null;
   if (cand.name === eq.name) return { text: "EQUIPPED", pos: true };
   if (cand.category !== eq.category) return null;
+  const cs = (cand.stats || {}) as Partial<ShipComponentItem["stats"]>;
+  const es = (eq.stats || {}) as Partial<ShipComponentItem["stats"]>;
   let diff = 0;
   let suffix = "";
   if (cand.category === "WeaponGun") {
-    diff = Math.round(cand.stats.burst_dps - eq.stats.burst_dps);
+    diff = Math.round(Number(cs.burst_dps ?? 0) - Number(es.burst_dps ?? 0));
     suffix = " DPS";
   } else if (cand.category === "Shield") {
-    diff = Math.round(cand.stats.shield_hp - eq.stats.shield_hp);
+    diff = Math.round(Number(cs.shield_hp ?? 0) - Number(es.shield_hp ?? 0));
     suffix = " HP";
   } else if (cand.category === "QuantumDrive") {
-    diff = Math.round(cand.stats.qt_speed_mms - eq.stats.qt_speed_mms);
+    diff = Math.round(Number(cs.qt_speed_mms ?? 0) - Number(es.qt_speed_mms ?? 0));
     suffix = " Mm/s";
   } else if (cand.category === "PowerPlant") {
-    diff = Math.round(cand.stats.power_gen - eq.stats.power_gen);
+    diff = Math.round(Number(cs.power_gen ?? 0) - Number(es.power_gen ?? 0));
     suffix = " PW";
   } else if (cand.category === "Cooler") {
-    diff = Math.round(cand.stats.cooling_gen - eq.stats.cooling_gen);
+    diff = Math.round(Number(cs.cooling_gen ?? 0) - Number(es.cooling_gen ?? 0));
     suffix = " CL";
   } else if (cand.category === "Missile") {
-    diff = Math.round((cand.stats.missile_damage || 0) - (eq.stats.missile_damage || 0));
+    diff = Math.round(Number(cs.missile_damage ?? 0) - Number(es.missile_damage ?? 0));
     suffix = " DMG";
   }
-  if (diff === 0) return null;
+  if (!Number.isFinite(diff) || diff === 0) return null;
   return { text: `${diff > 0 ? "+" : ""}${diff.toLocaleString()}${suffix}`, pos: diff > 0 };
 }
 
@@ -394,16 +406,17 @@ const CalloutGlassDropdown: React.FC<CalloutGlassDropdownProps> = ({
             </div>
           ) : (
             items.map((comp) => {
+              const shops = Array.isArray(comp.shops) ? comp.shops : [];
               const delta = deltaBadgeText(comp, slot.equipped_item || null);
               const bestShop =
                 (planetFilter &&
                   !showAllPlanets &&
-                  comp.shops.find((s) => s.planet.toLowerCase() === planetFilter.toLowerCase())) ||
-                comp.shops[0];
+                  shops.find((s) => (s.planet || "").toLowerCase() === planetFilter.toLowerCase())) ||
+                shops[0];
               const isEq = comp.name === selectedCompName || delta?.text === "EQUIPPED";
 
               return (
-                <div key={comp.uuid} className={`callout-dd-item ${isEq ? "active" : ""}`}>
+                <div key={comp.uuid || comp.name} className={`callout-dd-item ${isEq ? "active" : ""}`}>
                   <div className="callout-dd-r1">
                     <span className="callout-dd-name" title={comp.name}>
                       {comp.name}
@@ -418,8 +431,8 @@ const CalloutGlassDropdown: React.FC<CalloutGlassDropdownProps> = ({
                   <div className="callout-dd-r2">{primaryMetricText(comp)}</div>
                   <div className="callout-dd-r3">
                     <span className="callout-dd-price" title={bestShop?.terminal_name}>
-                      {fmtAuec(bestShop?.price_auec || comp.lowest_price_auec)}
-                      {bestShop ? ` · ${bestShop.planet}` : ""}
+                      {fmtAuec(bestShop?.price_auec || comp.lowest_price_auec || 0)}
+                      {bestShop?.planet ? ` · ${bestShop.planet}` : ""}
                     </span>
                     <div className="callout-dd-actions">
                       <button
@@ -491,13 +504,18 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
   const [shipSearch, setShipSearch] = useState<string>("");
   const [syncing, setSyncing] = useState<boolean>(false);
   const [statusError, setStatusError] = useState<string>("");
+  const [webglFallback, setWebglFallback] = useState<boolean>(false);
   const [callouts, setCallouts] = useState<ProjectedCallout[]>([]);
 
+  const mountedRef = useRef<boolean>(true);
   const selectedSlotIdRef = useRef<string>("");
   const pickerWrapRef = useRef<HTMLDivElement | null>(null);
   const specRef = useRef<ShipSpecData | null>(null);
   const slotFetchSeqRef = useRef<number>(0);
+  const stateFetchSeqRef = useRef<number>(0);
+  const compFetchSeqRef = useRef<number>(0);
   const calloutAnimYRef = useRef<Map<string, number>>(new Map());
+  const prevCalloutsRef = useRef<ProjectedCallout[]>([]);
   const cartOpenRef = useRef<boolean>(false);
   const hasCartRef = useRef<boolean>(false);
   const dropdownHoverRef = useRef<boolean>(false);
@@ -566,7 +584,15 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectedSlotId]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const fetchState = async (shipOverride?: string) => {
+    const seq = ++stateFetchSeqRef.current;
     try {
       const params = new URLSearchParams();
       if (shipOverride !== undefined) {
@@ -576,10 +602,11 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
       } else if (configuredShipName) {
         params.set("ship", configuredShipName);
       }
-      if (shipTelemetry.planet) params.set("planet", shipTelemetry.planet);
+      if (shipTelemetry?.planet) params.set("planet", shipTelemetry.planet);
       const res = await fetch(`/api/shipyard/state?${params.toString()}`);
       if (!res.ok) return;
-      const d = await res.json();
+      const d = await safeFetchJson(res);
+      if (!d || !mountedRef.current || seq !== stateFetchSeqRef.current) return;
       if (Array.isArray(d.available_ships)) setAvailableShips(d.available_ships);
       else if (Array.isArray(d.ship?.available_ships)) setAvailableShips(d.ship.available_ships);
       if (Array.isArray(d.all_ships_catalog)) setAllShipsCatalog(d.all_ships_catalog);
@@ -590,12 +617,13 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
         setShipSpec(d.ship);
       } else {
         setShipSpec(null);
+        prevCalloutsRef.current = [];
         setCallouts([]);
       }
       if (Array.isArray(d.shopping_list)) setCart(d.shopping_list);
-      setPlanetRanks(d.recommendations?.recommended_planets || []);
+      setPlanetRanks(Array.isArray(d.recommendations?.recommended_planets) ? d.recommendations.recommended_planets : []);
     } catch {
-      // ignore
+      // ignore transient link errors
     }
   };
 
@@ -606,6 +634,7 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
     qVal = searchQuery,
     shipVal = shipSpec?.name || configuredShipName || ""
   ) => {
+    const seq = ++compFetchSeqRef.current;
     try {
       const p = new URLSearchParams();
       if (catVal && catVal !== "All") p.set("category", catVal);
@@ -616,8 +645,9 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
       p.set("limit", "48");
       const res = await fetch(`/api/shipyard/components?${p.toString()}`);
       if (!res.ok) return;
-      const d = await res.json();
-      setComponents(d.items || []);
+      const d = await safeFetchJson(res);
+      if (!d || !mountedRef.current || seq !== compFetchSeqRef.current) return;
+      setComponents(Array.isArray(d.items) ? d.items : []);
     } catch {
       // ignore
     }
@@ -684,11 +714,29 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
     const height = Math.max(320, container.clientHeight);
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 100);
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+    const renderer = createSafeWebGLRenderer({ antialias: true, alpha: true });
+    if (!renderer) {
+      setWebglFallback(true);
+      return;
+    }
+    setWebglFallback(false);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
     renderer.setClearColor(0x000000, 0);
     container.appendChild(renderer.domElement);
+
+    let contextLost = false;
+    const detachContextGuards = attachWebGLContextGuards(
+      renderer.domElement,
+      () => {
+        contextLost = true;
+        setWebglFallback(true);
+      },
+      () => {
+        contextLost = false;
+        setWebglFallback(false);
+      }
+    );
 
     // Subtle concentric blueprint ring below hull
     const gridHelper = new THREE.Group();
@@ -770,16 +818,23 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
       if (!spec) {
         if (hullMesh) {
           spinRoot.remove(hullMesh);
+          disposeObject3D(hullMesh);
           hullMesh = null;
           currentArch = "";
         }
         if (anchorMeshes.size > 0) {
-          anchorMeshes.forEach((m) => spinRoot.remove(m));
+          anchorMeshes.forEach((m) => {
+            spinRoot.remove(m);
+            disposeObject3D(m);
+          });
           anchorMeshes.clear();
         }
       } else if (spec.chassis_archetype !== currentArch) {
-        currentArch = spec.chassis_archetype;
-        if (hullMesh) spinRoot.remove(hullMesh);
+        currentArch = spec.chassis_archetype || "delta_fighter";
+        if (hullMesh) {
+          spinRoot.remove(hullMesh);
+          disposeObject3D(hullMesh);
+        }
         hullMesh = buildProceduralShipGroup(currentArch);
         spinRoot.add(hullMesh);
       }
@@ -795,21 +850,23 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
       camera.position.set(cx, cy, cz);
       camera.lookAt(0, 0.05, 0);
 
-      // Update anchor points & project 2D leader boxes every 2 frames
-      if (spec && frame % 2 === 0) {
-        const w = container.clientWidth;
-        const h = container.clientHeight;
+      // Update anchor points & project 2D leader boxes every 3 frames (and skip React re-renders if unchanged!)
+      if (spec && frame % 3 === 0) {
+        const w = Math.max(320, container.clientWidth);
+        const h = Math.max(320, container.clientHeight);
         if (Math.abs(camera.aspect - w / Math.max(1, h)) > 0.01) {
           camera.aspect = w / Math.max(1, h);
           camera.updateProjectionMatrix();
           renderer.setSize(w, h);
         }
 
+        const slotGroups = Array.isArray(spec.slot_groups) ? spec.slot_groups : [];
         const selId = selectedSlotIdRef.current;
-        const activeIds = new Set(spec.slot_groups.map((s) => s.group_id));
+        const activeIds = new Set(slotGroups.map((s) => s.group_id));
         anchorMeshes.forEach((m, key) => {
           if (!activeIds.has(key)) {
             spinRoot.remove(m);
+            disposeObject3D(m);
             anchorMeshes.delete(key);
           }
         });
@@ -821,14 +878,15 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
         const rawRight: Array<{ slot: ShipHardpointSlot; sx: number; sy: number }> = [];
 
         spinRoot.updateMatrixWorld();
-        spec.slot_groups.forEach((sl) => {
+        slotGroups.forEach((sl) => {
+          const anchor = Array.isArray(sl.anchor_3d) && sl.anchor_3d.length >= 3 ? sl.anchor_3d : [0, 0, 0];
           let node = anchorMeshes.get(sl.group_id);
           if (!node) {
             node = new THREE.Mesh(
               new THREE.SphereGeometry(0.095, 14, 14),
               new THREE.MeshBasicMaterial({ color: 0x5eead4, transparent: true, opacity: 0.92 })
             );
-            node.position.set(sl.anchor_3d[0], sl.anchor_3d[1], sl.anchor_3d[2]);
+            node.position.set(anchor[0], anchor[1], anchor[2]);
             spinRoot.add(node);
             anchorMeshes.set(sl.group_id, node);
           }
@@ -898,10 +956,35 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
           });
         };
 
-        setCallouts([...layoutSide(rawLeft, "left"), ...layoutSide(rawRight, "right")]);
+        const nextCallouts = [...layoutSide(rawLeft, "left"), ...layoutSide(rawRight, "right")];
+        const prev = prevCalloutsRef.current;
+        const changed =
+          prev.length !== nextCallouts.length ||
+          nextCallouts.some((nc, idx) => {
+            const pc = prev[idx];
+            return (
+              !pc ||
+              pc.groupId !== nc.groupId ||
+              pc.slot.modified !== nc.slot.modified ||
+              pc.slot.has_planned_swap !== nc.slot.has_planned_swap ||
+              pc.slot.has_custom_installed !== nc.slot.has_custom_installed ||
+              pc.slot.equipped_item?.name !== nc.slot.equipped_item?.name ||
+              pc.dropdownMaxH !== nc.dropdownMaxH ||
+              Math.abs(pc.sx - nc.sx) > 0.75 ||
+              Math.abs(pc.sy - nc.sy) > 0.75 ||
+              Math.abs(pc.boxX - nc.boxX) > 0.75 ||
+              Math.abs(pc.boxY - nc.boxY) > 0.75
+            );
+          });
+        if (changed) {
+          prevCalloutsRef.current = nextCallouts;
+          setCallouts(nextCallouts);
+        }
       }
 
-      renderer.render(scene, camera);
+      if (!contextLost) {
+        renderer.render(scene, camera);
+      }
     };
     animate();
 
@@ -911,15 +994,34 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       el.removeEventListener("wheel", onWheel);
-      renderer.dispose();
-      if (el.parentElement) el.parentElement.removeChild(el);
+      detachContextGuards();
+      disposeWebGLResources(scene, renderer);
     };
   }, []);
 
+  const slotGroups = Array.isArray(shipSpec?.slot_groups) ? shipSpec!.slot_groups : [];
+
   const activeSlot = useMemo(
-    () => shipSpec?.slot_groups.find((s) => s.group_id === selectedSlotId) || null,
-    [shipSpec, selectedSlotId]
+    () => slotGroups.find((s) => s.group_id === selectedSlotId) || null,
+    [slotGroups, selectedSlotId]
   );
+
+  const displayedComponents = useMemo(() => {
+    if (drawerTab !== "upgrades") return components;
+    return [...components].sort((a, b) => {
+      const rankComp = (c: ShipComponentItem) => {
+        const tSlot =
+          (activeSlot && activeSlot.category === c.category ? activeSlot : null) ||
+          slotGroups.find((s) => s.category === c.category) ||
+          null;
+        const d = deltaBadgeText(c, tSlot?.equipped_item || null);
+        const tier = d?.pos && d.text !== "EQUIPPED" ? 0 : d?.text === "EQUIPPED" || !d ? 1 : 2;
+        const coreOrder = c.category === "Missile" || c.category === "MissileLauncher" ? 1 : 0;
+        return tier * 10 + coreOrder;
+      };
+      return rankComp(a) - rankComp(b);
+    });
+  }, [components, drawerTab, activeSlot, slotGroups]);
 
   const handleEquip = async (
     comp: ShipComponentItem,
@@ -937,7 +1039,7 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
     const slotId =
       slotOverride ||
       compatibleActive ||
-      shipSpec?.slot_groups.find(
+      slotGroups.find(
         (s) => s.category === comp.category && (comp.category === "WeaponGun" ? comp.size <= s.max_size : comp.size === s.max_size)
       )?.group_id ||
       "";
@@ -998,9 +1100,9 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
   const handleAddToCart = async (comp: ShipComponentItem, slotOverride?: string) => {
     setStatusError("");
     const slot =
-      (slotOverride ? shipSpec?.slot_groups.find((s) => s.group_id === slotOverride) : null) ||
+      (slotOverride ? slotGroups.find((s) => s.group_id === slotOverride) : null) ||
       (activeSlot && activeSlot.category === comp.category ? activeSlot : null) ||
-      shipSpec?.slot_groups.find((s) => s.category === comp.category);
+      slotGroups.find((s) => s.category === comp.category);
     try {
       const res = await fetch("/api/shipyard/cart", {
         method: "POST",
@@ -1416,6 +1518,11 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
 
       {/* === 2. LEFT-CENTER 3D HOLOGRAPHIC SHIP STAGE & SVG LEADER LINES === */}
       <div className="shipyard-stage" ref={stageRef}>
+        {webglFallback && (
+          <div className="shipyard-pip-warn" style={{ position: "absolute", bottom: 16, right: 16, zIndex: 12 }}>
+            <AlertTriangle size={11} /> 2D Blueprint Mode (WebGL context unavailable)
+          </div>
+        )}
         {!shipSpec && (
           <div className="shipyard-empty-stage">
             <div className="shipyard-empty-title">NO ACTIVE VESSEL</div>
@@ -1794,88 +1901,71 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
 
         {/* Component Cards List */}
         <div className="drawer-list">
-          {components.length === 0 ? (
+          {displayedComponents.length === 0 ? (
             <div style={{ opacity: 0.6, fontSize: 11.5, padding: "14px 4px", textAlign: "center" }}>
               No components match this filter{planetFilter ? ` at ${planetFilter}` : ""}.
             </div>
           ) : (
-            (() => {
-              const displayedComponents =
-                drawerTab === "upgrades"
-                  ? [...components].sort((a, b) => {
-                      const rankComp = (c: ShipComponentItem) => {
-                        const tSlot =
-                          (activeSlot && activeSlot.category === c.category ? activeSlot : null) ||
-                          shipSpec?.slot_groups.find((s) => s.category === c.category) ||
-                          null;
-                        const d = deltaBadgeText(c, tSlot?.equipped_item || null);
-                        const tier = d?.pos && d.text !== "EQUIPPED" ? 0 : d?.text === "EQUIPPED" || !d ? 1 : 2;
-                        const coreOrder = c.category === "Missile" || c.category === "MissileLauncher" ? 1 : 0;
-                        return tier * 10 + coreOrder;
-                      };
-                      return rankComp(a) - rankComp(b);
-                    })
-                  : components;
-              return displayedComponents.map((comp) => {
-                const targetSlot =
-                  (activeSlot && activeSlot.category === comp.category ? activeSlot : null) ||
-                  shipSpec?.slot_groups.find((s) => s.category === comp.category) ||
-                  null;
-                const delta = deltaBadgeText(comp, targetSlot?.equipped_item || null);
-                const bestShop =
-                  (planetFilter && comp.shops.find((s) => s.planet.toLowerCase() === planetFilter.toLowerCase())) ||
-                  comp.shops[0];
-                const isSelected = comp.name === selectedCompName || delta?.text === "EQUIPPED";
+            displayedComponents.map((comp) => {
+              const shops = Array.isArray(comp.shops) ? comp.shops : [];
+              const targetSlot =
+                (activeSlot && activeSlot.category === comp.category ? activeSlot : null) ||
+                slotGroups.find((s) => s.category === comp.category) ||
+                null;
+              const delta = deltaBadgeText(comp, targetSlot?.equipped_item || null);
+              const bestShop =
+                (planetFilter && shops.find((s) => (s.planet || "").toLowerCase() === planetFilter.toLowerCase())) ||
+                shops[0];
+              const isSelected = comp.name === selectedCompName || delta?.text === "EQUIPPED";
 
-                return (
-                  <div key={comp.uuid} className={`comp-card ${isSelected ? "active" : ""}`}>
-                    <div className="comp-row1">
-                      <div className="comp-title">
-                        <span>{comp.name}</span>
-                        <span className="comp-sz">S{comp.size}</span>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                        {delta && (
-                          <span className={`comp-delta ${delta.pos ? "pos" : "neg"}`}>{delta.text}</span>
-                        )}
-                      </div>
+              return (
+                <div key={comp.uuid || comp.name} className={`comp-card ${isSelected ? "active" : ""}`}>
+                  <div className="comp-row1">
+                    <div className="comp-title">
+                      <span>{comp.name}</span>
+                      <span className="comp-sz">S{comp.size}</span>
                     </div>
-                    <div className="comp-row2">
-                      <span>{comp.sub_type} · {primaryMetricText(comp)}</span>
-                    </div>
-                    <div className="comp-row3">
-                      <span className="comp-shop" title={bestShop?.terminal_name}>
-                        {fmtAuec(bestShop?.price_auec || comp.lowest_price_auec)}
-                        {bestShop ? ` · ${bestShop.planet}` : ""}
-                      </span>
-                      <div style={{ display: "flex", gap: 4 }}>
-                        <button
-                          className="shipyard-chip-btn"
-                          onClick={() => void handleEquip(comp, false, "preview")}
-                          title="Preview this component on your 3D ship loadout"
-                        >
-                          Swap
-                        </button>
-                        <button
-                          className="shipyard-chip-btn comp-btn-owned"
-                          onClick={() => void handleEquip(comp, false, "install")}
-                          title="Save this component as currently owned/fitted on your ship"
-                        >
-                          Owned
-                        </button>
-                        <button
-                          className="shipyard-chip-btn active"
-                          onClick={() => void handleAddToCart(comp)}
-                          title="Add to Upgrade Shopping List"
-                        >
-                          + List
-                        </button>
-                      </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                      {delta && (
+                        <span className={`comp-delta ${delta.pos ? "pos" : "neg"}`}>{delta.text}</span>
+                      )}
                     </div>
                   </div>
-                );
-              });
-            })()
+                  <div className="comp-row2">
+                    <span>{comp.sub_type || comp.category} · {primaryMetricText(comp)}</span>
+                  </div>
+                  <div className="comp-row3">
+                    <span className="comp-shop" title={bestShop?.terminal_name}>
+                      {fmtAuec(bestShop?.price_auec || comp.lowest_price_auec || 0)}
+                      {bestShop?.planet ? ` · ${bestShop.planet}` : ""}
+                    </span>
+                    <div style={{ display: "flex", gap: 4 }}>
+                      <button
+                        className="shipyard-chip-btn"
+                        onClick={() => void handleEquip(comp, false, "preview")}
+                        title="Preview this component on your 3D ship loadout"
+                      >
+                        Swap
+                      </button>
+                      <button
+                        className="shipyard-chip-btn comp-btn-owned"
+                        onClick={() => void handleEquip(comp, false, "install")}
+                        title="Save this component as currently owned/fitted on your ship"
+                      >
+                        Owned
+                      </button>
+                      <button
+                        className="shipyard-chip-btn active"
+                        onClick={() => void handleAddToCart(comp)}
+                        title="Add to Upgrade Shopping List"
+                      >
+                        + List
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
           )}
         </div>
       </div>

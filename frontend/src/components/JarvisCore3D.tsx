@@ -1,6 +1,11 @@
 import React, { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbStyle } from "../types";
+import {
+  attachWebGLContextGuards,
+  createSafeWebGLRenderer,
+  disposeWebGLResources,
+} from "../utils/webglSafe";
 
 interface JarvisCore3DProps {
   mood: string; // CALM | HAPPY | PLAYFUL | CURIOUS | FOCUSED | ALERT | SOLEMN | CALIBRATING
@@ -348,15 +353,29 @@ export const JarvisCore3D: React.FC<JarvisCore3DProps> = ({
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 100);
     camera.position.set(0, 0, 5.65);
 
-    const renderer = new THREE.WebGLRenderer({
+    const renderer = createSafeWebGLRenderer({
       antialias: true,
       alpha: true,
       preserveDrawingBuffer: showReflection,
     });
+    if (!renderer) {
+      return;
+    }
     renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     container.innerHTML = "";
     container.appendChild(renderer.domElement);
+
+    let contextLost = false;
+    const detachContextGuards = attachWebGLContextGuards(
+      renderer.domElement,
+      () => {
+        contextLost = true;
+      },
+      () => {
+        contextLost = false;
+      }
+    );
 
     const root = new THREE.Group();
     scene.add(root);
@@ -702,10 +721,12 @@ export const JarvisCore3D: React.FC<JarvisCore3DProps> = ({
       coreGroup.scale.setScalar(coreBreath);
       ambientSparks.rotation.y -= 0.0016;
 
-      renderer.render(scene, camera);
+      if (!contextLost) {
+        renderer.render(scene, camera);
+      }
 
       // Mirror live rendered orb onto the glossy dark obsidian floor underneath
-      if (showReflection && reflectCanvasRef.current && frameCount % 2 === 0) {
+      if (!contextLost && showReflection && reflectCanvasRef.current && frameCount % 2 === 0) {
         const rCanvas = reflectCanvasRef.current;
         const rCtx = rCanvas.getContext("2d");
         if (rCtx) {
@@ -739,7 +760,8 @@ export const JarvisCore3D: React.FC<JarvisCore3DProps> = ({
     return () => {
       window.removeEventListener("resize", handleResize);
       cancelAnimationFrame(animId);
-      renderer.dispose();
+      detachContextGuards();
+      disposeWebGLResources(scene, renderer);
     };
   }, [showReflection]);
 

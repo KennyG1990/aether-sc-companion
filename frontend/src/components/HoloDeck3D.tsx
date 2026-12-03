@@ -2,6 +2,11 @@ import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { Crosshair, Minus, Navigation, Plus, RotateCcw, Skull, X } from "lucide-react";
 import { AllyShipState, DeathMarker, HoloRouteDescriptor, ShipTelemetry } from "../types";
+import {
+  attachWebGLContextGuards,
+  createSafeWebGLRenderer,
+  disposeWebGLResources,
+} from "../utils/webglSafe";
 
 export type StarSystemKey = "Stanton" | "Pyro" | "Nyx";
 
@@ -684,11 +689,25 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(44, width / height, 0.1, 260);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    const renderer = createSafeWebGLRenderer({ antialias: true, alpha: true });
+    if (!renderer) {
+      return;
+    }
     renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     container.innerHTML = "";
     container.appendChild(renderer.domElement);
+
+    let contextLost = false;
+    const detachContextGuards = attachWebGLContextGuards(
+      renderer.domElement,
+      () => {
+        contextLost = true;
+      },
+      () => {
+        contextLost = false;
+      }
+    );
 
     const fleetGroup = new THREE.Group();
     scene.add(fleetGroup);
@@ -1508,7 +1527,9 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         updateArc(shieldRight, s.shields.right);
       }
 
-      renderer.render(scene, camera);
+      if (!contextLost) {
+        renderer.render(scene, camera);
+      }
     };
 
     animate();
@@ -1530,7 +1551,8 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       domEl.removeEventListener("wheel", onWheel);
       window.removeEventListener("resize", handleResize);
       cancelAnimationFrame(animId);
-      renderer.dispose();
+      detachContextGuards();
+      disposeWebGLResources(scene, renderer);
     };
   }, []);
 
@@ -1689,7 +1711,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
               {selectedAlly.callsign} — {selectedAlly.ship_name}
             </div>
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-              {selectedAlly.zone} · SHD {selectedAlly.shields_pct.toFixed(0)}% · HULL {selectedAlly.hull_pct.toFixed(0)}%
+              {selectedAlly.zone} · SHD {Number(selectedAlly.shields_pct ?? 0).toFixed(0)}% · HULL {Number(selectedAlly.hull_pct ?? 0).toFixed(0)}%
             </div>
           </div>
         )}
@@ -1704,12 +1726,12 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             </div>
             <div className="metric">
               <span className="metric-label">Speed</span>
-              <span className="metric-val">{ship.speed_mps.toFixed(0)} m/s</span>
+              <span className="metric-val">{Number(ship.speed_mps ?? 0).toFixed(0)} m/s</span>
             </div>
             <div className="metric">
               <span className="metric-label">H2 / QT</span>
               <span className="metric-val">
-                {ship.hydrogen_fuel_pct.toFixed(0)}% / {ship.quantum_fuel_pct.toFixed(0)}%
+                {Number(ship.hydrogen_fuel_pct ?? 0).toFixed(0)}% / {Number(ship.quantum_fuel_pct ?? 0).toFixed(0)}%
               </span>
             </div>
           </div>

@@ -220,14 +220,14 @@ impl AppState {
     }
 
     fn active_ship_name(&self) -> String {
-        let cfg = self.config.lock().unwrap().clone();
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let explicit = cfg.ship_name.trim();
         if !explicit.is_empty() && !explicit.eq_ignore_ascii_case("Unknown") {
             return explicit.to_string();
         }
         let mode = cfg.telemetry_mode.trim().to_lowercase();
         if mode != "sandbox" && mode != "simulator_only" {
-            let det = self.gamelog.lock().unwrap().detected_ship.trim().to_string();
+            let det = self.gamelog.lock().unwrap_or_else(|e| e.into_inner()).detected_ship.trim().to_string();
             if !det.is_empty() && !det.eq_ignore_ascii_case("Unknown") {
                 return det;
             }
@@ -236,14 +236,14 @@ impl AppState {
     }
 
     fn active_planet(&self) -> String {
-        let mode = self.config.lock().unwrap().telemetry_mode.trim().to_lowercase();
+        let mode = self.config.lock().unwrap_or_else(|e| e.into_inner()).telemetry_mode.trim().to_lowercase();
         if mode != "sandbox" && mode != "simulator_only" {
-            let det = self.gamelog.lock().unwrap().detected_planet.trim().to_string();
+            let det = self.gamelog.lock().unwrap_or_else(|e| e.into_inner()).detected_planet.trim().to_string();
             if !det.is_empty() && !det.eq_ignore_ascii_case("Stanton") && !det.eq_ignore_ascii_case("Unknown") {
                 return det;
             }
         }
-        self.simulator.lock().unwrap().ship.planet.clone()
+        self.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.planet.clone()
     }
 
     fn tool_ctx(&self) -> ToolContext<'_> {
@@ -335,9 +335,9 @@ async fn request_security_guard(State(st): State<Arc<AppState>>, req: Request, n
 // === HEALTH, CONFIG, CALIBRATE, CLOCK, SCENARIO ===
 
 async fn api_health(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let grpc = st.effective_game_link();
-    let fleet_count = st.simulator.lock().unwrap().allies.len() + st.lobby.live_peer_allies().len();
+    let fleet_count = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).allies.len() + st.lobby.live_peer_allies().len();
     let hosas_count = st.hosas.status_json()["device_count"].as_u64().unwrap_or(0);
     Json(json!({
         "name": "AETHER",
@@ -365,7 +365,7 @@ async fn api_health(State(st): State<Arc<AppState>>) -> Json<Value> {
 }
 
 async fn api_get_config(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut val = serde_json::to_value(&cfg).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         let or_set = !cfg.openrouter_api_key.is_empty();
@@ -380,17 +380,17 @@ async fn api_get_config(State(st): State<Arc<AppState>>) -> Json<Value> {
         obj.insert("spotify_status".into(), SpotifyController::status_json(&cfg, port));
         obj.insert("player2_status".into(), st.voice.player2_status_json(&cfg));
         obj.insert("timers".into(), json!({
-            "quantanium": st.quantanium.lock().unwrap().status_json(),
+            "quantanium": st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).status_json(),
             "refinery_jobs": st.store.list_refinery_jobs(true),
-            "asop_claims": st.quantanium.lock().unwrap().list_asop_claims(),
+            "asop_claims": st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).list_asop_claims(),
         }));
         obj.insert("game_link".into(), st.effective_game_link());
-        obj.insert("gamelog".into(), st.gamelog.lock().unwrap().status_json());
-        obj.insert("keybinds".into(), st.keybinds.lock().unwrap().status_json(&cfg.global_ptt_key));
+        obj.insert("gamelog".into(), st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).status_json());
+        obj.insert("keybinds".into(), st.keybinds.lock().unwrap_or_else(|e| e.into_inner()).status_json(&cfg.global_ptt_key));
         obj.insert("hosas".into(), st.hosas.status_json());
         obj.insert("clock".into(), cfg.current_clock_info());
         obj.insert("codex_count".into(), json!(st.store.codex_count()));
-        obj.insert("mood".into(), json!(st.mood.lock().unwrap().clone()));
+        obj.insert("mood".into(), json!(st.mood.lock().unwrap_or_else(|e| e.into_inner()).clone()));
         obj.insert("overlay_visible".into(), json!(st.overlay_visible.load(Ordering::Relaxed)));
         obj.insert("tray".into(), st.desktop_ui.status_json());
         obj.insert("p2p".into(), st.p2p_mesh.status_json(false));
@@ -431,7 +431,7 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
         let mut sc_path_changed = false;
         let mut new_sc_path = String::new();
         {
-            let mut cfg = st.config.lock().unwrap();
+            let mut cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(s) = obj.get("llm_provider").and_then(Value::as_str) { cfg.llm_provider = s.to_string(); }
             if let Some(s) = obj.get("player2_base_url").and_then(Value::as_str) { cfg.player2_base_url = s.to_string(); }
             if let Some(s) = obj.get("player2_mcp_url").and_then(Value::as_str) { cfg.player2_mcp_url = s.to_string(); }
@@ -498,7 +498,7 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             cfg.save_to_disk();
         }
         if sc_path_changed {
-            *st.gamelog.lock().unwrap() = GameLogWatcher::new(&new_sc_path);
+            *st.gamelog.lock().unwrap_or_else(|e| e.into_inner()) = GameLogWatcher::new(&new_sc_path);
         }
     }
     api_get_config(State(st)).await.into_response()
@@ -511,7 +511,7 @@ async fn api_calibrate(State(st): State<Arc<AppState>>) -> Json<Value> {
 }
 
 async fn api_clock_get(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let clk = st.config.lock().unwrap().current_clock_info();
+    let clk = st.config.lock().unwrap_or_else(|e| e.into_inner()).current_clock_info();
     Json(json!({"clock": clk, "recent_incidents": st.store.list_recent_incidents(8)}))
 }
 
@@ -524,7 +524,7 @@ struct ClockReq {
 
 async fn api_clock_post(State(st): State<Arc<AppState>>, Json(req): Json<ClockReq>) -> Json<Value> {
     let clk = {
-        let mut c = st.config.lock().unwrap();
+        let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
         c.clock_mode = req.mode.clone();
         c.clock_offset_minutes = req.utc_offset_minutes;
         c.save_to_disk();
@@ -555,7 +555,7 @@ struct MoodReq {
 
 async fn api_mood(State(st): State<Arc<AppState>>, Json(req): Json<MoodReq>) -> Json<Value> {
     let m = req.mood.trim().to_uppercase();
-    *st.mood.lock().unwrap() = m.clone();
+    *st.mood.lock().unwrap_or_else(|e| e.into_inner()) = m.clone();
     let _ = st.ws_tx.send(json!({"type": "mood_update", "mood": m}).to_string());
     Json(json!({"mood": m}))
 }
@@ -566,7 +566,7 @@ struct ScenarioReq {
 }
 
 async fn api_scenario(State(st): State<Arc<AppState>>, Json(req): Json<ScenarioReq>) -> Json<Value> {
-    let detail = st.simulator.lock().unwrap().trigger_scenario(&req.scenario);
+    let detail = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).trigger_scenario(&req.scenario);
     Json(json!({"ok": true, "scenario": req.scenario, "detail": detail}))
 }
 
@@ -578,11 +578,11 @@ struct GameLinkTestReq {
 async fn api_game_link_test(State(st): State<Arc<AppState>>, Json(req): Json<GameLinkTestReq>) -> Json<Value> {
     let mode = req.state.trim().to_lowercase();
     {
-        let mut g = st.game_link_override.lock().unwrap();
+        let mut g = st.game_link_override.lock().unwrap_or_else(|e| e.into_inner());
         *g = if mode == "auto" { None } else { Some(mode.clone()) };
     }
     if mode == "auto" {
-        st.grpc.lock().unwrap().refresh_game_link();
+        st.grpc.lock().unwrap_or_else(|e| e.into_inner()).refresh_game_link();
     }
     let link = st.effective_game_link();
     let _ = st.ws_tx.send(json!({"type": "game_link_update", "game_link": link}).to_string());
@@ -609,7 +609,7 @@ struct HosasBindReq {
 async fn api_hosas_bind_ptt(State(st): State<Arc<AppState>>, Json(req): Json<HosasBindReq>) -> Json<Value> {
     st.hosas.set_ptt_binding(req.device_name.clone(), req.button);
     {
-        let mut cfg = st.config.lock().unwrap();
+        let mut cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.hosas_ptt_device = req.device_name.clone();
         cfg.hosas_ptt_button = req.button;
         cfg.global_ptt_enabled = req.button > 0;
@@ -665,7 +665,7 @@ async fn api_desktop_tray_post(
         if let Some(ref proxy) = *st.desktop_proxy.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = proxy.send_event(DesktopCommand::SetMinimizeToTray(m));
         }
-        let mut cfg = st.config.lock().unwrap();
+        let mut cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.minimize_to_tray = m;
         cfg.save_to_disk();
     }
@@ -691,7 +691,7 @@ async fn api_desktop_tray_post(
 }
 
 async fn api_audio_status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    let targets = st.config.lock().unwrap().duck_target_processes.clone();
+    let targets = st.config.lock().unwrap_or_else(|e| e.into_inner()).duck_target_processes.clone();
     let hosas_ptt_held = st.hosas.status_json()["ptt_active"].as_bool().unwrap_or(false);
     let ducker = Arc::clone(&st.audio_ducker);
     let mut st_res = tokio::task::spawn_blocking(move || ducker.status_json(&targets))
@@ -709,7 +709,7 @@ struct DuckReq {
 
 async fn api_audio_duck(State(st): State<Arc<AppState>>, Json(req): Json<DuckReq>) -> impl IntoResponse {
     let (targets, default_pct) = {
-        let cfg = st.config.lock().unwrap();
+        let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
         (cfg.duck_target_processes.clone(), cfg.auto_duck_level_pct)
     };
     let ducker = Arc::clone(&st.audio_ducker);
@@ -787,7 +787,7 @@ async fn api_audio_mic_transcribe(
         )
             .into_response();
     }
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut stt_res = st
         .voice
         .transcribe_audio(
@@ -834,7 +834,7 @@ async fn api_vision_scan(
     }
     let req = body.map(|b| b.0).unwrap_or_default();
     let (enabled, def_mon, active_ship) = {
-        let cfg = st.config.lock().unwrap();
+        let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
         (cfg.vision_enabled, cfg.vision_monitor_index, cfg.ship_name.clone())
     };
     if !enabled && req.force != Some(true) {
@@ -908,7 +908,7 @@ async fn api_p2p_start(
         }
     }
     let (def_callsign, def_stun) = {
-        let cfg = st.config.lock().unwrap();
+        let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
         (cfg.pilot_callsign.clone(), cfg.p2p_auto_stun)
     };
     let callsign = req.callsign.unwrap_or(def_callsign);
@@ -961,7 +961,7 @@ async fn api_p2p_stop(State(st): State<Arc<AppState>>) -> Json<Value> {
 }
 
 async fn api_updater_status(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let auto = st.config.lock().unwrap().auto_update_check_enabled;
+    let auto = st.config.lock().unwrap_or_else(|e| e.into_inner()).auto_update_check_enabled;
     Json(st.updater.status_json(AETHER_VERSION, auto))
 }
 
@@ -1058,7 +1058,7 @@ async fn run_and_broadcast_cig_api_check(
     include_remote: bool,
 ) -> Value {
     let exe_path = {
-        let cfg = st.config.lock().unwrap();
+        let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.star_citizen_exe_path.clone()
     };
     let res = run_api_watch_cycle(
@@ -1074,7 +1074,7 @@ async fn run_and_broadcast_cig_api_check(
     .await;
 
     let (enabled, interval_mins) = {
-        let cfg = st.config.lock().unwrap();
+        let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
         (cfg.api_watch_enabled, cfg.api_watch_interval_minutes)
     };
     let status = st.api_watcher.status_json(&st.store, enabled, interval_mins);
@@ -1116,7 +1116,7 @@ async fn run_and_broadcast_cig_api_check(
 
 async fn api_cig_api_status(State(st): State<Arc<AppState>>) -> Json<Value> {
     let (enabled, interval_mins) = {
-        let cfg = st.config.lock().unwrap();
+        let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
         (cfg.api_watch_enabled, cfg.api_watch_interval_minutes)
     };
     Json(st.api_watcher.status_json(&st.store, enabled, interval_mins))
@@ -1166,7 +1166,7 @@ async fn api_cig_api_ack(
     let req = body.map(|b| b.0).unwrap_or_default();
     let acked = st.store.acknowledge_api_changes(req.id.as_deref());
     let (enabled, interval_mins) = {
-        let cfg = st.config.lock().unwrap();
+        let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
         (cfg.api_watch_enabled, cfg.api_watch_interval_minutes)
     };
     let status = st.api_watcher.status_json(&st.store, enabled, interval_mins);
@@ -1192,10 +1192,10 @@ async fn api_cig_api_proto(State(st): State<Arc<AppState>>) -> Json<Value> {
 // === LAUNCHER, PING & CUSTOM INSTALLER ===
 
 async fn api_launcher_preflight(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
-    let game_link = st.grpc.lock().unwrap().refresh_game_link();
-    let gamelog = st.gamelog.lock().unwrap().status_json();
-    let keybinds = st.keybinds.lock().unwrap().status_json(&cfg.global_ptt_key);
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let game_link = st.grpc.lock().unwrap_or_else(|e| e.into_inner()).refresh_game_link();
+    let gamelog = st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).status_json();
+    let keybinds = st.keybinds.lock().unwrap_or_else(|e| e.into_inner()).status_json(&cfg.global_ptt_key);
     let hosas = st.hosas.status_json();
     let p2_status = st.voice.player2_status_json(&cfg);
     let desk = get_desktop_shortcut_path();
@@ -1253,7 +1253,7 @@ async fn api_launcher_ping_llm(State(st): State<Arc<AppState>>, Json(req): Json<
     if !st.rate_limiter.allow("launcher_ping") {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"detail": "AI provider ping rate limit exceeded (45/min)."}))).into_response();
     }
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let prov = req.provider.unwrap_or_else(|| cfg.llm_provider.clone()).trim().to_lowercase();
     if prov == "demo" {
         return Json(json!({"ok":true,"provider":"demo","model":"Built-in Offline Demo Co-Pilot (Rust)","latency_ms":0,"status_code":200,"reply_preview":"ONLINE — Rust Native Offline Mode Ready","detail":"Offline Demo mode ready (zero API keys required)."})).into_response();
@@ -1365,7 +1365,7 @@ async fn api_open_folder(Json(req): Json<OpenFolderReq>) -> Json<Value> {
 
 async fn api_enable_grpc(State(st): State<Arc<AppState>>) -> Json<Value> {
     let mut res = tokio::task::spawn_blocking(enable_grpc_env_hkcu).await.unwrap_or_else(|_| json!({"ok":false}));
-    let link = st.grpc.lock().unwrap().refresh_game_link();
+    let link = st.grpc.lock().unwrap_or_else(|e| e.into_inner()).refresh_game_link();
     if let Some(obj) = res.as_object_mut() { obj.insert("game_link".into(), link); }
     Json(res)
 }
@@ -1373,14 +1373,14 @@ async fn api_enable_grpc(State(st): State<Arc<AppState>>) -> Json<Value> {
 // === VOICE ENGINE (PLAYER2 HEARTBEAT, ELEVENLABS TTS, WHISPER STT) ===
 
 async fn api_player2_heartbeat(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let hb = st.voice.send_player2_heartbeat(&st.http, &cfg).await;
     let _ = st.ws_tx.send(json!({"type": "player2_heartbeat", "heartbeat": hb}).to_string());
     Json(hb)
 }
 
 async fn api_tts_voices(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(st.voice.list_voices(&st.http, &cfg, p.get("provider").map(String::as_str)).await)
 }
 
@@ -1399,7 +1399,7 @@ async fn api_tts_speak(State(st): State<Arc<AppState>>, Json(req): Json<SpeakReq
             .into_response();
     }
     let bounded_text: String = req.text.chars().take(2000).collect();
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match st.voice.synthesize_mp3(&st.http, &cfg, &bounded_text, req.voice_id.as_deref()).await {
         Ok((bytes, _prov)) => ([(header::CONTENT_TYPE, "audio/mpeg")], bytes).into_response(),
         Err(reason) if reason == "invalid_voice_id" => {
@@ -1410,7 +1410,7 @@ async fn api_tts_speak(State(st): State<Arc<AppState>>, Json(req): Json<SpeakReq
 }
 
 async fn api_elevenlabs_account(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(st.voice.probe_elevenlabs_subscription(&st.http, &cfg).await)
 }
 
@@ -1434,17 +1434,17 @@ async fn api_stt_transcribe(State(st): State<Arc<AppState>>, mut multipart: Mult
             }
         }
     }
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(st.voice.transcribe_audio(&st.http, &cfg, bytes_out, fname, ctype).await).into_response()
 }
 
 async fn api_stt_p2_start(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(st.voice.start_native_stt(&st.http, &cfg, 30.0).await)
 }
 
 async fn api_stt_p2_stop(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(st.voice.stop_native_stt(&st.http, &cfg).await)
 }
 
@@ -1468,19 +1468,19 @@ fn validate_chat_message(raw: &str) -> Result<String, &'static str> {
 }
 
 fn compile_for_turn(st: &AppState, msg: &str) -> crate::rag::compiler::CompiledPrompt {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let active_ship = st.active_ship_name();
     let active_planet = st.active_planet();
-    let mut ship = st.simulator.lock().unwrap().ship.clone();
+    let mut ship = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.clone();
     if !active_planet.is_empty() && ship.source == "simulator" {
         ship.planet = active_planet.clone();
     }
-    let mut fleet = st.simulator.lock().unwrap().allies.clone();
+    let mut fleet = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).allies.clone();
     fleet.extend(st.lobby.live_peer_allies());
-    let hist = st.chat_history.lock().unwrap().clone();
-    let gstatus = st.gamelog.lock().unwrap().status_json();
+    let hist = st.chat_history.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let gstatus = st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).status_json();
     let clk = cfg.current_clock_info();
-    let qst = st.quantanium.lock().unwrap().status_json();
+    let qst = st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).status_json();
     let tsum = if qst["active"].as_bool() == Some(true) {
         format!("QUANTANIUM {} ({:.0} SCU)", qst["formatted"].as_str().unwrap_or(""), qst["scu"].as_f64().unwrap_or(0.0))
     } else {
@@ -1502,14 +1502,14 @@ async fn api_chat(State(st): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> 
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"detail": "Chat rate limit exceeded."}))).into_response();
     }
     let compiled = compile_for_turn(&st, &clean_msg);
-    let hist = st.chat_history.lock().unwrap().clone();
+    let hist = st.chat_history.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let ctx = st.tool_ctx();
     let res = process_chat_turn(&clean_msg, &compiled, &hist, &ctx, None).await;
     let reply = res["reply"].as_str().unwrap_or("").to_string();
     let mood = res["mood"].as_str().unwrap_or("CALM").to_string();
-    *st.mood.lock().unwrap() = mood.clone();
+    *st.mood.lock().unwrap_or_else(|e| e.into_inner()) = mood.clone();
     {
-        let mut h = st.chat_history.lock().unwrap();
+        let mut h = st.chat_history.lock().unwrap_or_else(|e| e.into_inner());
         h.push(("user".into(), clean_msg));
         h.push(("assistant".into(), reply));
         let n = h.len();
@@ -1548,14 +1548,14 @@ async fn api_chat_stream(State(st): State<Arc<AppState>>, Json(req): Json<ChatRe
     let st_clone = Arc::clone(&st);
     tokio::spawn(async move {
         let compiled = compile_for_turn(&st_clone, &msg);
-        let hist = st_clone.chat_history.lock().unwrap().clone();
+        let hist = st_clone.chat_history.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ctx = st_clone.tool_ctx();
         let res = process_chat_turn(&msg, &compiled, &hist, &ctx, Some(tx)).await;
         let reply = res["reply"].as_str().unwrap_or("").to_string();
         let mood = res["mood"].as_str().unwrap_or("CALM").to_string();
-        *st_clone.mood.lock().unwrap() = mood;
+        *st_clone.mood.lock().unwrap_or_else(|e| e.into_inner()) = mood;
         {
-            let mut h = st_clone.chat_history.lock().unwrap();
+            let mut h = st_clone.chat_history.lock().unwrap_or_else(|e| e.into_inner());
             h.push(("user".into(), msg));
             h.push(("assistant".into(), reply));
             let n = h.len();
@@ -1571,12 +1571,12 @@ async fn api_chat_stream(State(st): State<Arc<AppState>>, Json(req): Json<ChatRe
 }
 
 async fn api_persona_get(State(st): State<Arc<AppState>>) -> Json<Value> {
-    Json(serde_json::to_value(&st.config.lock().unwrap().persona).unwrap_or_else(|_| json!({})))
+    Json(serde_json::to_value(&st.config.lock().unwrap_or_else(|e| e.into_inner()).persona).unwrap_or_else(|_| json!({})))
 }
 
 async fn api_persona_post(State(st): State<Arc<AppState>>, Json(profile): Json<PersonaProfile>) -> Json<Value> {
     let saved = {
-        let mut c = st.config.lock().unwrap();
+        let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
         c.persona = profile;
         c.save_to_disk();
         c.persona.clone()
@@ -1586,7 +1586,7 @@ async fn api_persona_post(State(st): State<Arc<AppState>>, Json(profile): Json<P
 
 async fn api_persona_sliders(State(st): State<Arc<AppState>>, Json(patch): Json<Value>) -> Json<Value> {
     let persona = {
-        let mut c = st.config.lock().unwrap();
+        let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
         if patch["reroll_random"].as_bool() == Some(true) {
             c.persona.roll_birth_personality(true);
         } else {
@@ -1605,7 +1605,7 @@ async fn api_persona_sliders(State(st): State<Arc<AppState>>, Json(patch): Json<
 
 async fn api_persona_interview_complete(State(st): State<Arc<AppState>>, Json(answers): Json<HashMap<String, String>>) -> Json<Value> {
     let (persona, greeting) = {
-        let mut c = st.config.lock().unwrap();
+        let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = answers.get("ai_name").filter(|s| !s.trim().is_empty()) { c.persona.ai_name = v.trim().into(); }
         if let Some(v) = answers.get("pilot_name").filter(|s| !s.trim().is_empty()) { c.persona.pilot_name = v.trim().into(); }
         if let Some(v) = answers.get("tone").filter(|s| !s.trim().is_empty()) { c.persona.tone = v.trim().into(); }
@@ -1651,7 +1651,7 @@ async fn api_llm_models(State(st): State<Arc<AppState>>, Query(p): Query<HashMap
 }
 
 async fn api_openrouter_status(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Json(st.catalog.probe_key_status(&st.http, &cfg).await)
 }
 
@@ -1679,13 +1679,13 @@ async fn api_openrouter_callback(State(st): State<Arc<AppState>>, Query(p): Quer
 // === SPOTIFY ===
 
 async fn api_spotify_status(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let port = st.bound_port.load(Ordering::Relaxed);
     Json(SpotifyController::status_json(&cfg, port))
 }
 
 async fn api_spotify_auth_start(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = st.config.lock().unwrap().clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let port = st.bound_port.load(Ordering::Relaxed);
     Json(st.spotify.build_auth_url(&cfg, port))
 }
@@ -1707,7 +1707,7 @@ async fn api_spotify_callback(State(st): State<Arc<AppState>>, Query(p): Query<H
 }
 
 async fn api_spotify_disconnect(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let mut cfg = st.config.lock().unwrap();
+    let mut cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
     cfg.spotify_access_token.clear();
     cfg.spotify_refresh_token.clear();
     cfg.spotify_token_expires_at = 0.0;
@@ -1734,22 +1734,22 @@ async fn api_spotify_action(State(st): State<Arc<AppState>>, Json(req): Json<Spo
 // === STAR CITIZEN DATA, RAG, CODEX, TACTICAL, SURVIVAL & LOBBY ===
 
 async fn api_gamelog_status(State(st): State<Arc<AppState>>) -> Json<Value> {
-    Json(st.gamelog.lock().unwrap().status_json())
+    Json(st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).status_json())
 }
 
 async fn api_keybinds_profile(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let ptt = st.config.lock().unwrap().global_ptt_key.clone();
-    Json(st.keybinds.lock().unwrap().status_json(&ptt))
+    let ptt = st.config.lock().unwrap_or_else(|e| e.into_inner()).global_ptt_key.clone();
+    Json(st.keybinds.lock().unwrap_or_else(|e| e.into_inner()).status_json(&ptt))
 }
 
 async fn api_keybinds_reload(State(st): State<Arc<AppState>>) -> Json<Value> {
     let (exe, ptt) = {
-        let c = st.config.lock().unwrap();
+        let c = st.config.lock().unwrap_or_else(|e| e.into_inner());
         (c.star_citizen_exe_path.clone(), c.global_ptt_key.clone())
     };
     let fresh = ActionMapsProfile::load_auto(&exe);
     let out = fresh.status_json(&ptt);
-    *st.keybinds.lock().unwrap() = fresh;
+    *st.keybinds.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
     Json(out)
 }
 
@@ -1814,7 +1814,7 @@ struct ExecActionReq {
 }
 
 async fn api_exec_action(State(st): State<Arc<AppState>>, Json(req): Json<ExecActionReq>) -> Json<Value> {
-    let kb_enabled = st.config.lock().unwrap().keybind_bridge_enabled;
+    let kb_enabled = st.config.lock().unwrap_or_else(|e| e.into_inner()).keybind_bridge_enabled;
     Json(st.executor.execute_ship_action(&req.action_id, json!({}), "ui_action", req.confirmed, &st.simulator, &st.keybinds, kb_enabled))
 }
 
@@ -1832,9 +1832,9 @@ async fn api_confirm_action(State(st): State<Arc<AppState>>, Json(req): Json<Con
 
 async fn api_get_timers(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
-        "quantanium": st.quantanium.lock().unwrap().status_json(),
+        "quantanium": st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).status_json(),
         "refinery_jobs": st.store.list_refinery_jobs(true),
-        "asop_claims": st.quantanium.lock().unwrap().list_asop_claims(),
+        "asop_claims": st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).list_asop_claims(),
     }))
 }
 
@@ -1851,10 +1851,10 @@ fn def_900() -> f64 { 900.0 }
 
 async fn api_post_timers(State(st): State<Arc<AppState>>, Json(req): Json<TimerActionReq>) -> Json<Value> {
     let (qst, msg) = if req.action == "start_quantanium" {
-        let q = st.quantanium.lock().unwrap().start(req.duration_sec, req.scu);
+        let q = st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).start(req.duration_sec, req.scu);
         (q, format!("Started Quantanium timer ({:.0} SCU).", req.scu))
     } else {
-        let q = st.quantanium.lock().unwrap().stop();
+        let q = st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).stop();
         (q, "Stopped Quantanium timer.".into())
     };
     let rcpt = st.store.record_receipt(&req.action, &json!({"scu": req.scu}), "CONFIRMED", &msg, "ui_timer");
@@ -1875,7 +1875,7 @@ fn def_start() -> String { "start".into() }
 
 async fn api_post_asop(State(st): State<Arc<AppState>>, Json(req): Json<AsopReq>) -> impl IntoResponse {
     if req.action == "clear" {
-        st.quantanium.lock().unwrap().clear_asop_claims();
+        st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).clear_asop_claims();
         return (StatusCode::OK, Json(json!({"asop_claims": Vec::<Value>::new()}))).into_response();
     }
     let ship_target = if req.ship_name.trim().is_empty() {
@@ -1919,13 +1919,13 @@ async fn api_post_asop(State(st): State<Arc<AppState>>, Json(req): Json<AsopReq>
                 .to_string(),
         );
     }
-    let all = st.quantanium.lock().unwrap().list_asop_claims();
+    let all = st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).list_asop_claims();
     (StatusCode::OK, Json(json!({"claim": claim, "asop_claims": all, "hangar_ships": st.store.list_hangar_ships()}))).into_response()
 }
 
 async fn api_tactical_route(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> Json<Value> {
     let (planet, qfuel) = {
-        let s = st.simulator.lock().unwrap();
+        let s = st.simulator.lock().unwrap_or_else(|e| e.into_inner());
         (s.ship.planet.clone(), s.ship.quantum_fuel_pct)
     };
     let origin = p.get("origin").filter(|s| !s.is_empty()).cloned().unwrap_or(planet);
@@ -1962,7 +1962,7 @@ async fn api_tactical_mining(Json(req): Json<MiningReq>) -> Json<Value> {
 
 async fn api_tactical_combat(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> Json<Value> {
     let enemy = p.get("enemy_ship").cloned().unwrap_or_else(|| "Cutlass Black".into());
-    let own = st.config.lock().unwrap().ship_name.clone();
+    let own = st.config.lock().unwrap_or_else(|e| e.into_inner()).ship_name.clone();
     Json(analyze_combat_threat(&enemy, &own))
 }
 
@@ -2150,7 +2150,7 @@ async fn api_economy_plan_post(State(st): State<Arc<AppState>>, Json(req): Json<
 }
 
 async fn api_list_kos(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let crew = st.gamelog.lock().unwrap().aboard_crew.clone();
+    let crew = st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).aboard_crew.clone();
     Json(json!({"items": st.store.list_kos_dossier(50), "aboard_crew": crew}))
 }
 
@@ -2197,8 +2197,8 @@ struct CrewSplitReq {
 }
 
 async fn api_crew_split(State(st): State<Arc<AppState>>, Json(req): Json<CrewSplitReq>) -> Json<Value> {
-    let cap = st.config.lock().unwrap().pilot_callsign.clone();
-    let mut crew = req.crew_handles.unwrap_or_else(|| st.gamelog.lock().unwrap().aboard_crew.clone());
+    let cap = st.config.lock().unwrap_or_else(|e| e.into_inner()).pilot_callsign.clone();
+    let mut crew = req.crew_handles.unwrap_or_else(|| st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).aboard_crew.clone());
     if crew.is_empty() {
         for p in st.lobby.live_peer_allies() {
             if !crew.iter().any(|c| c.eq_ignore_ascii_case(&p.callsign)) {
@@ -2253,7 +2253,7 @@ async fn api_add_logbook(State(st): State<Arc<AppState>>, Json(req): Json<Logboo
 }
 
 async fn api_fixer_get(State(st): State<Arc<AppState>>) -> Json<Value> {
-    Json(st.fixer.lock().unwrap().status_json())
+    Json(st.fixer.lock().unwrap_or_else(|e| e.into_inner()).status_json())
 }
 
 #[derive(Deserialize)]
@@ -2267,10 +2267,10 @@ fn def_gen() -> String { "generate".into() }
 fn def_auto() -> String { "auto".into() }
 
 async fn api_fixer_post(State(st): State<Arc<AppState>>, Json(req): Json<FixerPostReq>) -> Json<Value> {
-    let ship_name = st.config.lock().unwrap().ship_name.clone();
-    let planet = st.simulator.lock().unwrap().ship.planet.clone();
-    let crew_cnt = 1 + st.gamelog.lock().unwrap().aboard_crew.len() + st.lobby.live_peer_allies().len();
-    let mut fx = st.fixer.lock().unwrap();
+    let ship_name = st.config.lock().unwrap_or_else(|e| e.into_inner()).ship_name.clone();
+    let planet = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.planet.clone();
+    let crew_cnt = 1 + st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).aboard_crew.len() + st.lobby.live_peer_allies().len();
+    let mut fx = st.fixer.lock().unwrap_or_else(|e| e.into_inner());
     let out = match req.action.as_str() {
         "advance" => fx.advance_stage_manual(),
         "clear" => fx.clear(),
@@ -2294,7 +2294,7 @@ struct MacroReq {
 }
 
 async fn api_macros_execute(State(st): State<Arc<AppState>>, Json(req): Json<MacroReq>) -> Json<Value> {
-    let kb_enabled = st.config.lock().unwrap().keybind_bridge_enabled;
+    let kb_enabled = st.config.lock().unwrap_or_else(|e| e.into_inner()).keybind_bridge_enabled;
     Json(execute_cockpit_macro(&req.macro_id, &st.executor, &st.simulator, &st.keybinds, kb_enabled, "ui_macro"))
 }
 
@@ -2308,7 +2308,7 @@ struct RadioReq {
 fn def_triv() -> String { "trivia".into() }
 
 async fn api_radio_next(State(st): State<Arc<AppState>>, Json(req): Json<RadioReq>) -> Json<Value> {
-    Json(st.radio.lock().unwrap().next_segment(&req.mode, &req.guess))
+    Json(st.radio.lock().unwrap_or_else(|e| e.into_inner()).next_segment(&req.mode, &req.guess))
 }
 
 // === ENCRYPTED SQUAD LOBBY API & WEBSOCKET RELAY ===
@@ -2352,9 +2352,9 @@ async fn api_lobby_leave(State(st): State<Arc<AppState>>) -> Json<Value> {
 }
 
 fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option<&str>) -> SquadStatePacket {
-    let cfg = st.config.lock().unwrap().clone();
-    let ship = st.simulator.lock().unwrap().ship.clone();
-    let shard = st.gamelog.lock().unwrap().detected_shard.clone();
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let ship = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.clone();
+    let shard = st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).detected_shard.clone();
     let avg_s = (ship.shields.front + ship.shields.back + ship.shields.left + ship.shields.right) / 4.0;
     let chosen_cs = callsign_override
         .map(str::trim)
@@ -2579,7 +2579,7 @@ async fn api_shipyard_state(
         .map(|sp| st.shipyard.recommend_upgrade_planets(sp, &cur_planet));
     let cart = build_cart_response(&st);
     let (gl_ship, gl_planet) = {
-        let gl = st.gamelog.lock().unwrap();
+        let gl = st.gamelog.lock().unwrap_or_else(|e| e.into_inner());
         (gl.detected_ship.clone(), gl.detected_planet.clone())
     };
     let available_ships = st.shipyard.available_ship_names();
@@ -2661,7 +2661,7 @@ async fn api_shipyard_hangar_post(
             match st.shipyard.resolve_ship_strict(&st.http, &st.store, &ship_q, &cur_planet).await {
                 Ok(spec) => {
                     {
-                        let mut c = st.config.lock().unwrap();
+                        let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
                         c.ship_name = spec.name.clone();
                         c.save_to_disk();
                     }
@@ -2723,7 +2723,7 @@ async fn api_shipyard_hangar_post(
             if let Some((slug, name)) = st.store.remove_hangar_ship(&ship_q) {
                 let mut cleared_active = false;
                 {
-                    let mut c = st.config.lock().unwrap();
+                    let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
                     let cur_l = c.ship_name.trim().to_lowercase();
                     if !cur_l.is_empty()
                         && (cur_l == name.to_lowercase()
@@ -2736,13 +2736,13 @@ async fn api_shipyard_hangar_post(
                     }
                 }
                 if cleared_active {
-                    let mut gl = st.gamelog.lock().unwrap();
+                    let mut gl = st.gamelog.lock().unwrap_or_else(|e| e.into_inner());
                     gl.detected_ship.clear();
                     drop(gl);
                     let _ = st.ws_tx.send(json!({"type":"ui_command","command":{"type":"config_updated"}}).to_string());
                 } else {
                     let name_low = name.to_lowercase();
-                    let mut gl = st.gamelog.lock().unwrap();
+                    let mut gl = st.gamelog.lock().unwrap_or_else(|e| e.into_inner());
                     let det_low = gl.detected_ship.trim().to_lowercase();
                     if !det_low.is_empty() && (det_low == name_low || det_low.contains(&name_low)) {
                         gl.detected_ship.clear();
@@ -2782,7 +2782,7 @@ async fn api_shipyard_hangar_post(
                 Ok(spec) => {
                     let exp = req["expedited"].as_bool().unwrap_or(false);
                     let ov = req["override_minutes"].as_f64();
-                    let claim = st.quantanium.lock().unwrap().start_asop_claim(&spec.name, exp, ov);
+                    let claim = st.quantanium.lock().unwrap_or_else(|e| e.into_inner()).start_asop_claim(&spec.name, exp, ov);
                     let ready_at = claim["ready_at"].as_f64();
                     let loc = req["location"]
                         .as_str()
@@ -3343,7 +3343,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
             } else {
                 st_warm.store.sync_api_reference_markdown(EMBEDDED_API_DOC);
             }
-            st_warm.grpc.lock().unwrap().refresh_game_link();
+            st_warm.grpc.lock().unwrap_or_else(|e| e.into_inner()).refresh_game_link();
         });
     }
 
@@ -3380,7 +3380,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
             tokio::time::sleep(Duration::from_secs(4)).await;
             let mut last_run: Option<Instant> = None;
             {
-                let enabled = st_watch.config.lock().unwrap().api_watch_enabled;
+                let enabled = st_watch.config.lock().unwrap_or_else(|e| e.into_inner()).api_watch_enabled;
                 if enabled {
                     let _ = run_and_broadcast_cig_api_check(&st_watch, false, true).await;
                     last_run = Some(Instant::now());
@@ -3391,7 +3391,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
             loop {
                 interval.tick().await;
                 let (enabled, interval_mins) = {
-                    let cfg = st_watch.config.lock().unwrap();
+                    let cfg = st_watch.config.lock().unwrap_or_else(|e| e.into_inner());
                     (cfg.api_watch_enabled, cfg.api_watch_interval_minutes.clamp(5, 1440))
                 };
                 if !enabled {
@@ -3413,7 +3413,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
         let st_hb = Arc::clone(st);
         tokio::spawn(async move {
             {
-                let cfg = st_hb.config.lock().unwrap().clone();
+                let cfg = st_hb.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let p2 = st_hb.voice.probe_player2(&st_hb.http, &cfg).await;
                 let _ = st_hb.ws_tx.send(json!({"type": "player2_heartbeat", "heartbeat": p2["heartbeat"]}).to_string());
             }
@@ -3421,7 +3421,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
             interval.tick().await; // consume immediate t=0 tick
             loop {
                 interval.tick().await;
-                let cfg = st_hb.config.lock().unwrap().clone();
+                let cfg = st_hb.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let hb = st_hb.voice.send_player2_heartbeat(&st_hb.http, &cfg).await;
                 let _ = st_hb.ws_tx.send(json!({"type": "player2_heartbeat", "heartbeat": hb}).to_string());
             }
@@ -3440,7 +3440,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                     _ = interval.tick() => {
                         tick_count += 1;
                         let (ship, mut fleet) = {
-                            let mut sim = st_loop.simulator.lock().unwrap();
+                            let mut sim = st_loop.simulator.lock().unwrap_or_else(|e| e.into_inner());
                             sim.step();
                             (sim.ship.clone(), sim.allies.clone())
                         };
@@ -3450,7 +3450,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                         let mut events: Vec<Value> = Vec::new();
                         if tick_count % 17 == 0 {
                             let (g_evs, gl_planet, gl_zone) = {
-                                let mut gl = st_loop.gamelog.lock().unwrap();
+                                let mut gl = st_loop.gamelog.lock().unwrap_or_else(|e| e.into_inner());
                                 let evs = gl.poll_new_events(Some(|h: &str| st_loop.store.check_kos_handle(h)));
                                 (evs, gl.detected_planet.clone(), gl.detected_zone.clone())
                             };
@@ -3499,7 +3499,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                                                     let _ = st_loop.store.set_hangar_ship_status(
                                                         &sp.slug, &sp.name, "ACTIVE", true, Some(&pl), None, None, None, false, &env,
                                                     );
-                                                    let mut cfg = st_loop.config.lock().unwrap();
+                                                    let mut cfg = st_loop.config.lock().unwrap_or_else(|e| e.into_inner());
                                                     cfg.ship_name = sp.name.clone();
                                                     cfg.save_to_disk();
                                                 }
@@ -3509,9 +3509,9 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                                     _ => {}
                                 }
                             }
-                            let mode = st_loop.config.lock().unwrap().telemetry_mode.trim().to_lowercase();
+                            let mode = st_loop.config.lock().unwrap_or_else(|e| e.into_inner()).telemetry_mode.trim().to_lowercase();
                             if mode != "sandbox" && mode != "simulator_only" && !gl_planet.is_empty() && !gl_planet.eq_ignore_ascii_case("Stanton") {
-                                let mut sim = st_loop.simulator.lock().unwrap();
+                                let mut sim = st_loop.simulator.lock().unwrap_or_else(|e| e.into_inner());
                                 if sim.ship.source == "simulator" {
                                     sim.ship.planet = gl_planet;
                                     if !gl_zone.is_empty() {
@@ -3519,17 +3519,17 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                                     }
                                 }
                             }
-                            let t_evs = st_loop.quantanium.lock().unwrap().poll_alerts();
+                            let t_evs = st_loop.quantanium.lock().unwrap_or_else(|e| e.into_inner()).poll_alerts();
                             events.extend(t_evs);
                         }
 
                         let (alerts_on, tone, pilot_name) = {
-                            let c = st_loop.config.lock().unwrap();
+                            let c = st_loop.config.lock().unwrap_or_else(|e| e.into_inner());
                             (c.proactive_alerts_enabled, c.persona.tone.clone(), c.persona.pilot_name.clone())
                         };
                         if alerts_on {
                             let p_mems: Vec<String> = st_loop.store.list_memories(20, Some("personality")).into_iter().map(|m| m.content).collect();
-                            let trig_evs = st_loop.triggers.lock().unwrap().evaluate(&ship, &fleet, &p_mems, &tone, &pilot_name);
+                            let trig_evs = st_loop.triggers.lock().unwrap_or_else(|e| e.into_inner()).evaluate(&ship, &fleet, &p_mems, &tone, &pilot_name);
                             for te in trig_evs {
                                 let et = te["event_type"].as_str().unwrap_or("");
                                 if et == "ALLY_CRITICAL" || et == "ALLY_DISTRESS" || et == "ALLY_INCAPACITATED" {
@@ -3643,7 +3643,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
 
                         if st_loop.ws_tx.receiver_count() > 0 || !events.is_empty() {
                             let pending: Vec<Value> = st_loop.executor.list_pending().into_iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
-                            let gl_status = st_loop.gamelog.lock().unwrap().status_json();
+                            let gl_status = st_loop.gamelog.lock().unwrap_or_else(|e| e.into_inner()).status_json();
                             let pkt = json!({
                                 "type": "telemetry_frame",
                                 "ship": ship,
@@ -3651,15 +3651,15 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                                 "events": events,
                                 "pending_confirmations": pending,
                                 "game_link": st_loop.effective_game_link(),
-                                "clock": st_loop.config.lock().unwrap().current_clock_info(),
-                                "quantanium_timer": st_loop.quantanium.lock().unwrap().status_json(),
-                                "asop_claims": st_loop.quantanium.lock().unwrap().list_asop_claims(),
+                                "clock": st_loop.config.lock().unwrap_or_else(|e| e.into_inner()).current_clock_info(),
+                                "quantanium_timer": st_loop.quantanium.lock().unwrap_or_else(|e| e.into_inner()).status_json(),
+                                "asop_claims": st_loop.quantanium.lock().unwrap_or_else(|e| e.into_inner()).list_asop_claims(),
                                 "server_stall": gl_status["server_stall"],
                                 "last_death": gl_status["last_death"],
                                 "local_shard": gl_status["detected_shard"],
                                 "heartbeat": st_loop.voice.heartbeat_json(),
                                 "overlay_visible": st_loop.overlay_visible.load(Ordering::Relaxed),
-                                "mood": st_loop.mood.lock().unwrap().clone(),
+                                "mood": st_loop.mood.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                             });
                             let _ = st_loop.ws_tx.send(pkt.to_string());
                         }
@@ -3753,7 +3753,45 @@ async fn run_headless_smoke(smoke_out: Option<String>) -> i32 {
     if ok { 0 } else { 1 }
 }
 
+fn install_panic_crash_logger() {
+    std::panic::set_hook(Box::new(|info| {
+        let log_path = resolve_data_dir().join("aether_crash.log");
+        if let Ok(meta) = std::fs::metadata(&log_path) {
+            if meta.len() > 256 * 1024 {
+                let _ = std::fs::write(&log_path, "");
+            }
+        }
+        let ts = chrono::Utc::now().to_rfc3339();
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        let entry = format!("[{ts}] PANIC in thread '{thread}' at {loc}: {msg}\n");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+        }
+        eprintln!("{entry}");
+    }));
+}
+
 fn main() {
+    install_panic_crash_logger();
     let args: Vec<String> = std::env::args().collect();
     let is_smoke = args.iter().any(|a| a == "--headless-smoke");
     let is_headless_srv = args.iter().any(|a| a == "--headless-server");
@@ -3795,7 +3833,7 @@ fn main() {
     let event_loop = tao::event_loop::EventLoopBuilder::<DesktopCommand>::with_user_event().build();
     #[cfg(windows)]
     {
-        *state.desktop_proxy.lock().unwrap() = Some(event_loop.create_proxy());
+        *state.desktop_proxy.lock().unwrap_or_else(|e| e.into_inner()) = Some(event_loop.create_proxy());
     }
 
     let st_bg = Arc::clone(&state);
@@ -6958,6 +6996,75 @@ mod tests {
             assert_eq!(ack["ok"], true);
             assert_eq!(ack["acknowledged"], 1);
             assert_eq!(ack["status"]["unread_count"], 0);
+
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn test_stability_shipyard_malformed_unicode_no_500_and_utf8_helpers() {
+        use crate::integrations::shipyard::extract_hull_query;
+
+        // 1. Unicode / short boundary strings must never panic UTF-8 slicing
+        assert_eq!(extract_hull_query("é (gladius)"), "gladius");
+        assert_eq!(extract_hull_query("🚀(🚀)"), "🚀");
+        assert_eq!(extract_hull_query("🚀(a)"), "🚀(a)");
+        assert_eq!(extract_hull_query(""), "");
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let st = test_app_state(port);
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, build_router(st)).await;
+            });
+
+            let c = reqwest::Client::builder().no_proxy().build().unwrap();
+            let state_empty = c
+                .get(format!("http://127.0.0.1:{port}/api/shipyard/state?ship=&planet=Unknown"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(state_empty.status(), reqwest::StatusCode::OK);
+
+            let state_unicode = c
+                .get(format!("http://127.0.0.1:{port}/api/shipyard/state?ship=%F0%9F%9A%80%20UnknownShip"))
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(state_unicode.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+
+            let comps_weird = c
+                .get(format!("http://127.0.0.1:{port}/api/shipyard/components?ship=Cutlass%20Black&slot=does_not_exist&q=%E2%9C%A8"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(comps_weird.status(), reqwest::StatusCode::OK);
+
+            let bad_swap = c
+                .post(format!("http://127.0.0.1:{port}/api/shipyard/swap"))
+                .json(&json!({"ship": "", "slot_group": "bad", "item_query": "none"}))
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(bad_swap.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+
+            let bad_cart = c
+                .post(format!("http://127.0.0.1:{port}/api/shipyard/cart"))
+                .json(&json!({"action": "add", "ship": "", "item_name": ""}))
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(bad_cart.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+
+            let bad_hangar = c
+                .post(format!("http://127.0.0.1:{port}/api/shipyard/hangar"))
+                .json(&json!({"action": "claim", "ship": "NonExistent🚀Vessel"}))
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(bad_hangar.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
 
             srv.abort();
         });
