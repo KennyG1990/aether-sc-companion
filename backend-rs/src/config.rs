@@ -350,6 +350,8 @@ pub struct AetherConfig {
     pub vision_monitor_index: u32,
     pub p2p_auto_stun: bool,
     pub auto_update_check_enabled: bool,
+    pub api_watch_enabled: bool,
+    pub api_watch_interval_minutes: u32,
     pub persona: PersonaProfile,
 }
 
@@ -403,6 +405,8 @@ impl Default for AetherConfig {
             vision_monitor_index: 0,
             p2p_auto_stun: false,
             auto_update_check_enabled: true,
+            api_watch_enabled: true,
+            api_watch_interval_minutes: 60,
             persona: PersonaProfile::default(),
         }
     }

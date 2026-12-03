@@ -37,6 +37,7 @@ interface InspectorPanelProps {
   onRefreshVoices: (providerOverride?: string) => Promise<void>;
   onTestVoice: () => void;
   onPlotRouteOnHolo: (route: HoloRouteDescriptor) => void;
+  onOpenApiUpdates?: () => void;
   refreshTick: number;
 }
 
@@ -61,6 +62,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onRefreshVoices,
   onTestVoice,
   onPlotRouteOnHolo,
+  onOpenApiUpdates,
   refreshTick,
 }) => {
   const [memories, setMemories] = useState<RetrievedMemoryHit[]>([]);
@@ -2144,6 +2146,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </button>
               </div>
 
+              <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, alignItems: "center", marginBottom: 8 }}>
+                <button
+                  className={`btn ${config?.api_watch_enabled !== false ? "active" : ""}`}
+                  style={{ width: "100%", justifyContent: "center", whiteSpace: "nowrap" }}
+                  onClick={() => onSaveConfig({ api_watch_enabled: config?.api_watch_enabled === false })}
+                >
+                  AUTO-WATCH CIG/SC APIS: {config?.api_watch_enabled !== false ? "ON" : "OFF"}
+                </button>
+                <button
+                  className="btn amber"
+                  style={{ whiteSpace: "nowrap" }}
+                  onClick={() => onOpenApiUpdates?.()}
+                >
+                  OPEN API CHANGES WINDOW
+                </button>
+              </div>
+
               {visionMonitors.length > 0 && (
                 <div className="field-group" style={{ marginBottom: 8 }}>
                   <label>Vision Capture Display</label>
@@ -2918,6 +2937,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 >
                   <Copy size={12} /> {apiCopied ? "Copied" : "Copy"}
                 </button>
+                {onOpenApiUpdates && (
+                  <button
+                    className="btn amber"
+                    style={{ whiteSpace: "nowrap" }}
+                    onClick={onOpenApiUpdates}
+                  >
+                    Live CIG API Monitor
+                  </button>
+                )}
               </div>
             </div>
 

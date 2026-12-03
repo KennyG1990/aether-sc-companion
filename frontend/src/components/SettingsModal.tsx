@@ -38,6 +38,7 @@ interface SettingsModalProps {
   onRefreshVoices: (providerOverride?: string) => Promise<void>;
   onTestVoice: () => void;
   onPlotRouteOnHolo: (route: HoloRouteDescriptor) => void;
+  onOpenApiUpdates?: () => void;
 }
 
 /**
@@ -70,6 +71,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshVoices,
   onTestVoice,
   onPlotRouteOnHolo,
+  onOpenApiUpdates,
 }) => {
   useEffect(() => {
     if (!visible) return;
@@ -144,6 +146,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onRefreshVoices={onRefreshVoices}
             onTestVoice={onTestVoice}
             onPlotRouteOnHolo={onPlotRouteOnHolo}
+            onOpenApiUpdates={onOpenApiUpdates}
             refreshTick={refreshTick}
           />
         </div>
