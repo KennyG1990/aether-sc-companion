@@ -1924,6 +1924,9 @@ struct ConfirmReq {
 
 async fn api_confirm_action(State(st): State<Arc<AppState>>, Json(req): Json<ConfirmReq>) -> Json<Value> {
     let rcpt = st.executor.confirm_pending(&req.token, req.approve, &st.config, &st.simulator, &st.keybinds);
+    if let Some(ui_cmd) = rcpt.get("ui_command").filter(|v| !v.is_null()) {
+        let _ = st.ws_tx.send(json!({"type": "ui_command", "command": ui_cmd}).to_string());
+    }
     let _ = st.ws_tx.send(json!({"type": "ui_command", "command": {"type": "config_updated"}}).to_string());
     Json(rcpt)
 }
@@ -7591,6 +7594,187 @@ mod tests {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             let _ = std::fs::remove_dir_all(&tmp_dir_bad);
             srv.abort();
+        });
+    }
+
+    #[test]
+    fn test_trade_plan_natural_million_credits_no_loop_and_partial_merge() {
+        use crate::llm::router::{
+            detect_economy_fallback_tool, execute_single_tool_with_utterance,
+            parse_spoken_budget_auec,
+        };
+        use crate::rag::store::EconomyPriceRow;
+
+        assert_eq!(parse_spoken_budget_auec("a million", false), Some(1_000_000));
+        assert_eq!(parse_spoken_budget_auec("I have a million credits", false), Some(1_000_000));
+        assert_eq!(parse_spoken_budget_auec("one million credits", false), Some(1_000_000));
+        assert_eq!(parse_spoken_budget_auec("half a million", false), Some(500_000));
+        assert_eq!(parse_spoken_budget_auec("1.5 mil", false), Some(1_500_000));
+        assert_eq!(parse_spoken_budget_auec("500k", false), Some(500_000));
+        assert_eq!(parse_spoken_budget_auec("250 thousand", false), Some(250_000));
+        assert_eq!(parse_spoken_budget_auec("1,000,000", true), Some(1_000_000));
+        assert_eq!(parse_spoken_budget_auec("46 SCU", true), None);
+        assert_eq!(parse_spoken_budget_auec("2 legs", true), None);
+
+        let st = test_app_state(8786);
+        {
+            let mut c = st.config.lock().unwrap();
+            c.ship_name = String::new();
+            c.telemetry_mode = "simulator".to_string();
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let mk = |c: &str, t: &str, pl: &str, pb: f64, ps: f64| EconomyPriceRow {
+            commodity_key: c.to_lowercase(),
+            terminal_key: t.to_lowercase(),
+            commodity_name: c.to_string(),
+            terminal_name: t.to_string(),
+            terminal_id: 0,
+            star_system: "Stanton".to_string(),
+            planet: pl.to_string(),
+            location_kind: "city".to_string(),
+            is_nqa: false,
+            is_auto_load: true,
+            container_sizes: "1,2,4,8".into(),
+            uex_price_buy: pb,
+            uex_price_sell: ps,
+            uex_scu_buy: if pb > 0.0 { 500.0 } else { 0.0 },
+            uex_scu_sell_stock: if ps > 0.0 { 500.0 } else { 0.0 },
+            uex_updated_at: now - 300.0,
+            uex_synced_at: now,
+            pilot_price_buy: None,
+            pilot_price_sell: None,
+            pilot_scu_available: None,
+            pilot_observed_at: None,
+            pilot_notes: String::new(),
+        };
+        st.store.bulk_upsert_uex_prices(&[
+            mk("Gold", "Everus Harbor", "Hurston", 5200.0, 0.0),
+            mk("Gold", "TDD Orison", "Crusader", 0.0, 7400.0),
+            mk("Beryl", "Seraphim", "Crusader", 2400.0, 0.0),
+            mk("Beryl", "Lorville CBD", "Hurston", 0.0, 3100.0),
+        ]);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let ctx = st.tool_ctx();
+
+            // Turn 1: "Optimize a trade route" -> starts planning cleanly without nagging about legal cargo
+            let (t1, a1) = detect_economy_fallback_tool("Optimize a trade route", &ctx)
+                .expect("Turn 1 must trigger manage_trade_plan");
+            assert_eq!(t1, "manage_trade_plan");
+            assert_eq!(a1["action"], "start_planning");
+            let (out1, _, _) = execute_single_tool_with_utterance(&t1, &a1, "Optimize a trade route", &ctx).await;
+            let v1: Value = serde_json::from_str(&out1).unwrap();
+            assert_eq!(v1["state"], "PLANNING");
+            let miss1: Vec<String> = v1["missing_fields"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+            assert!(!miss1.contains(&"risk_or_commodity_preference".to_string()));
+            assert!(miss1.contains(&"budget_auec".to_string()));
+
+            // Turn 2: "a million" -> updates budget to 1,000,000 without asking for budget again
+            let (t2, a2) = detect_economy_fallback_tool("a million", &ctx)
+                .expect("Turn 2 'a million' must stay in planning and extract 1,000,000");
+            assert_eq!(t2, "manage_trade_plan");
+            assert_eq!(a2["action"], "start_planning");
+            assert_eq!(a2["budget_auec"], 1_000_000);
+            let (out2, _, _) = execute_single_tool_with_utterance(&t2, &a2, "a million", &ctx).await;
+            let v2: Value = serde_json::from_str(&out2).unwrap();
+            assert_eq!(v2["state"], "PLANNING");
+            assert_eq!(v2["known_budget_auec"], 1_000_000);
+            let miss2: Vec<String> = v2["missing_fields"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+            assert!(!miss2.contains(&"budget_auec".to_string()));
+            assert!(!miss2.contains(&"risk_or_commodity_preference".to_string()));
+
+            // Turn 3: "legal cargo" -> preserves budget=1_000_000, sets allow_illegal=false
+            let (t3, a3) = detect_economy_fallback_tool("legal cargo", &ctx)
+                .expect("Turn 3 'legal cargo' must preserve prior planning budget");
+            assert_eq!(t3, "manage_trade_plan");
+            let (out3, _, _) = execute_single_tool_with_utterance(&t3, &a3, "legal cargo", &ctx).await;
+            let v3: Value = serde_json::from_str(&out3).unwrap();
+            assert_eq!(v3["state"], "PLANNING");
+            assert_eq!(v3["known_budget_auec"], 1_000_000);
+            assert_eq!(v3["allow_illegal"], false);
+
+            // Turn 4: "Cutlass Black starting at Hurston" -> merges preserved 1M budget & activates plan
+            let (t4, a4) = detect_economy_fallback_tool("Cutlass Black starting at Hurston", &ctx)
+                .expect("Turn 4 completes core slots and activates plan");
+            assert_eq!(t4, "manage_trade_plan");
+            assert_eq!(a4["action"], "generate_and_activate");
+            let (out4, _, _) = execute_single_tool_with_utterance(&t4, &a4, "Cutlass Black starting at Hurston", &ctx).await;
+            let v4: Value = serde_json::from_str(&out4).unwrap();
+            assert_eq!(v4["ok"], true);
+            assert_eq!(v4["active_plan"]["status"], "ACTIVE");
+            let active = st.store.get_active_trade_plan().unwrap();
+            assert_eq!(active.status, "ACTIVE");
+            assert_eq!(active.budget_auec, 1_000_000);
+            assert_eq!(active.ship_name, "Cutlass Black");
+            assert_eq!(active.starting_location, "Hurston");
+        });
+    }
+
+    #[test]
+    fn test_quantum_route_voice_confirmation_gate_and_holodeck_plot() {
+        use crate::llm::router::{
+            check_spoken_confirmation_shortcut, detect_quantum_route_fallback_tool,
+            execute_single_tool_with_utterance,
+        };
+
+        let st = test_app_state(8786);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let ctx = st.tool_ctx();
+
+            // Must NOT hijack trade route prompts
+            assert!(detect_quantum_route_fallback_tool("Optimize a trade route from Hurston", &ctx).is_none());
+
+            // Must detect "set a route to Hurston"
+            let (tn, args) = detect_quantum_route_fallback_tool("set a route to Hurston", &ctx)
+                .expect("Should detect Hurston quantum route");
+            assert_eq!(tn, "plan_quantum_route");
+            assert_eq!(args["destination"], "Hurston");
+            assert_eq!(args["require_confirmation"], true);
+
+            // Calling plan_quantum_route holds at confirmation gate with zero premature UI plot
+            let (out, rcpt_opt, ui_opt) = execute_single_tool_with_utterance(&tn, &args, "set a route to Hurston", &ctx).await;
+            assert!(ui_opt.is_none(), "Must NOT plot route before confirmation");
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["status"], "PENDING_CONFIRMATION");
+            let rcpt = rcpt_opt.unwrap();
+            assert_eq!(rcpt["status"], "PENDING_CONFIRMATION");
+            let pending = st.executor.list_pending();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].kind, "quantum_route");
+            assert!(pending[0].display_label.contains("Hurston"));
+
+            // Long unrelated sentence with 'no' must NOT clear pending gate
+            assert!(
+                check_spoken_confirmation_shortcut(
+                    "no actually let me check how much gold is selling for over near Everus Harbor first",
+                    &ctx
+                )
+                .is_none()
+            );
+            assert_eq!(st.executor.list_pending().len(), 1);
+
+            // Negative path: spoken "abort" cancels cleanly with zero plot_route UI commands
+            let cancel_res = check_spoken_confirmation_shortcut("abort", &ctx).expect("abort shortcut");
+            assert_eq!(cancel_res["receipts"][0]["status"], "REJECTED");
+            assert!(cancel_res["ui_commands"].as_array().unwrap().is_empty());
+            assert!(st.executor.list_pending().is_empty());
+
+            // Positive path: re-queue and confirm via spoken "yes" -> emits plot_route to Hurston
+            let (_, _, _) = execute_single_tool_with_utterance(&tn, &args, "set a route to Hurston", &ctx).await;
+            assert_eq!(st.executor.list_pending().len(), 1);
+            let ok_res = check_spoken_confirmation_shortcut("yes", &ctx).expect("yes confirmation shortcut");
+            assert_eq!(ok_res["receipts"][0]["status"], "CONFIRMED");
+            let uis = ok_res["ui_commands"].as_array().unwrap();
+            assert_eq!(uis.len(), 1);
+            assert_eq!(uis[0]["type"], "hologram_command");
+            assert_eq!(uis[0]["action"], "plot_route");
+            assert_eq!(uis[0]["target"], "Hurston");
+            assert!(st.executor.list_pending().is_empty());
         });
     }
 }

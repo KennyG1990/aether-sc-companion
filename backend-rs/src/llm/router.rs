@@ -562,15 +562,16 @@ pub fn tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "plan_quantum_route",
-                "description": "Plot a Star Citizen Quantum route across Stanton, Pyro & Nyx with fuel sufficiency and 3D Holo-Map vector.",
+                "description": "Compute a Star Citizen Quantum route across Stanton, Pyro & Nyx and hold at the System Confirmation Gate before plotting on the 3D Holo-Map unless confirmed=true.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "origin": {"type": "string"},
                         "destination": {"type": "string"},
                         "drive_size": {"type": "string", "enum": ["S1", "S2", "S3"]},
+                        "confirmed": {"type": "boolean"}
                     },
-                    "required": ["destination"],
+                    "required": ["destination"]
                 }
             }
         },
@@ -1532,15 +1533,51 @@ pub async fn execute_single_tool_with_utterance(
             let dest = args["destination"].as_str().unwrap_or("Bloom");
             let drive = args["drive_size"].as_str().unwrap_or("S2");
             let route = plan_quantum_route(orig, dest, drive, qfuel);
+            let target_node = route["holo_route"]["to_node"].as_str().unwrap_or(dest);
+            let system = route["holo_route"]["system"].as_str().unwrap_or("Stanton");
+            let dest_name = route["destination"].as_str().unwrap_or(dest);
+            let distance_gm = route["distance_gm"].as_f64().unwrap_or(0.0);
+            let travel_sec = route["estimated_seconds"].as_f64().unwrap_or(60.0);
+            let fuel_req = route["fuel_required_pct"].as_f64().unwrap_or(0.0);
             let ui = json!({
                 "cmd_id": format!("route_{}", &Uuid::new_v4().simple().to_string()[..6]),
                 "type": "hologram_command",
                 "action": "plot_route",
-                "system": route["holo_route"]["system"],
-                "target": route["holo_route"]["to_node"],
+                "system": system,
+                "target": target_node,
                 "route": route["holo_route"],
             });
-            (route.to_string(), None, Some(ui))
+            let confirmed = args["confirmed"].as_bool().unwrap_or(false);
+            let require_conf = args["require_confirmation"].as_bool().unwrap_or(true);
+            if !confirmed && require_conf {
+                let rcpt = ctx.executor.queue_quantum_route_confirmation(
+                    orig,
+                    dest,
+                    dest_name,
+                    system,
+                    drive,
+                    distance_gm,
+                    travel_sec,
+                    fuel_req,
+                    target_node,
+                    ui,
+                    "llm_tool",
+                );
+                let out = json!({
+                    "ok": true,
+                    "status": "PENDING_CONFIRMATION",
+                    "confirmation_token": rcpt["confirmation_token"],
+                    "message": rcpt["reason"],
+                    "route": route,
+                    "guidance": format!(
+                        "Do NOT say the route is already locked. Ask briefly to confirm setting a quantum route to {dest_name} ({distance_gm:.1} Gm, ETA {}) by saying confirm or yes.",
+                        route["eta_label"].as_str().unwrap_or("~1m")
+                    ),
+                });
+                (out.to_string(), Some(rcpt), None)
+            } else {
+                (route.to_string(), None, Some(ui))
+            }
         }
         "analyze_mining_rock" => {
             let res = analyze_mining_rock(
@@ -3047,24 +3084,10 @@ pub async fn execute_single_tool_with_utterance(
             let raw_act = args["action"].as_str().unwrap_or("status");
             let cur_planet = resolve_active_planet(ctx);
             let existing = ctx.store.get_active_trade_plan();
+            let prev_planning = existing.as_ref().filter(|e| e.status == "PLANNING");
+            let in_planning = prev_planning.is_some();
             let hangar_ships = ctx.store.list_hangar_ships();
-            let hints = parse_trade_hints_from_utterance(utterance, ctx);
-
-            let ship_hint_nonempty = !args["ship_name"].as_str().unwrap_or("").trim().is_empty()
-                || hints.ship_name.is_some()
-                || !resolve_active_ship(ctx).is_empty();
-            let has_budget = args["budget_auec"].as_i64().map(|v| v > 0).unwrap_or(false) || hints.budget_auec.is_some();
-            let has_scu = args["cargo_scu"].as_i64().map(|v| v > 0).unwrap_or(false) || hints.cargo_scu.is_some();
-            let has_specs = has_scu || has_budget || !args["ship_name"].as_str().unwrap_or("").trim().is_empty() || hints.ship_name.is_some();
-            let both_core_specs = has_budget && (has_scu || ship_hint_nonempty);
-
-            let act = if raw_act == "start_planning"
-                && (both_core_specs || (existing.as_ref().map(|e| e.status == "PLANNING").unwrap_or(false) && has_specs))
-            {
-                "generate_and_activate"
-            } else {
-                raw_act
-            };
+            let hints = parse_trade_hints_from_utterance(utterance, ctx, in_planning);
 
             let resolve_ship_candidate = || -> String {
                 if let Some(s) = args["ship_name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3086,46 +3109,114 @@ pub async fn execute_single_tool_with_utterance(
                 resolve_active_ship(ctx)
             };
 
+            let known_ship_probe = resolve_ship_candidate();
+            let known_spec_probe = if !known_ship_probe.trim().is_empty() {
+                ctx.shipyard.resolve_ship_if_known_offline(ctx.store, &known_ship_probe, &cur_planet)
+            } else {
+                None
+            };
+            let merged_scu_probe = args["cargo_scu"]
+                .as_i64()
+                .filter(|&v| v > 0)
+                .or(hints.cargo_scu)
+                .or_else(|| prev_planning.map(|e| e.cargo_scu).filter(|&v| v > 0))
+                .or_else(|| known_spec_probe.as_ref().filter(|s| s.cargo_scu >= 1.0).map(|s| s.cargo_scu.round() as i64))
+                .unwrap_or(0);
+            let merged_budget_probe = args["budget_auec"]
+                .as_i64()
+                .filter(|&v| v > 0)
+                .or(hints.budget_auec)
+                .or_else(|| prev_planning.map(|e| e.budget_auec).filter(|&v| v > 0))
+                .unwrap_or(0);
+            let gamelog_planet = {
+                let cfg_snap = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let m = cfg_snap.telemetry_mode.trim().to_lowercase();
+                if m != "sandbox" && m != "simulator_only" {
+                    let dp = ctx.gamelog.lock().unwrap_or_else(|e| e.into_inner()).detected_planet.trim().to_string();
+                    if !dp.is_empty() && !dp.eq_ignore_ascii_case("Stanton") && !dp.eq_ignore_ascii_case("Unknown") {
+                        dp
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            };
+            let merged_start_probe = args["starting_location"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    if hints.starting_location.trim().is_empty() {
+                        None
+                    } else {
+                        Some(hints.starting_location.trim().to_string())
+                    }
+                })
+                .or_else(|| {
+                    prev_planning
+                        .map(|e| e.starting_location.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| gamelog_planet.clone());
+
+            let all_core_ready = (!known_ship_probe.trim().is_empty() || merged_scu_probe > 0)
+                && merged_budget_probe > 0
+                && !merged_start_probe.trim().is_empty();
+
+            let act = if raw_act == "start_planning" && all_core_ready {
+                "generate_and_activate"
+            } else {
+                raw_act
+            };
+
             match act {
                 "start_planning" => {
-                    let known_ship = resolve_ship_candidate();
-                    let spec_opt = if !known_ship.trim().is_empty() {
-                        ctx.shipyard.resolve_ship_if_known_offline(ctx.store, &known_ship, &cur_planet)
-                    } else {
-                        None
-                    };
-                    let known_scu = args["cargo_scu"]
-                        .as_i64()
-                        .filter(|&v| v > 0)
-                        .or(hints.cargo_scu)
-                        .or_else(|| spec_opt.as_ref().filter(|s| s.cargo_scu >= 1.0).map(|s| s.cargo_scu.round() as i64))
-                        .unwrap_or(0);
-                    let known_budget = args["budget_auec"]
-                        .as_i64()
-                        .filter(|&v| v > 0)
-                        .or(hints.budget_auec)
-                        .unwrap_or(0);
-                    let gamelog_planet = {
-                        let cfg_snap = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let m = cfg_snap.telemetry_mode.trim().to_lowercase();
-                        if m != "sandbox" && m != "simulator_only" {
-                            let dp = ctx.gamelog.lock().unwrap_or_else(|e| e.into_inner()).detected_planet.trim().to_string();
-                            if !dp.is_empty() && !dp.eq_ignore_ascii_case("Stanton") && !dp.eq_ignore_ascii_case("Unknown") {
-                                dp
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        }
-                    };
-                    let known_start = args["starting_location"]
+                    let known_ship = known_ship_probe;
+                    let known_scu = merged_scu_probe;
+                    let known_budget = merged_budget_probe;
+                    let known_start = merged_start_probe;
+                    let known_sys = args["system_filter"]
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .or_else(|| if hints.starting_location.trim().is_empty() { None } else { Some(hints.starting_location.trim().to_string()) })
-                        .unwrap_or(gamelog_planet);
+                        .or_else(|| {
+                            if hints.system_filter.trim().is_empty() {
+                                None
+                            } else {
+                                Some(hints.system_filter.trim().to_string())
+                            }
+                        })
+                        .or_else(|| prev_planning.map(|e| e.system_filter.clone()).filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "Stanton".to_string());
+                    let known_allow_illegal = args["allow_illegal"]
+                        .as_bool()
+                        .or(hints.allow_illegal)
+                        .or_else(|| prev_planning.map(|e| e.allow_illegal))
+                        .unwrap_or(false);
+                    let known_max_risk = args["max_risk"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .or_else(|| hints.max_risk.clone())
+                        .or_else(|| prev_planning.map(|e| e.max_risk.clone()).filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "Medium".to_string());
+                    let known_commodity = args["commodity_preference"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| hints.commodity.clone())
+                        .or_else(|| prev_planning.map(|e| e.commodity_preference.clone()).filter(|s| !s.is_empty()))
+                        .unwrap_or_default();
+                    let known_legs = args["num_legs"]
+                        .as_i64()
+                        .filter(|&n| n >= 1)
+                        .or(hints.num_legs)
+                        .or_else(|| prev_planning.map(|e| e.num_legs).filter(|&n| n >= 1))
+                        .unwrap_or(2);
 
                     let mut missing_fields: Vec<&str> = Vec::new();
                     if known_ship.trim().is_empty() && known_scu <= 0 {
@@ -3137,19 +3228,22 @@ pub async fn execute_single_tool_with_utterance(
                     if known_start.trim().is_empty() {
                         missing_fields.push("starting_location");
                     }
-                    missing_fields.push("risk_or_commodity_preference");
 
-                    let rec = create_planning_record(
+                    let mut rec = create_planning_record(
                         &known_ship,
                         known_scu,
                         known_budget,
                         &known_start,
-                        args["system_filter"].as_str().unwrap_or("Stanton"),
-                        args["allow_illegal"].as_bool().or(hints.allow_illegal).unwrap_or(false),
-                        args["max_risk"].as_str().or(hints.max_risk.as_deref()).unwrap_or("Medium"),
-                        args["commodity_preference"].as_str().or(hints.commodity.as_deref()).unwrap_or(""),
-                        args["num_legs"].as_i64().or(hints.num_legs).unwrap_or(2),
+                        &known_sys,
+                        known_allow_illegal,
+                        &known_max_risk,
+                        &known_commodity,
+                        known_legs,
                     );
+                    if let Some(prev) = prev_planning {
+                        rec.id = prev.id.clone();
+                        rec.created_at = prev.created_at;
+                    }
                     let saved = ctx.store.upsert_trade_plan(&rec);
                     let fleet_names: Vec<String> = hangar_ships
                         .iter()
@@ -3165,9 +3259,10 @@ pub async fn execute_single_tool_with_utterance(
                             "known_scu": known_scu,
                             "known_budget_auec": known_budget,
                             "known_starting_location": known_start,
+                            "allow_illegal": known_allow_illegal,
                             "missing_fields": missing_fields,
                             "hangar_ships": fleet_names,
-                            "guidance": "Do NOT list trade routes yet and NEVER invent or mention unset placeholder defaults (such as 500k, 96 SCU, or Crusader). Ask the pilot briefly in 1-2 natural spoken sentences for ONLY the missing items in missing_fields: ship or cargo SCU capacity, trading budget (aUEC), starting area, and safe legal vs higher-risk cargo preference.",
+                            "guidance": "Do NOT list trade routes yet and NEVER invent placeholder defaults. All non-empty known_* fields (such as known_budget_auec or allow_illegal=false legal default) are ALREADY SAVED — NEVER re-ask for budget/allocation or legal vs illegal cargo unless the pilot brings it up. Briefly acknowledge what is saved and ask 1 natural question for ONLY the items listed in missing_fields.",
                         })
                         .to_string(),
                         None,
@@ -3531,12 +3626,19 @@ pub fn check_spoken_confirmation_shortcut(
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect();
-    let approve = ["confirm", "confirmed", "proceed", "execute", "yes", "do it", "affirmative", "go ahead"]
+    if tokens.len() > 8 {
+        return None;
+    }
+    let approve = [
+        "confirm", "confirmed", "proceed", "execute", "yes", "yeah", "yep",
+        "do it", "affirmative", "go ahead", "set it", "lock it", "lock it in",
+        "plot it", "engage", "sure",
+    ]
+    .iter()
+    .any(|k| (!k.contains(' ') && tokens.contains(k)) || (k.contains(' ') && low.contains(k)));
+    let cancel = ["cancel", "abort", "stop", "deny", "nevermind", "never mind", "no", "nope", "negative", "belay"]
         .iter()
-        .any(|k| low == *k || tokens.contains(k));
-    let cancel = ["cancel", "abort", "stop", "deny", "nevermind", "no", "negative"]
-        .iter()
-        .any(|k| low == *k || tokens.contains(k));
+        .any(|k| (!k.contains(' ') && tokens.contains(k)) || (k.contains(' ') && low.contains(k)));
 
     if !approve && !cancel {
         return None;
@@ -3549,13 +3651,20 @@ pub fn check_spoken_confirmation_shortcut(
         .into_iter()
         .filter_map(|p| serde_json::to_value(p).ok())
         .collect();
+    let mut ui_cmds: Vec<Value> = Vec::new();
+    if let Some(ui_cmd) = rcpt.get("ui_command").filter(|v| !v.is_null()) {
+        ui_cmds.push(ui_cmd.clone());
+    }
+    if pending.kind == "model_switch" {
+        ui_cmds.push(json!({"type": "config_updated"}));
+    }
     Some(json!({
         "reply": reason,
         "provider_used": "system_confirmation_gate",
         "mood": if approve { "FOCUSED" } else { "CALM" },
         "receipts": [rcpt],
         "saved_memories": [],
-        "ui_commands": [{"type": "config_updated"}],
+        "ui_commands": ui_cmds,
         "pending_confirmations": remaining,
     }))
 }
@@ -3578,6 +3687,53 @@ fn demo_reply(compiled: &CompiledPrompt, ctx: &ToolContext<'_>) -> Value {
             "receipts": [],
             "saved_memories": [],
             "ui_commands": [],
+        });
+    }
+    if let Some((_tn, args)) = detect_quantum_route_fallback_tool(&compiled.user_message, ctx) {
+        let dest = args["destination"].as_str().unwrap_or("Hurston");
+        let drive = "S2";
+        let route = plan_quantum_route(&ship.planet, dest, drive, ship.quantum_fuel_pct);
+        let target_node = route["holo_route"]["to_node"].as_str().unwrap_or(dest);
+        let system = route["holo_route"]["system"].as_str().unwrap_or("Stanton");
+        let dest_name = route["destination"].as_str().unwrap_or(dest);
+        let distance_gm = route["distance_gm"].as_f64().unwrap_or(0.0);
+        let travel_sec = route["estimated_seconds"].as_f64().unwrap_or(60.0);
+        let fuel_req = route["fuel_required_pct"].as_f64().unwrap_or(0.0);
+        let ui = json!({
+            "cmd_id": format!("route_{}", &Uuid::new_v4().simple().to_string()[..6]),
+            "type": "hologram_command",
+            "action": "plot_route",
+            "system": system,
+            "target": target_node,
+            "route": route["holo_route"],
+        });
+        let rcpt = ctx.executor.queue_quantum_route_confirmation(
+            &ship.planet,
+            dest,
+            dest_name,
+            system,
+            drive,
+            distance_gm,
+            travel_sec,
+            fuel_req,
+            target_node,
+            ui,
+            "demo_copilot",
+        );
+        let pending: Vec<Value> = ctx
+            .executor
+            .list_pending()
+            .into_iter()
+            .filter_map(|p| serde_json::to_value(p).ok())
+            .collect();
+        return json!({
+            "reply": rcpt["reason"].as_str().unwrap_or("Confirm setting quantum route?"),
+            "provider_used": "offline_demo_copilot",
+            "mood": "FOCUSED",
+            "receipts": [rcpt],
+            "saved_memories": [],
+            "ui_commands": [],
+            "pending_confirmations": pending,
         });
     }
     let low = compiled.user_message.to_lowercase();
@@ -4318,6 +4474,34 @@ fn extract_terminal_or_location_with_ctx(utterance: &str, ctx: Option<&ToolConte
         }
     }
 
+    let short_known: &[(&str, &str)] = &[
+        ("everus", "Everus Harbor"),
+        ("seraphim", "Seraphim"),
+        ("tressler", "Port Tressler"),
+        ("baijini", "Baijini Point"),
+        ("babbage", "New Babbage"),
+        ("bloom", "Bloom"),
+        ("monox", "Monox"),
+        ("terminus", "Terminus"),
+        ("delamar", "Delamar"),
+        ("yela", "Yela"),
+        ("daymar", "Daymar"),
+        ("cellin", "Cellin"),
+        ("lyria", "Lyria"),
+        ("wala", "Wala"),
+        ("aberdeen", "Aberdeen"),
+        ("arial", "Arial"),
+    ];
+    let toks: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for &(pat, label) in short_known {
+        if toks.contains(&pat) {
+            return label.to_string();
+        }
+    }
+
     if let Some(m) = AT_TERMINAL_RE.captures(utterance).and_then(|c| c.get(1)) {
         let cand = m.as_str().trim();
         let cl = cand.to_lowercase();
@@ -4374,6 +4558,160 @@ fn parse_k_number(raw_num: &str, k_suffix: Option<&str>) -> Option<f64> {
     }
 }
 
+fn spoken_word_qty(w: &str) -> Option<f64> {
+    let norm = w
+        .trim()
+        .to_lowercase()
+        .replace('-', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match norm.as_str() {
+        "a" | "one" => Some(1.0),
+        "half" | "half a" | "half an" => Some(0.5),
+        "one and a half" => Some(1.5),
+        "two" => Some(2.0),
+        "two and a half" => Some(2.5),
+        "three" => Some(3.0),
+        "four" => Some(4.0),
+        "five" => Some(5.0),
+        "six" => Some(6.0),
+        "seven" => Some(7.0),
+        "eight" => Some(8.0),
+        "nine" => Some(9.0),
+        "ten" => Some(10.0),
+        "fifteen" => Some(15.0),
+        "twenty" => Some(20.0),
+        "twenty five" => Some(25.0),
+        "thirty" => Some(30.0),
+        "forty" => Some(40.0),
+        "fifty" => Some(50.0),
+        "sixty" => Some(60.0),
+        "seventy" => Some(70.0),
+        "eighty" => Some(80.0),
+        "ninety" => Some(90.0),
+        "hundred" | "a hundred" | "one hundred" => Some(100.0),
+        "two hundred" => Some(200.0),
+        "two fifty" | "two hundred fifty" => Some(250.0),
+        "three hundred" => Some(300.0),
+        "four hundred" => Some(400.0),
+        "five hundred" => Some(500.0),
+        "six hundred" => Some(600.0),
+        "seven hundred" => Some(700.0),
+        "eight hundred" => Some(800.0),
+        "nine hundred" => Some(900.0),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_spoken_budget_auec(utterance: &str, in_planning: bool) -> Option<i64> {
+    static SPOKEN_MULT_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(half(?:\s+an?)?|one\s+and\s+a\s+half|two\s+and\s+a\s+half|a\s+hundred|one\s+hundred|two\s+hundred\s+fifty|two\s+hundred|two\s+fifty|three\s+hundred|four\s+hundred|five\s+hundred|six\s+hundred|seven\s+hundred|eight\s+hundred|nine\s+hundred|twenty[\s-]five|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|a)\s+(million|mil|thousand)\b").unwrap()
+    });
+    static NUM_UNIT_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(\d[\d,]*(?:\.\d+)?)\s*(k|m|mil|million|thousand)\b").unwrap()
+    });
+    static EXPLICIT_CUR_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:\b(\d[\d,]*(?:\.\d+)?)\s*(k|m|mil|million|thousand)?\s*(?:auec|credits?|creds?)\b|\b(?:budget|allocate|allocated|allocating|spending|spend|invest|investing|with|have|got)\b[^0-9]{0,18}(\d[\d,]*(?:\.\d+)?)\s*(k|m|mil|million|thousand)?\b)").unwrap()
+    });
+    static BARE_NUM_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(\d[\d,]*(?:\.\d+)?)\s*(k|m)?\b").unwrap()
+    });
+
+    if let Some(c) = SPOKEN_MULT_RE.captures(utterance) {
+        if let (Some(qty_m), Some(unit_m)) = (c.get(1), c.get(2)) {
+            if let Some(qty) = spoken_word_qty(qty_m.as_str()) {
+                let mult = match unit_m.as_str().to_lowercase().as_str() {
+                    "million" | "mil" => 1_000_000.0,
+                    "thousand" => 1_000.0,
+                    _ => 1.0,
+                };
+                let val = (qty * mult).round() as i64;
+                if (1_000..=10_000_000_000).contains(&val) {
+                    return Some(val);
+                }
+            }
+        }
+    }
+
+    for c in NUM_UNIT_RE.captures_iter(utterance) {
+        if let (Some(num_m), Some(unit_m)) = (c.get(1), c.get(2)) {
+            let tail = utterance[unit_m.end()..].trim_start().to_lowercase();
+            if tail.starts_with("/s") || tail.starts_with("scu") || tail.starts_with("leg") {
+                continue;
+            }
+            let cleaned: String = num_m
+                .as_str()
+                .chars()
+                .filter(|ch| ch.is_ascii_digit() || *ch == '.')
+                .collect();
+            if let Ok(n) = cleaned.parse::<f64>() {
+                let mult = match unit_m.as_str().to_lowercase().as_str() {
+                    "m" | "mil" | "million" => 1_000_000.0,
+                    "k" | "thousand" => 1_000.0,
+                    _ => 1.0,
+                };
+                let val = (n * mult).round() as i64;
+                if (1_000..=10_000_000_000).contains(&val) {
+                    return Some(val);
+                }
+            }
+        }
+    }
+
+    for c in EXPLICIT_CUR_RE.captures_iter(utterance) {
+        let (num_m, unit_m) = if let Some(m) = c.get(1) {
+            (m, c.get(2))
+        } else if let Some(m) = c.get(3) {
+            (m, c.get(4))
+        } else {
+            continue;
+        };
+        let end_idx = unit_m.map(|u| u.end()).unwrap_or(num_m.end());
+        let tail = utterance[end_idx..].trim_start().to_lowercase();
+        if tail.starts_with("scu") || tail.starts_with("leg") || tail.starts_with("gm") {
+            continue;
+        }
+        let cleaned: String = num_m
+            .as_str()
+            .chars()
+            .filter(|ch| ch.is_ascii_digit() || *ch == '.')
+            .collect();
+        if let Ok(n) = cleaned.parse::<f64>() {
+            let mult = match unit_m.map(|u| u.as_str().to_lowercase()).as_deref() {
+                Some("m" | "mil" | "million") => 1_000_000.0,
+                Some("k" | "thousand") => 1_000.0,
+                _ => 1.0,
+            };
+            let val = (n * mult).round() as i64;
+            if (1_000..=10_000_000_000).contains(&val) {
+                return Some(val);
+            }
+        }
+    }
+
+    if in_planning {
+        for c in BARE_NUM_RE.captures_iter(utterance) {
+            if let Some(num_m) = c.get(1) {
+                let unit_m = c.get(2);
+                let end_idx = unit_m.map(|u| u.end()).unwrap_or(num_m.end());
+                let tail = utterance[end_idx..].trim_start().to_lowercase();
+                if tail.starts_with("scu") || tail.starts_with("leg") || tail.starts_with("size") {
+                    continue;
+                }
+                if let Some(v) = parse_k_number(num_m.as_str(), unit_m.map(|u| u.as_str())) {
+                    let val = v.round() as i64;
+                    if (5_000..=10_000_000_000).contains(&val) {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 struct UtteranceTradeHints {
     ship_name: Option<String>,
     cargo_scu: Option<i64>,
@@ -4386,11 +4724,12 @@ struct UtteranceTradeHints {
     commodity: Option<String>,
 }
 
-fn parse_trade_hints_from_utterance(utterance: &str, ctx: &ToolContext<'_>) -> UtteranceTradeHints {
+fn parse_trade_hints_from_utterance(
+    utterance: &str,
+    ctx: &ToolContext<'_>,
+    in_planning: bool,
+) -> UtteranceTradeHints {
     static SCU_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(\d{1,4})\s*scu\b").unwrap());
-    static BUDGET_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)(?:\b(\d[\d,]*(?:\.\d+)?)\s*(k|m)?\s*(?:aUEC\s*)?budget\b|\bbudget\b[^0-9]{0,12}(\d[\d,]*(?:\.\d+)?)\s*(k|m)?|\b(\d[\d,]*(?:\.\d+)?)\s*(k|m)?\s*aUEC\b|(?:with|have|got|spending)\s+(\d[\d,]*(?:\.\d+)?)\s*(k|m)\b)").unwrap()
-    });
     static LEGS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b([1-3])\s*-?\s*leg\b").unwrap());
 
     let low = utterance.trim().to_lowercase();
@@ -4398,19 +4737,7 @@ fn parse_trade_hints_from_utterance(utterance: &str, ctx: &ToolContext<'_>) -> U
         .captures(utterance)
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<i64>().ok());
-    let budget_auec = BUDGET_RE.captures(utterance).and_then(|c| {
-        if let Some(m) = c.get(1) {
-            parse_k_number(m.as_str(), c.get(2).map(|x| x.as_str())).map(|v| v.round() as i64)
-        } else if let Some(m) = c.get(3) {
-            parse_k_number(m.as_str(), c.get(4).map(|x| x.as_str())).map(|v| v.round() as i64)
-        } else if let Some(m) = c.get(5) {
-            parse_k_number(m.as_str(), c.get(6).map(|x| x.as_str())).map(|v| v.round() as i64)
-        } else if let Some(m) = c.get(7) {
-            parse_k_number(m.as_str(), c.get(8).map(|x| x.as_str())).map(|v| v.round() as i64)
-        } else {
-            None
-        }
-    });
+    let budget_auec = parse_spoken_budget_auec(utterance, in_planning);
     let num_legs = LEGS_RE
         .captures(utterance)
         .and_then(|c| c.get(1))
@@ -4438,11 +4765,34 @@ fn parse_trade_hints_from_utterance(utterance: &str, ctx: &ToolContext<'_>) -> U
     } else {
         None
     };
+    let mut starting_location = extract_terminal_or_location_with_ctx(utterance, Some(ctx));
+    if starting_location.is_empty()
+        && in_planning
+        && [
+            "anywhere",
+            "any location",
+            "any planet",
+            "doesn't matter",
+            "doesnt matter",
+            "don't care",
+            "dont care",
+            "wherever",
+        ]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        let fallback_planet = resolve_active_planet(ctx);
+        starting_location = if fallback_planet.trim().is_empty() {
+            "Stanton".to_string()
+        } else {
+            fallback_planet
+        };
+    }
     UtteranceTradeHints {
         ship_name: extract_ship_mention(utterance, ctx),
         cargo_scu,
         budget_auec,
-        starting_location: extract_terminal_or_location_with_ctx(utterance, Some(ctx)),
+        starting_location,
         system_filter,
         max_risk,
         allow_illegal,
@@ -4457,6 +4807,8 @@ fn is_non_economy_utterance(low: &str) -> bool {
         "power plant", "cooler", "missile", "loadout", "hardpoint", "ship viewer",
         "fight", "fighting", "combat", "bounty", "tactical", "dogfight", "enemy", "threat",
         "pirate", "tips", "quantanium", "mining", "hologram", "plot a route", "plot route",
+        "plot a course", "plot course", "set a route", "set route", "set a quantum route",
+        "set quantum route", "set course", "set a course", "set destination", "navigate to",
         "quantum route", "switched to", "i switched", "claim my", "destroyed",
         "shopping list", "cart", "hangar", "fleet",
     ];
@@ -4478,7 +4830,9 @@ pub(crate) fn should_force_economy_tx_tool(utterance: &str, ctx: &ToolContext<'_
         return None;
     }
 
-    let hints = parse_trade_hints_from_utterance(utterance, ctx);
+    let existing_planning = ctx.store.get_active_trade_plan().filter(|p| p.status == "PLANNING");
+    let in_planning = existing_planning.is_some();
+    let hints = parse_trade_hints_from_utterance(utterance, ctx, in_planning);
     let mut commodity = hints.commodity.clone();
     let term_loc = hints.starting_location.clone();
     let parsed_price = extract_price_from_utterance(utterance);
@@ -4580,37 +4934,113 @@ pub(crate) fn should_force_economy_tx_tool(utterance: &str, ctx: &ToolContext<'_
         }
     }
 
-    let is_planning = ctx
-        .store
-        .get_active_trade_plan()
-        .map(|p| p.status == "PLANNING")
-        .unwrap_or(false);
-    let ship_known = hints.ship_name.is_some()
+    let is_planning = in_planning;
+    let merged_ship_known = hints.ship_name.is_some()
         || hints.cargo_scu.is_some()
+        || existing_planning
+            .as_ref()
+            .map(|p| !p.ship_name.trim().is_empty() || p.cargo_scu > 0)
+            .unwrap_or(false)
         || !resolve_active_ship(ctx).is_empty();
-    if is_planning && (hints.budget_auec.is_some() || hints.cargo_scu.is_some()) && ship_known {
-        return Some((
-            "manage_trade_plan".into(),
-            json!({
-                "action": "generate_and_activate",
-                "ship_name": hints.ship_name.unwrap_or_default(),
-                "cargo_scu": hints.cargo_scu.unwrap_or(0),
-                "budget_auec": hints.budget_auec.unwrap_or(0),
-                "starting_location": term_loc,
-                "system_filter": hints.system_filter,
-                "allow_illegal": hints.allow_illegal.unwrap_or(false),
-                "max_risk": hints.max_risk.unwrap_or_else(|| "Medium".into()),
-                "commodity_preference": commodity.unwrap_or_default(),
-                "num_legs": hints.num_legs.unwrap_or(2),
-            }),
-        ));
+    let merged_budget_known = hints.budget_auec.is_some()
+        || existing_planning.as_ref().map(|p| p.budget_auec > 0).unwrap_or(false);
+    let merged_start_known = !term_loc.is_empty()
+        || existing_planning
+            .as_ref()
+            .map(|p| !p.starting_location.trim().is_empty())
+            .unwrap_or(false);
+
+    if is_planning && (hints.budget_auec.is_some() || hints.cargo_scu.is_some()) {
+        let act = if merged_ship_known && merged_budget_known && merged_start_known {
+            "generate_and_activate"
+        } else {
+            "start_planning"
+        };
+        let mut obj = json!({
+            "action": act,
+            "ship_name": hints.ship_name.unwrap_or_default(),
+            "cargo_scu": hints.cargo_scu.unwrap_or(0),
+            "budget_auec": hints.budget_auec.unwrap_or(0),
+            "starting_location": term_loc,
+            "system_filter": hints.system_filter,
+            "commodity_preference": commodity.unwrap_or_default(),
+            "num_legs": hints.num_legs.unwrap_or(2),
+        });
+        if let Some(ill) = hints.allow_illegal {
+            obj["allow_illegal"] = json!(ill);
+        }
+        if let Some(mr) = hints.max_risk {
+            obj["max_risk"] = json!(mr);
+        }
+        return Some(("manage_trade_plan".into(), obj));
     }
     None
 }
 
-pub(crate) fn detect_economy_fallback_tool(utterance: &str, ctx: &ToolContext<'_>) -> Option<(String, Value)> {
+pub(crate) fn detect_quantum_route_fallback_tool(utterance: &str, ctx: &ToolContext<'_>) -> Option<(String, Value)> {
     let low = utterance.trim().to_lowercase();
     if low.is_empty() {
+        return None;
+    }
+    if ["trade route", "cargo route", "trade run", "cargo run", "upgrade", "shopping list", "hardpoint"]
+        .iter()
+        .any(|w| low.contains(w))
+    {
+        return None;
+    }
+    let nav_cues = [
+        "set a quantum route",
+        "set quantum route",
+        "set a route",
+        "set route",
+        "set course",
+        "set a course",
+        "set destination",
+        "plot a route",
+        "plot route",
+        "plot a course",
+        "plot course",
+        "quantum route to",
+        "navigate to",
+        "take me to",
+        "jump to",
+        "course to",
+    ];
+    if !nav_cues.iter().any(|c| low.contains(c)) {
+        return None;
+    }
+    let mut dest = extract_terminal_or_location_with_ctx(utterance, Some(ctx));
+    if dest.is_empty() {
+        for (pat, label) in [
+            ("pyro gateway", "Pyro Gateway"),
+            ("nyx gateway", "Nyx Gateway"),
+            ("stanton gateway", "Stanton Gateway"),
+            ("glaciem", "Glaciem Ring"),
+            ("pyro", "Pyro"),
+            ("nyx", "Nyx"),
+            ("stanton", "Crusader"),
+        ] {
+            if low.contains(pat) {
+                dest = label.to_string();
+                break;
+            }
+        }
+    }
+    if dest.is_empty() {
+        return None;
+    }
+    Some((
+        "plan_quantum_route".into(),
+        json!({
+            "destination": dest,
+            "require_confirmation": true,
+        }),
+    ))
+}
+
+pub(crate) fn detect_economy_fallback_tool(utterance: &str, ctx: &ToolContext<'_>) -> Option<(String, Value)> {
+    let low = utterance.trim().to_lowercase();
+    if low.is_empty() || detect_quantum_route_fallback_tool(utterance, ctx).is_some() {
         return None;
     }
     if let Some(tx_hit) = should_force_economy_tx_tool(utterance, ctx) {
@@ -4620,7 +5050,9 @@ pub(crate) fn detect_economy_fallback_tool(utterance: &str, ctx: &ToolContext<'_
         return None;
     }
 
-    let hints = parse_trade_hints_from_utterance(utterance, ctx);
+    let existing_planning = ctx.store.get_active_trade_plan().filter(|p| p.status == "PLANNING");
+    let active_planning = existing_planning.is_some();
+    let hints = parse_trade_hints_from_utterance(utterance, ctx, active_planning);
     let commodity = hints.commodity.clone();
     let term_loc = hints.starting_location.clone();
 
@@ -4655,11 +5087,6 @@ pub(crate) fn detect_economy_fallback_tool(utterance: &str, ctx: &ToolContext<'_
     // 4. Trade planning interview vs generating active plan
     let scu_opt = hints.cargo_scu;
     let budget_opt = hints.budget_auec;
-    let active_planning = ctx
-        .store
-        .get_active_trade_plan()
-        .map(|p| p.status == "PLANNING")
-        .unwrap_or(false);
     let wants_trade_start = low.contains("do some trading")
         || low.contains("some cargo trading")
         || low.contains("cargo trading")
@@ -4668,12 +5095,28 @@ pub(crate) fn detect_economy_fallback_tool(utterance: &str, ctx: &ToolContext<'_
         || low.contains("wanna trade")
         || low.contains("trade today")
         || low.contains("plan a trade")
+        || low.contains("optimize a trade")
+        || low.contains("optimize trade")
+        || low.contains("optimize my trade")
+        || low.contains("best trade route")
+        || low.contains("find a trade route")
+        || low.contains("find me a trade route")
+        || low.contains("profitable trade route")
+        || low.contains("plan a trade route")
+        || low.contains("cargo route")
+        || low.contains("trade route")
         || low.contains("cargo run today");
 
     let has_trade_answer = scu_opt.is_some()
         || budget_opt.is_some()
+        || hints.ship_name.is_some()
+        || !term_loc.is_empty()
+        || !hints.system_filter.is_empty()
         || low.contains("scu")
         || low.contains("auec")
+        || low.contains("credits")
+        || low.contains("million")
+        || low.contains("mil")
         || low.contains("budget")
         || low.contains("safe")
         || low.contains("legal")
@@ -4682,46 +5125,48 @@ pub(crate) fn detect_economy_fallback_tool(utterance: &str, ctx: &ToolContext<'_
         || low.contains("trade")
         || low.contains("cargo")
         || low.contains("haul")
+        || low.contains("anywhere")
+        || low.contains("doesn't matter")
         || commodity.is_some();
 
-    if active_planning && has_trade_answer {
-        return Some((
-            "manage_trade_plan".into(),
-            json!({
-                "action": "generate_and_activate",
-                "ship_name": hints.ship_name.unwrap_or_default(),
-                "cargo_scu": scu_opt.unwrap_or(0),
-                "budget_auec": budget_opt.unwrap_or(0),
-                "starting_location": term_loc,
-                "system_filter": hints.system_filter,
-                "allow_illegal": hints.allow_illegal.unwrap_or(false),
-                "max_risk": hints.max_risk.unwrap_or_else(|| "Medium".into()),
-                "commodity_preference": commodity.unwrap_or_default(),
-                "num_legs": hints.num_legs.unwrap_or(2),
-            }),
-        ));
-    }
+    let merged_ship_known = hints.ship_name.is_some()
+        || scu_opt.is_some()
+        || existing_planning
+            .as_ref()
+            .map(|p| !p.ship_name.trim().is_empty() || p.cargo_scu > 0)
+            .unwrap_or(false)
+        || !resolve_active_ship(ctx).is_empty();
+    let merged_budget_known = budget_opt.is_some()
+        || existing_planning.as_ref().map(|p| p.budget_auec > 0).unwrap_or(false);
+    let merged_start_known = !term_loc.is_empty()
+        || existing_planning
+            .as_ref()
+            .map(|p| !p.starting_location.trim().is_empty())
+            .unwrap_or(false);
 
-    if wants_trade_start {
-        let ship_known = hints.ship_name.is_some() || !resolve_active_ship(ctx).is_empty();
-        if budget_opt.is_some() && (scu_opt.is_some() || ship_known) {
-            return Some((
-                "manage_trade_plan".into(),
-                json!({
-                    "action": "generate_and_activate",
-                    "ship_name": hints.ship_name.unwrap_or_default(),
-                    "cargo_scu": scu_opt.unwrap_or(0),
-                    "budget_auec": budget_opt.unwrap_or(500_000),
-                    "starting_location": term_loc,
-                    "system_filter": hints.system_filter,
-                    "allow_illegal": hints.allow_illegal.unwrap_or(false),
-                    "max_risk": hints.max_risk.unwrap_or_else(|| "Medium".into()),
-                    "commodity_preference": commodity.unwrap_or_default(),
-                    "num_legs": hints.num_legs.unwrap_or(2),
-                }),
-            ));
+    if (active_planning && has_trade_answer) || wants_trade_start {
+        let act = if merged_ship_known && merged_budget_known && merged_start_known {
+            "generate_and_activate"
+        } else {
+            "start_planning"
+        };
+        let mut obj = json!({
+            "action": act,
+            "ship_name": hints.ship_name.unwrap_or_default(),
+            "cargo_scu": scu_opt.unwrap_or(0),
+            "budget_auec": budget_opt.unwrap_or(0),
+            "starting_location": term_loc,
+            "system_filter": hints.system_filter,
+            "commodity_preference": commodity.unwrap_or_default(),
+            "num_legs": hints.num_legs.unwrap_or(2),
+        });
+        if let Some(ill) = hints.allow_illegal {
+            obj["allow_illegal"] = json!(ill);
         }
-        return Some(("manage_trade_plan".into(), json!({"action": "start_planning"})));
+        if let Some(mr) = hints.max_risk {
+            obj["max_risk"] = json!(mr);
+        }
+        return Some(("manage_trade_plan".into(), obj));
     }
 
     None
@@ -4923,6 +5368,7 @@ pub async fn process_chat_turn(
 
     let potential_fallback = if allow_tools {
         detect_shipyard_fallback_tool(utterance, ctx)
+            .or_else(|| detect_quantum_route_fallback_tool(utterance, ctx))
             .or_else(|| detect_economy_fallback_tool(utterance, ctx))
             .or_else(|| detect_tactical_fallback_tool(utterance, ctx))
     } else {
@@ -5212,12 +5658,19 @@ pub async fn process_chat_turn(
                 tn == "manage_trade_plan"
                     && (out.contains("\"state\":\"PLANNING\"") || out.contains("\"state\": \"PLANNING\""))
             });
+            let has_quantum_pending = tool_results.iter().any(|(_, tn, out)| {
+                tn == "plan_quantum_route"
+                    && (out.contains("\"status\":\"PENDING_CONFIRMATION\"")
+                        || out.contains("\"status\": \"PENDING_CONFIRMATION\""))
+            });
             let relay_guidance = if has_hangar_only && !has_compat_check && has_hangar_lifecycle_detail {
                 "Relay this exact hangar fleet status or update concisely in 1-2 natural spoken sentences in character. If a ship is destroyed and unclaimed, mention where it was lost and offer to start an ASOP insurance claim. If a ship was removed or not owned, confirm cleanly—do NOT offer to open its 3D loadout or check upgrades. The tool ALREADY executed — speak ONLY plain natural prose to the pilot; NEVER write tool/function names, parentheses, or spoken_reply=... syntax. End with [MOOD:TAG]."
             } else if has_hangar_only && !has_compat_check {
                 "Confirm this hangar/active-ship update concisely in 1-2 short spoken sentences in character (mention ship role or SCU if present, and offer to open the 3D loadout or check upgrades). Do NOT recite every hardpoint slot unless asked. The tool ALREADY executed — speak ONLY plain natural prose to the pilot; NEVER write tool/function names, parentheses, or spoken_reply=... syntax. End with [MOOD:TAG]."
             } else if has_planning_interview {
-                "Ask ONLY 1-2 brief, natural spoken questions to gather missing trading preferences from missing_fields (ship or cargo SCU, budget, starting area, legal/safe vs higher-risk preference). For any empty, 0, or unset field, NEVER invent or mention placeholder numbers such as 500k, 96 SCU, or Crusader. The tool ALREADY executed — speak ONLY plain natural prose to the pilot; NEVER write tool/function names, parentheses, or spoken_reply=... syntax. End with [MOOD:TAG]."
+                "Briefly acknowledge any fields already saved in known_* (such as known_budget_auec or known_ship or known_starting_location) and ask ONLY 1 short natural spoken question for the items in missing_fields. NEVER re-ask for budget/allocation if known_budget_auec > 0, NEVER ask about legal vs illegal cargo unless the pilot brings it up, and NEVER invent placeholder numbers such as 500k, 96 SCU, or Crusader. The tool ALREADY executed — speak ONLY plain natural prose to the pilot; NEVER write tool/function names, parentheses, or spoken_reply=... syntax. End with [MOOD:TAG]."
+            } else if has_quantum_pending {
+                "Ask the pilot concisely in 1-2 natural spoken sentences to confirm setting this quantum route (mention destination, distance in Gm, and ETA from the tool output, and say 'confirm' or 'yes' to lock it on the HoloDeck). Do NOT say the route is already locked. End with [MOOD:TAG]."
             } else if has_economy {
                 "Relay these exact verified economy/trade numbers naturally in 2-4 crisp spoken sentences in character. On price lookups, hedge certainty ('I can't be 100% certain, but according to my database...') and cite the data source & update age/date. Never mention ship hardpoints or PIP warnings. The tool ALREADY executed — speak ONLY plain natural prose to the pilot; NEVER write tool/function names, parentheses, or spoken_reply=... syntax. End with [MOOD:TAG]."
             } else if has_tactical {
