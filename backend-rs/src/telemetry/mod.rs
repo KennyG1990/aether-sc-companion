@@ -2,6 +2,7 @@ pub mod actions;
 pub mod api_watcher;
 pub mod gamelog;
 pub mod grpc_bridge;
+pub mod grpc_stream;
 pub mod hosas;
 pub mod keybinds;
 pub mod sandbox_ops;

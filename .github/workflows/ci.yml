@@ -1,0 +1,88 @@
+name: AETHER Windows CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+jobs:
+  frontend-build:
+    name: Frontend TypeScript & Vite Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install and Build SPA
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+  rust-test:
+    name: Rust Backend Test Suite
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build Embedded Frontend Assets
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Cargo Test Suite
+        run: cargo test --manifest-path backend-rs/Cargo.toml
+
+  python-parity:
+    name: Python Parity Test Suite
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Dependencies and Run Pytest
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+          python -m pytest tests -q
+
+  privacy-gate:
+    name: Public-Repo Privacy Gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Scan Tracked Files for Secrets & Host Paths
+        run: |
+          python -c '
+          import pathlib, re, subprocess
+          pat = re.compile(r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-or-v1-[a-f0-9]{20,}|app\.notion\.com|file:///C:/Users/|C:\\Users\\(?!You\\|YourName\\|<user>\\)[A-Za-z0-9._-]+\\)")
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          hits = []
+          for f in files:
+              if f == ".github/workflows/ci.yml":
+                  continue
+              p = pathlib.Path(f)
+              if not p.is_file() or p.suffix.lower() in {".png", ".ico", ".svg", ".bin", ".exe"}:
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              for i, line in enumerate(txt.splitlines(), 1):
+                  if pat.search(line):
+                      hits.append(f"{f}:{i}")
+          print("PRIVACY_SCAN_HITS=", len(hits))
+          if hits:
+              raise SystemExit(f"Blocked privacy hits: {hits}")
+          '
