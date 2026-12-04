@@ -32,7 +32,7 @@ const ASTRO_NODES: &[AstroNode] = &[
         holo_key: "Hurston",
         x_gm: 12.85,
         z_gm: 0.0,
-        aliases: &["lorville", "everus", "everus harbor", "arial", "aberdeen", "magda", "ita", "hur-l1", "hur-l2"],
+        aliases: &["lorville", "everus", "everus harbor", "arial", "aberdeen", "magda", "ita", "hur-l1", "hur-l2", "hur-l3"],
     },
     AstroNode {
         key: "crusader",
@@ -41,7 +41,7 @@ const ASTRO_NODES: &[AstroNode] = &[
         holo_key: "Crusader",
         x_gm: -15.10,
         z_gm: 11.60,
-        aliases: &["orison", "seraphim", "yela", "grim hex", "grimhex", "daymar", "cellin", "cru-l1"],
+        aliases: &["orison", "seraphim", "yela", "grim hex", "grimhex", "daymar", "cellin", "cru-l1", "cru-l4", "cru-l5", "aaron halo"],
     },
     AstroNode {
         key: "arccorp",
@@ -50,7 +50,7 @@ const ASTRO_NODES: &[AstroNode] = &[
         holo_key: "ArcCorp",
         x_gm: -18.40,
         z_gm: -22.10,
-        aliases: &["area18", "area 18", "baijini", "baijini point", "lyria", "wala", "arc-l1"],
+        aliases: &["area18", "area 18", "baijini", "baijini point", "lyria", "wala", "arc-l1", "arc-l2", "arc-l4"],
     },
     AstroNode {
         key: "microtech",
@@ -59,7 +59,7 @@ const ASTRO_NODES: &[AstroNode] = &[
         holo_key: "MicroTech",
         x_gm: 22.40,
         z_gm: 37.10,
-        aliases: &["new babbage", "babbage", "tressler", "port tressler", "calliope", "clio", "euterpe", "mic-l1"],
+        aliases: &["new babbage", "babbage", "tressler", "port tressler", "calliope", "clio", "euterpe", "mic-l1", "mic-l2"],
     },
     AstroNode {
         key: "stanton_pyro_gate",
@@ -480,6 +480,456 @@ pub fn analyze_mining_rock(
         "estimated_payout_auec": est_payout,
         "estimated_value_auec": est_payout,
         "refinery_recommendation": "Dinyx Solventation (95% max yield, slowest) or Ferron Exchange (high yield, medium speed).",
+    })
+}
+
+fn format_price_line(market_prices: &Value, key: &str, fallback_auec: i64) -> String {
+    let entry = &market_prices[key];
+    let px = entry["price_sell"].as_f64().unwrap_or(0.0);
+    if px > 0.0 {
+        let term = entry["terminal"].as_str().unwrap_or("market terminal");
+        let src = entry["source"].as_str().unwrap_or("UEX cache");
+        format!("{key} ~{:.0} aUEC/SCU at {term} ({src})", px)
+    } else {
+        format!("{key} (~{fallback_auec} aUEC/SCU baseline)")
+    }
+}
+
+pub fn plan_industrial_operation(
+    operation: &str,
+    ship_name: &str,
+    hangar_ships: &[String],
+    current_planet: &str,
+    system_hint: &str,
+    method_hint: &str,
+    market_prices: &Value,
+) -> Value {
+    let op = if operation.trim().eq_ignore_ascii_case("salvage") {
+        "salvage"
+    } else {
+        "mining"
+    };
+    let ship_trim = ship_name.trim();
+    let ship_low = ship_trim.to_lowercase();
+    let method_low = method_hint.trim().to_lowercase();
+
+    let is_ship_miner_name = |s: &str| {
+        let l = s.to_lowercase();
+        l.contains("prospector")
+            || l.contains("mole")
+            || l.contains("golem")
+            || l.contains("arrastra")
+            || l.contains("orion")
+    };
+    let is_surface_miner_name = |s: &str| {
+        let l = s.to_lowercase();
+        l.contains("roc") || l.contains("atls geo") || l == "geo"
+    };
+    let is_salvager_name = |s: &str| {
+        let l = s.to_lowercase();
+        l.contains("vulture") || l.contains("fortune") || l.contains("reclaimer")
+    };
+    let is_vehicle_carrier_name = |s: &str| {
+        let l = s.to_lowercase();
+        [
+            "cutlass",
+            "nomad",
+            "freelancer",
+            "constellation",
+            "connie",
+            "corsair",
+            "zeus",
+            "c1",
+            "spirit",
+            "starlancer",
+            "mercury",
+            "msr",
+            "c2",
+            "m2",
+            "a2",
+            "valkyrie",
+            "asgard",
+            "400i",
+            "600i",
+            "carrack",
+            "caterpillar",
+            "polaris",
+        ]
+        .iter()
+        .any(|k| l.contains(k))
+    };
+
+    let region_node = if !system_hint.trim().is_empty() {
+        resolve_astro_node(system_hint, "crusader")
+    } else if !current_planet.trim().is_empty() {
+        resolve_astro_node(current_planet, "crusader")
+    } else {
+        node_by_key("crusader")
+    };
+
+    let owned_ship_miner = hangar_ships.iter().find(|s| is_ship_miner_name(s)).cloned();
+    let owned_surface_miner = hangar_ships.iter().find(|s| is_surface_miner_name(s)).cloned();
+    let owned_salvager = hangar_ships.iter().find(|s| is_salvager_name(s)).cloned();
+
+    let no_mission_api_note = "Star Citizen does not expose mobiGlas contracts to EAC-safe telemetry, and both open-space mining and Lagrange debris-panel salvaging require zero contract buy-in.";
+
+    if op == "mining" {
+        let method = if method_low == "roc"
+            || (method_low == "auto" && !ship_trim.is_empty() && is_surface_miner_name(ship_trim))
+        {
+            "roc"
+        } else if method_low == "hand" {
+            "hand"
+        } else {
+            "ship"
+        };
+
+        let (readiness, ship_assessment) = if ship_trim.is_empty() {
+            (
+                "SHIP_UNKNOWN",
+                "No active hull is set yet — if you don't own a Prospector or MOLE, rent a MISC Prospector (~51k aUEC/day) at any Refinery Deck or grab a Greycat ROC (~4.5k aUEC/day) with a carrier.".to_string(),
+            )
+        } else if is_ship_miner_name(ship_trim) {
+            if ship_low.contains("mole") {
+                (
+                    "READY_SHIP_MINER",
+                    format!("{ship_trim} is combat-free and mining-ready (3x S2 turrets — fit Helix II center + Hofstede-S2 wings and pack a Sabir gadget for high-mass Quantanium boulders)."),
+                )
+            } else {
+                (
+                    "READY_SHIP_MINER",
+                    format!("{ship_trim} is mining-ready (S1 head — run a Hofstede-S1 or Helix I + Rieger-C3 module and carry a Sabir gadget for dense rocks)."),
+                )
+            }
+        } else if is_surface_miner_name(ship_trim) {
+            (
+                "READY_SURFACE_MINER",
+                format!("{ship_trim} is set for surface gem mining — load it into a vehicle carrier (Cutlass, Nomad, or C1) before heading planetside for Hadanite."),
+            )
+        } else if let Some(ref miner) = owned_ship_miner {
+            (
+                "SWITCH_TO_HANGAR_MINER",
+                format!("Your active {ship_trim} has no mining laser, but you already own a {miner} in your hangar — pull the {miner} from ASOP and run that instead."),
+            )
+        } else if let Some(ref roc) = owned_surface_miner {
+            if is_vehicle_carrier_name(ship_trim) {
+                (
+                    "READY_ROC_CARRIER",
+                    format!("Load your hangar {roc} directly into your {ship_trim} bay for high-margin Hadanite surface runs, or rent a Prospector (~51k aUEC/day) for asteroid ore."),
+                )
+            } else {
+                (
+                    "SWITCH_TO_HANGAR_MINER",
+                    format!("Your active {ship_trim} isn't a mining hull; pull your {roc} (with a carrier) or rent a MISC Prospector (~51k aUEC/day) at a Refinery Deck."),
+                )
+            }
+        } else if is_vehicle_carrier_name(ship_trim) {
+            (
+                "NEEDS_MINER_OR_ROC",
+                format!("{ship_trim} cannot ship-mine directly, but it fits a Greycat ROC (~4.5k aUEC/day rental) for Hadanite gem runs, or rent a MISC Prospector (~51k aUEC/day) at a Refinery Deck."),
+            )
+        } else {
+            (
+                "NON_MINER_SHIP",
+                format!("{ship_trim} has no mining laser or vehicle bay. Rent a MISC Prospector (~51k aUEC/day) at any Refinery Deck, or pack a Pyro RYT Multi-Tool + OreBit attachment for cave hand-mining."),
+            )
+        };
+
+        let (primary_zone, quantum_target, backup_zone, refinery_hub, target_materials, loadout_tips, risk_level, risk_notes) =
+            if method == "hand" {
+                (
+                    "Daymar Kudre Ore / Sand Caves (Crusader) or Hurston Caves",
+                    "Daymar",
+                    "Aberdeen Caves (pack Pembroke thermal suit)",
+                    "Any Stanton station commodity kiosk or prison exchange",
+                    "Hadanite, Aphorite, Dolivine, Janalite",
+                    "Equip Pyro RYT Multi-Tool + OreBit attachment, Novikov/Pembroke backpack, and flares; zero ship mining head required.",
+                    "Low",
+                    "Light FPS gear only; watch oxygen and cave exits.",
+                )
+            } else if method == "roc" {
+                if region_node.key == "hurston" {
+                    (
+                        "Aberdeen HDMS-Norgaard / Anderson surface clusters",
+                        "Aberdeen",
+                        "Arial or Daymar",
+                        "Lorville CBD / Everus Harbor",
+                        "Hadanite & Feynmaline surface gem nodes",
+                        "Pack a Pembroke thermal suit (Aberdeen is boiling hot), bring a Greycat ROC or ATLS GEO, and store gems in SCU boxes before banking.",
+                        "Low",
+                        "Low traffic outside major outposts; heat hazard without Pembroke armor.",
+                    )
+                } else {
+                    (
+                        "Daymar Dunlow Ridge / Brio's desert plains",
+                        "Daymar",
+                        "Aberdeen (Hurston — wear Pembroke thermal suit)",
+                        "Orison / Seraphim / Outpost terminals",
+                        "Hadanite surface gem clusters",
+                        "Scan for short-range 1000-2000 RS cluster pings in your carrier, drop the ROC, and mine only Hadanite/Feynmaline.",
+                        "Low",
+                        "Mild temperatures on Daymar; avoid landing directly next to hot Brio's salvage traffic.",
+                    )
+                }
+            } else if region_node.system == "Pyro" {
+                (
+                    "Bloom / Pyro V Asteroid Clusters & Monox Belts",
+                    "Bloom",
+                    "Pyro IV / V rocky moons",
+                    "Checkmate Station / Orbituary / Ruin Station",
+                    "Stileron, Riccite, Quantanium, Taranite",
+                    "Fit Helix or Hofstede + Sabir gadget, stay off straight QT lines between stations, and log Quantanium extractions immediately.",
+                    "High",
+                    "Zero Comm Array PvP sector — run silent, avoid OM markers, and haul refined ores out via Jump Gateway carefully.",
+                )
+            } else if region_node.system == "Nyx" {
+                (
+                    "Glaciem Asteroid Ring (Nyx)",
+                    "Glaciem Ring",
+                    "Delamar asteroid clusters",
+                    "Delamar / Levski",
+                    "Quantanium, Taranite, Bexalite, Gold",
+                    "Long-range belt scanning works best; bring a Sabir gadget for high-resistance Quantanium clusters.",
+                    "Medium-High",
+                    "Frontier belt traffic — watch radar contacts before settling on a rock.",
+                )
+            } else if region_node.key == "arccorp" {
+                (
+                    "Lyria frozen surface (Quantanium & Taranite clusters) + ARC-L1 belt",
+                    "Lyria",
+                    "Aaron Halo Belt (drop mid-QT between ARC-L1 and CRU-L1)",
+                    "ARC-L1 Wide Forest Refinery",
+                    "Quantanium, Taranite, Bexalite, Gold",
+                    "On Lyria look for multi-rock cluster signatures; refine at ARC-L1 using Dinyx Solventation (95% yield) or Ferron Exchange.",
+                    "Low-Medium",
+                    "Clear high-altitude scanning on Lyria; watch the 15:00 Quantanium volatile timer once extracted.",
+                )
+            } else if region_node.key == "hurston" {
+                (
+                    "HUR-L1 / Aaron Halo Belt (zero-atmo Quantanium & Taranite)",
+                    "HUR-L1",
+                    "Lyria or Aberdeen (ROC)",
+                    "HUR-L1 Green Glade / HUR-L2 Refinery",
+                    "Quantanium, Taranite, Bexalite, Gold",
+                    "Drop early mid-QT on the Aaron Halo line toward ARC-L1 for quiet multi-rock fields; refine at HUR-L1 with Dinyx Solventation or Ferron Exchange.",
+                    "Low",
+                    "Aaron Halo has virtually zero pirate traffic once away from station markers.",
+                )
+            } else if region_node.key == "microtech" {
+                (
+                    "MIC-L1 / MIC-L2 Asteroid Ring & Clio surface",
+                    "MIC-L1",
+                    "Calliope / Aaron Halo",
+                    "MIC-L1 Shallow Frontier Refinery",
+                    "Quantanium, Taranite, Bexalite, Gold",
+                    "Space asteroid hunting around MIC-L1 saves atmospheric fuel; use Dinyx Solventation at MIC-L1 for top net yield.",
+                    "Low",
+                    "Very quiet industrial sector; fast dock turnaround at MIC-L1.",
+                )
+            } else {
+                (
+                    "Yela Asteroid Belt (fast turnaround) or Aaron Halo",
+                    "Yela",
+                    "Lyria or Aaron Halo (drop mid-QT between CRU-L1 and ARC-L1)",
+                    "CRU-L1 Ambitious Dream Refinery (Grim HEX for emergency raw Quantanium drop)",
+                    "Quantanium, Taranite, Bexalite, Gold",
+                    "Look for cluster RS signatures (multiples of 1700/2000 asteroid pings or Lyria cluster spawns); refine at CRU-L1 with Dinyx Solventation or Ferron Exchange.",
+                    "Low-Medium",
+                    "Keep clear of Grim HEX direct QT lanes with volatile Quantanium; start the 15-minute timer the second you scoop it.",
+                )
+            };
+
+        let quant_line = format_price_line(market_prices, "Quantanium", 27_800);
+        let taranite_line = format_price_line(market_prices, "Taranite", 16_900);
+        let refinery_method = if method == "ship" {
+            format!("{refinery_hub} — use Dinyx Solventation (95% max yield, slowest) or Ferron Exchange (high yield, balanced time).")
+        } else {
+            format!("{refinery_hub} (direct gem commodity terminal — no refinery wait).")
+        };
+        let game_plan_steps = json!([
+            format!("Readiness: {ship_assessment}"),
+            format!("Zone & Targets: Quantum to {primary_zone} (backup: {backup_zone}). Focus on {target_materials} ({quant_line}; {taranite_line})."),
+            format!("Extraction & Banking: {loadout_tips} Bank/refine at {refinery_method}"),
+        ]);
+        let next_offer = format!("Want me to set a quantum route to {quantum_target}?");
+        let concise_summary = format!(
+            "Head to {primary_zone} for {target_materials} and refine at {refinery_hub}. {} {next_offer}",
+            if matches!(readiness, "READY_SHIP_MINER" | "READY_SURFACE_MINER") {
+                format!("Your {ship_trim} is good to mine now.")
+            } else {
+                ship_assessment.clone()
+            }
+        );
+        let full_briefing = format!(
+            "{no_mission_api_note} Readiness: {ship_assessment} Game plan: run {primary_zone} (backup {backup_zone}) targeting {target_materials} — {quant_line}. {loadout_tips} Drop ore at {refinery_hub} using Dinyx Solventation or Ferron Exchange (risk: {risk_level}). {next_offer}"
+        );
+
+        return json!({
+            "operation": "mining",
+            "method": method,
+            "readiness": readiness,
+            "active_ship": ship_trim,
+            "ship_assessment": ship_assessment,
+            "primary_zone": primary_zone,
+            "quantum_target": quantum_target,
+            "backup_zone": backup_zone,
+            "refinery_or_sell_hub": refinery_hub,
+            "refinery_or_sell_method": refinery_method,
+            "target_materials": target_materials,
+            "market_reference": [quant_line, taranite_line],
+            "loadout_tips": loadout_tips,
+            "risk_level": risk_level,
+            "risk_notes": risk_notes,
+            "game_plan_steps": game_plan_steps,
+            "no_mission_api_note": no_mission_api_note,
+            "next_offer": next_offer,
+            "concise_summary": concise_summary,
+            "full_briefing": full_briefing,
+        });
+    }
+
+    // Salvage Operations Planner
+    let method = if method_low == "contract" {
+        "contract"
+    } else {
+        "panel"
+    };
+    let (readiness, ship_assessment) = if ship_trim.is_empty() {
+        (
+            "SHIP_UNKNOWN",
+            "No active hull is set yet — for zero-fee RMC panel scraping bring a Drake Vulture or MISC Fortune (or crew an Aegis Reclaimer for heavy structural CMAT). Without a salvager, you can still strip ship guns/components from wrecks with a Tractor Beam.".to_string(),
+        )
+    } else if is_salvager_name(ship_trim) {
+        if ship_low.contains("reclaimer") {
+            (
+                "READY_HEAVY_SALVAGER",
+                format!("{ship_trim} is heavy salvage ready (420 SCU grid + fracture claw) — ideal for unverified hull wrecks and back-to-back RMC + Construction Materials runs."),
+            )
+        } else {
+            (
+                "READY_SALVAGER",
+                format!("{ship_trim} is salvage-ready (fit dual Abrade heads for fast wide-beam RMC scraping — stack 12 SCU grid + 13 SCU buffer before selling)."),
+            )
+        }
+    } else if let Some(ref salv) = owned_salvager {
+        (
+            "SWITCH_TO_HANGAR_SALVAGER",
+            format!("Your active {ship_trim} isn't a salvage hull, but you already own a {salv} in your hangar — pull the {salv} from ASOP for RMC panel runs."),
+        )
+    } else {
+        (
+            "NON_SALVAGE_SHIP",
+            format!("{ship_trim} lacks scraper heads for full RMC boxes (you'll want a Drake Vulture ~2.6M aUEC at Lorville New Deal or crew a Reclaimer). With just a {ship_trim}, you can run derelict wreck patrols to strip loose weapons/shields/cargo using a Tractor Beam + Cambio-Lite SRT."),
+        )
+    };
+
+    let (primary_zone, quantum_target, backup_zone, sell_hub, risk_level, risk_notes) =
+        if region_node.system == "Pyro" {
+            (
+                "Bloom / Monox Orbital Debris & Unverified Wreck Fields",
+                "Bloom",
+                "Pyro V belt clusters",
+                "Checkmate / Orbituary (or haul RMC back through Jump Gate to Stanton TDD for peak price)",
+                "High",
+                "Zero Comm Array PvP — scan first, keep QT spooled away from station lanes.",
+            )
+        } else if region_node.system == "Nyx" {
+            (
+                "Glaciem Asteroid Ring Wreck & Panel Clusters",
+                "Glaciem Ring",
+                "Delamar outer ring",
+                "Delamar / Levski TDD",
+                "Medium-High",
+                "Check radar contacts around derelict beacons.",
+            )
+        } else if region_node.key == "arccorp" {
+            (
+                "ARC-L1 / ARC-L2 Lagrange Debris Panel Fields",
+                "ARC-L1",
+                "Aaron Halo / Wala orbital debris",
+                "Area18 TDD (Baijini transit)",
+                "Low",
+                "Quiet Lagrange space; zero landing fees during scraping.",
+            )
+        } else if region_node.key == "hurston" {
+            (
+                "HUR-L1 / HUR-L2 Lagrange Debris Panel Fields",
+                "HUR-L1",
+                "Hurston asteroid clusters",
+                "Lorville CBD (Everus transfer or direct TDD landing)",
+                "Low",
+                "Quiet Lagrange debris; fast offload at Lorville CBD.",
+            )
+        } else if region_node.key == "microtech" {
+            (
+                "MIC-L1 / MIC-L2 Lagrange Debris Panel Fields",
+                "MIC-L1",
+                "Clio / Calliope wreck beacons",
+                "New Babbage TDD (Port Tressler transfer or direct Commons run)",
+                "Low",
+                "Lowest piracy risk sector in Stanton.",
+            )
+        } else {
+            (
+                "Yela Asteroid Belt & CRU-L1 / CRU-L4 Debris Panels",
+                "Yela",
+                "CRU-L1 / CRU-L5 Lagrange panel fields",
+                "Orison TDD (top RMC margin) or Grim HEX (fast no-atmo offload)",
+                "Low-Medium",
+                "Keep eyes on Yela / Grim HEX radar; avoid lingering AFK near asteroid markers.",
+            )
+        };
+
+    let rmc_line = if market_prices["Recycled Material Composite"]["price_sell"].as_f64().unwrap_or(0.0) > 0.0 {
+        format_price_line(market_prices, "Recycled Material Composite", 13_800)
+    } else {
+        format_price_line(market_prices, "RMC", 13_800)
+    };
+    let cmat_line = format_price_line(market_prices, "Construction Materials", 1_900);
+    let method_tip = if method == "contract" {
+        "Take Legal Salvage claims around Yela/Hurston or Unverified cleanup wrecks (no CrimeStat on cleanup ops), strip guns/cargo first, scrape all RMC, then fracture & disintegrate for CMAT."
+    } else {
+        "Zero-fee Panel Scraping: fly 10-20 km off a Lagrange station or into Yela Belt, ping space, and chase Radar Signatures (RS) that are exact multiples of 2,000 (2000, 4000, 6000, 8000, 10000) — those are pure hull panels yielding pure RMC!"
+    };
+    let game_plan_steps = json!([
+        format!("Readiness: {ship_assessment}"),
+        format!("Zone & Method: Quantum to {primary_zone} (backup: {backup_zone}). {method_tip}"),
+        format!("Targets & Offload: Scrape RMC ({rmc_line}) with dual Abrade heads; fracture leftover hulls for CMAT ({cmat_line}) if crewed. Sell at {sell_hub}."),
+    ]);
+    let next_offer = format!("Want me to set a quantum route to {quantum_target}?");
+    let concise_summary = format!(
+        "Hit {primary_zone} and scan RS multiples of 2,000 for free RMC panels ({rmc_line}), then sell at {sell_hub}. {} {next_offer}",
+        if matches!(readiness, "READY_SALVAGER" | "READY_HEAVY_SALVAGER") {
+            format!("Your {ship_trim} is ready to scrape.")
+        } else {
+            ship_assessment.clone()
+        }
+    );
+    let full_briefing = format!(
+        "{no_mission_api_note} Readiness: {ship_assessment} Game plan: fly to {primary_zone} (backup {backup_zone}). {method_tip} {rmc_line}. Sell at {sell_hub} (risk: {risk_level}). {next_offer}"
+    );
+
+    json!({
+        "operation": "salvage",
+        "method": method,
+        "readiness": readiness,
+        "active_ship": ship_trim,
+        "ship_assessment": ship_assessment,
+        "primary_zone": primary_zone,
+        "quantum_target": quantum_target,
+        "backup_zone": backup_zone,
+        "refinery_or_sell_hub": sell_hub,
+        "refinery_or_sell_method": format!("TDD Commodity Terminal at {sell_hub}"),
+        "target_materials": "RMC (Recycled Material Composite) panels + Construction Materials (CMAT)",
+        "market_reference": [rmc_line, cmat_line],
+        "loadout_tips": method_tip,
+        "risk_level": risk_level,
+        "risk_notes": risk_notes,
+        "game_plan_steps": game_plan_steps,
+        "no_mission_api_note": no_mission_api_note,
+        "next_offer": next_offer,
+        "concise_summary": concise_summary,
+        "full_briefing": full_briefing,
     })
 }
 
