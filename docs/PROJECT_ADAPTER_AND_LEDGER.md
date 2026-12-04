@@ -60,6 +60,14 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: GitHub README 1280x800 Showcase Gallery & Status Audit | Lane: LIGHT | Status: VERIFIED | Timestamp: 2026-12-03 23:28 America/Toronto
+BASELINE & RECONCILE: dev at 2a214fc; docs/assets held 4 legacy PNGs; README Roadmap stopped at v0.9.5 while SPEC-001..006 & QOL pass already landed on dev. no capability-map delta
+PLAN & EDIT: Capture 3 new clean 1280x800 PNGs on isolated :8786 + promote verified Ship Builder hardpoint capture into docs/assets/{aether-cig-api-monitor,aether-cig-proto-extractor,aether-shipyard-hardpoints,aether-systems-deck}.png; update README.md gallery, test counts, and Roadmap.
+VALIDATE & CLOSE: Visually inspected all 4 PNGs via read_file (0 personal handles/local paths, 0 UI overlap, 0 console/page/HTTP >=400 errors); clean :8786 teardown verified; staged privacy scan passed (STAGED_PRIVACY_HITS=0); pushed strictly to dev (main untouched at 003ec61).
+AAR: CLEAN: no AAR trigger fired; no durable lesson or risk delta.
+```
+
+```text
 Task: Ship Builder Crash Investigation & App-Wide QOL Stability Pass
 Lane: FULL | Timestamp: 2026-12-03 05:37 America/Toronto | Status: SPECIFIED -> VERIFIED
 
