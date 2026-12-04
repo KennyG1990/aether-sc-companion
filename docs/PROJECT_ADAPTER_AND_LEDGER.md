@@ -60,6 +60,28 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: Mining & Salvage Operations Planner + Real Conciseness / Verbosity Enforcement
+Lane: FULL | Timestamp: 2026-12-04 00:59 America/Toronto | Status: SPECIFIED -> VERIFIED
+
+BASELINE: git dev at d50714b (main at 003ec61); 69/69 Rust & 30/30 Python tests passing. User reported: (1) AETHER needed built-in mining & salvage game-plan assessment for casual requests ("I want to go mining" / "salvage") without relying on exposed in-game mobiGlas missions; (2) asking AETHER to make its answers more concise did not actually shorten replies.
+RECONCILE: Audited `backend-rs/src/config.rs`, `backend-rs/src/rag/compiler.rs`, `backend-rs/src/telemetry/tactical.rs`, `backend-rs/src/llm/router.rs`, and `backend-rs/src/main.rs`. Root causes `[REPRODUCED]`: (a) `router.rs` hardcoded `max_toks` (`420`/`560`) and Turn-2 `relay_guidance` sentence counts regardless of `persona.verbosity_pct`, and had no deterministic spoken verbosity directive handler or slider/label sync; (b) `analyze_mining_rock` only handled rock-math inputs, leaving general mining/salvage prompts ungrounded without any operations planner. Capability-map delta: added contract-free `plan_industrial_operation` (Mining & Salvage Game Plan engine) and end-to-end verbosity enforcement across config sync, prompt compilation, `max_tokens`, Turn-2 relay, SSE stream caps, and sentence budgeting.
+PLAN: Add bidirectional `verbosity_pct <-> verbosity` sync (`config.rs`, `main.rs`), `verbosity_pct`-driven `verbosity_rule` + Rule `2c` (`compiler.rs`), `plan_industrial_operation` (`tactical.rs`, expanding `ASTRO_NODES` belt/Lagrange aliases), `apply_inline_verbosity_directive` + `effective_max_tokens` + `enforce_concise_sentence_budget` + `detect_industrial_fallback_tool` + Turn 1/2/SSE/demo wiring (`router.rs`), and 2 comprehensive Rust test suites (`main.rs`), then verify via unit/parity tests, static-CRT EXE build, and isolated `:8786` HTTP + `1280x800` Chromium QA.
+IMPLEMENT:
+- Updated `backend-rs/src/config.rs` (`sync_verbosity_from_pct`, `sync_verbosity_pct_from_label`) and `backend-rs/src/main.rs` (bidirectional sync in `api_persona_post`, `api_persona_sliders`, `api_persona_interview_complete` + added `test_industrial_mining_and_salvage_game_plans_and_collisions` & `test_verbosity_concise_directive_persists_and_enforces_budget`).
+- Updated `backend-rs/src/rag/compiler.rs` (tiered `HARD CONCISENESS LOCK` / `Concise` / `Voice-first` / `Detailed` rules driven by `verbosity_pct`, Rule `2c` `plan_industrial_operation`, `Verbosity Mode` header).
+- Updated `backend-rs/src/telemetry/tactical.rs` (added `plan_industrial_operation` evaluating empty hull `SHIP_UNKNOWN`, carrier Prospector/ROC rentals, owned hangar miners/salvagers, Stanton/Pyro/Nyx zones, `2,000` RS panel salvage tip, refinery/TDD hubs, live SQLite UEX price enrichment, 3-step plans, and `concise_summary`/`full_briefing`).
+- Updated `backend-rs/src/llm/router.rs` (tool definition/executor + `detect_industrial_fallback_tool` + collision guards + `apply_inline_verbosity_directive` + dynamic `effective_max_tokens` + `enforce_concise_sentence_budget` + Turn-2/SSE/demo wiring).
+VALIDATE:
+- `cargo test --offline` (`backend-rs/`): 71 passed, 0 failed, 0 compiler warnings.
+- `python -m pytest tests -q` (`backend/`): 30 passed.
+- `.\build-exe.ps1`: exit 0 (`tsc -b && vite build` 1594 modules in 4.10s -> 0 errors), `dist/AETHER.exe` (17.98 MB), `--headless-smoke` exit 0, `CRT_DLL_IMPORTS= 0 []`.
+- Isolated `:8786` HTTP + Chromium `1280x800` QA (`AETHER_DATA_DIR=%TEMP%\aether_ind_concise_qa_8786`, demo mode): `"I want to go mining"` returned `Yela`/`CRU-L1` game plan (`929` chars -> `413` chars in concise mode); `"I want to go salvage"` returned `2,000` RS panel + `Orison TDD` plan (`940` chars); `"make your answers more concise"` locked `verbosity_pct` to `15%` (`CONFIRMED`, `config_updated`, `0px` overlap across HUD & `Persona` tab slider screenshot `final_step_747.png`, `0` HUD console errors, `0` HTTP `>=400` errors); `"set a route to Yela"` held cleanly at confirmation gate. Clean teardown verified (`LISTEN_8786=0`, `QA_DIR_EXISTS=False`, live `aether_settings.json` SHA256 & `Game.log` intact).
+REVIEW: All planned requirements & negative/collision guards verified. Honest EAC boundary preserved (`plan_industrial_operation` builds contract-free sandbox game plans from ship telemetry, hangar fleet, location, and SQLite UEX prices because SC does not expose mobiGlas contracts).
+CLOSE: Ready to push strictly to `origin/dev` (`main` untouched at `003ec61`). Suggested commit title: `feat(copilot): add mining & salvage operations planner and enforce concise verbosity`
+AAR: Triggers: 2 minor unit-test helper signature fixes in `main.rs`, `pytest` path lookup (`backend/tests`), and `IsDaemon` GUI-subsystem blocking via `| Out-Host` + checking `.engine` instead of `.ok` on `/api/health`. Sustain: testing both positive & negative fallback collisions (`analyze_mining_rock` vs `plan_industrial_operation` vs `economy_market_data` vs `plan_quantum_route`) and pairing HTTP telemetry with live `1280x800` Chromium verification. Highest-risk evidenced weakness: none.
+```
+
+```text
 Task: Multi-Turn Trade Route Allocation & Spoken Quantum Route Confirmation Gate
 Lane: FULL | Timestamp: 2026-12-04 00:32 America/Toronto | Status: SPECIFIED -> VERIFIED
 

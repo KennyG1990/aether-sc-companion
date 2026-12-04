@@ -1675,7 +1675,14 @@ async fn api_persona_get(State(st): State<Arc<AppState>>) -> Json<Value> {
 async fn api_persona_post(State(st): State<Arc<AppState>>, Json(profile): Json<PersonaProfile>) -> Json<Value> {
     let saved = {
         let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+        let old_verbosity = c.persona.verbosity.clone();
+        let old_pct = c.persona.verbosity_pct;
         c.persona = profile;
+        if c.persona.verbosity != old_verbosity && c.persona.verbosity_pct == old_pct {
+            c.persona.sync_verbosity_pct_from_label();
+        } else if c.persona.verbosity_pct != old_pct && c.persona.verbosity == old_verbosity {
+            c.persona.sync_verbosity_from_pct();
+        }
         c.save_to_disk();
         c.persona.clone()
     };
@@ -1692,7 +1699,10 @@ async fn api_persona_sliders(State(st): State<Arc<AppState>>, Json(patch): Json<
             if let Some(v) = patch["honesty_pct"].as_u64() { c.persona.honesty_pct = v.clamp(0, 100) as u8; }
             if let Some(v) = patch["sass_pct"].as_u64() { c.persona.sass_pct = v.clamp(0, 100) as u8; }
             if let Some(v) = patch["skepticism_pct"].as_u64() { c.persona.skepticism_pct = v.clamp(0, 100) as u8; }
-            if let Some(v) = patch["verbosity_pct"].as_u64() { c.persona.verbosity_pct = v.clamp(0, 100) as u8; }
+            if let Some(v) = patch["verbosity_pct"].as_u64() {
+                c.persona.verbosity_pct = v.clamp(0, 100) as u8;
+                c.persona.sync_verbosity_from_pct();
+            }
             if let Some(v) = patch["loyalty_pct"].as_u64() { c.persona.loyalty_pct = v.clamp(0, 100) as u8; }
         }
         c.save_to_disk();
@@ -1707,7 +1717,10 @@ async fn api_persona_interview_complete(State(st): State<Arc<AppState>>, Json(an
         if let Some(v) = answers.get("ai_name").filter(|s| !s.trim().is_empty()) { c.persona.ai_name = v.trim().into(); }
         if let Some(v) = answers.get("pilot_name").filter(|s| !s.trim().is_empty()) { c.persona.pilot_name = v.trim().into(); }
         if let Some(v) = answers.get("tone").filter(|s| !s.trim().is_empty()) { c.persona.tone = v.trim().into(); }
-        if let Some(v) = answers.get("verbosity").filter(|s| !s.trim().is_empty()) { c.persona.verbosity = v.trim().into(); }
+        if let Some(v) = answers.get("verbosity").filter(|s| !s.trim().is_empty()) {
+            c.persona.verbosity = v.trim().into();
+            c.persona.sync_verbosity_pct_from_label();
+        }
         if let Some(v) = answers.get("humor_style").filter(|s| !s.trim().is_empty()) { c.persona.humor_style = v.trim().into(); }
         if let Some(v) = answers.get("custom_rules").filter(|s| !s.trim().is_empty()) { c.persona.custom_rules = v.trim().into(); }
         c.persona.calibrated = true;
@@ -7775,6 +7788,159 @@ mod tests {
             assert_eq!(uis[0]["action"], "plot_route");
             assert_eq!(uis[0]["target"], "Hurston");
             assert!(st.executor.list_pending().is_empty());
+        });
+    }
+
+    #[test]
+    fn test_industrial_mining_and_salvage_game_plans_and_collisions() {
+        use crate::llm::router::{
+            detect_economy_fallback_tool, detect_industrial_fallback_tool,
+            detect_quantum_route_fallback_tool, detect_shipyard_fallback_tool,
+            execute_single_tool_with_utterance,
+        };
+
+        let st = test_app_state(8786);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let ctx = st.tool_ctx();
+
+            // 1. Bare "I want to go mining" with empty active ship -> honest SHIP_UNKNOWN game plan
+            let (t1, a1) = detect_industrial_fallback_tool("I want to go mining", &ctx)
+                .expect("Should detect mining game plan request");
+            assert_eq!(t1, "plan_industrial_operation");
+            assert_eq!(a1["operation"], "mining");
+            let (out1, _, _) = execute_single_tool_with_utterance(&t1, &a1, "I want to go mining", &ctx).await;
+            let v1: Value = serde_json::from_str(&out1).unwrap();
+            assert_eq!(v1["readiness"], "SHIP_UNKNOWN");
+            assert_eq!(v1["game_plan_steps"].as_array().unwrap().len(), 3);
+            assert_eq!(v1["quantum_target"], "Yela");
+            assert!(v1["refinery_or_sell_hub"].as_str().unwrap().contains("CRU-L1"));
+
+            // 2. Active carrier (Cutlass Black) with empty hangar -> recommends Prospector rental or ROC
+            {
+                let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+                c.ship_name = "Drake Cutlass Black".to_string();
+            }
+            let (out2, _, _) = execute_single_tool_with_utterance(&t1, &a1, "I want to go mining", &ctx).await;
+            let v2: Value = serde_json::from_str(&out2).unwrap();
+            assert_eq!(v2["readiness"], "NEEDS_MINER_OR_ROC");
+            assert!(v2["ship_assessment"].as_str().unwrap().contains("Greycat ROC"));
+            assert!(v2["ship_assessment"].as_str().unwrap().contains("Prospector"));
+
+            // 3. Adding owned MISC Prospector in hangar -> suggests pulling owned Prospector
+            let _ = st.store.upsert_hangar_ship("misc-prospector", "MISC Prospector", "STORED", "CRU-L1", "");
+            let (out3, _, _) = execute_single_tool_with_utterance(&t1, &a1, "I want to go mining", &ctx).await;
+            let v3: Value = serde_json::from_str(&out3).unwrap();
+            assert_eq!(v3["readiness"], "SWITCH_TO_HANGAR_MINER");
+            assert!(v3["ship_assessment"].as_str().unwrap().contains("MISC Prospector"));
+
+            // 4. Salvage with Drake Vulture + cached RMC sell price
+            {
+                let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+                c.ship_name = "Drake Vulture".to_string();
+            }
+            let _ = st.store.record_economy_observation("RMC", "Orison TDD", "Crusader", "OBSERVE", None, Some(14_250.0), 0.0, "QA pilot report");
+            let (ts, as_) = detect_industrial_fallback_tool("I want to go salvage", &ctx)
+                .expect("Should detect salvage game plan request");
+            assert_eq!(ts, "plan_industrial_operation");
+            assert_eq!(as_["operation"], "salvage");
+            let (outs, _, _) = execute_single_tool_with_utterance(&ts, &as_, "I want to go salvage", &ctx).await;
+            let vs: Value = serde_json::from_str(&outs).unwrap();
+            assert_eq!(vs["readiness"], "READY_SALVAGER");
+            assert!(vs["loadout_tips"].as_str().unwrap().contains("2,000"));
+            assert!(vs["full_briefing"].as_str().unwrap().contains("14250"));
+            assert!(vs["refinery_or_sell_hub"].as_str().unwrap().contains("Orison TDD"));
+
+            // 5. Negative / collision checks across existing subsystems
+            assert!(
+                detect_industrial_fallback_tool("can I crack a 9000 mass Quantanium rock with 40% resistance", &ctx).is_none(),
+                "Rock mass/resistance math must stay on analyze_mining_rock"
+            );
+            assert!(
+                detect_industrial_fallback_tool("upgrade my Prospector mining laser", &ctx).is_none(),
+                "Laser upgrade must stay on shipyard"
+            );
+            assert!(
+                detect_industrial_fallback_tool("what is the price of RMC at Orison", &ctx).is_none(),
+                "Price lookup must stay on economy_market_data"
+            );
+            let econ = detect_economy_fallback_tool("what is the price of RMC at Orison", &ctx)
+                .expect("RMC price lookup must still route to economy");
+            assert_eq!(econ.0, "economy_market_data");
+            assert!(
+                detect_shipyard_fallback_tool("I'm flying a Prospector and want to go mining", &ctx).is_none(),
+                "Flying+mining combo must not stop at bare set_active_ship"
+            );
+            let qt = detect_quantum_route_fallback_tool("set a route to Yela", &ctx)
+                .expect("Route command to recommended zone must resolve");
+            assert_eq!(qt.0, "plan_quantum_route");
+            assert_eq!(qt.1["destination"], "Yela");
+        });
+    }
+
+    #[test]
+    fn test_verbosity_concise_directive_persists_and_enforces_budget() {
+        use crate::llm::router::{
+            effective_max_tokens, enforce_concise_sentence_budget, process_chat_turn,
+        };
+
+        let st = test_app_state(8786);
+        {
+            let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+            c.llm_provider = "demo".to_string();
+            c.persona.verbosity_pct = 65;
+            c.persona.sync_verbosity_from_pct();
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let ctx = st.tool_ctx();
+
+            // 1. Pure directive lowers verbosity_pct, syncs label, saves receipt & config_updated
+            let c1 = compile_for_turn(&st, "make your answers more concise");
+            let r1 = process_chat_turn("make your answers more concise", &c1, &[], &ctx, None).await;
+            assert_eq!(r1["provider_used"], "persona_verbosity_control");
+            assert_eq!(r1["receipts"][0]["status"], "CONFIRMED");
+            assert_eq!(r1["ui_commands"][0]["type"], "config_updated");
+            let updated_pct = st.config.lock().unwrap().persona.verbosity_pct;
+            assert!(updated_pct <= 20, "Expected <=20, got {updated_pct}");
+            assert!(st.config.lock().unwrap().persona.verbosity.contains("Ultra-concise"));
+
+            // 2. Prompt compiler injects HARD CONCISENESS LOCK instead of 2-4 sentence rule
+            let c2 = compile_for_turn(&st, "I want to go mining");
+            assert!(c2.system_prompt.contains("HARD CONCISENESS LOCK"));
+            assert!(!c2.system_prompt.contains("2-4 crisp sentences max"));
+
+            // 3. Token and sentence budget enforcement
+            assert_eq!(effective_max_tokens(15, false, false), 140);
+            assert_eq!(effective_max_tokens(75, false, false), 480);
+
+            let rambling = "Quantanium sells for 27.8k vs. 17.4k for Bexalite. Fly to Yela Belt right now. Bring a Sabir gadget for tough rocks. Then refine at CRU-L1 with Dinyx. Finally, haul back carefully.";
+            let trimmed = enforce_concise_sentence_budget(rambling, 15, false, false, false);
+            assert_eq!(
+                trimmed,
+                "Quantanium sells for 27.8k vs. 17.4k for Bexalite. Fly to Yela Belt right now."
+            );
+            assert_eq!(
+                enforce_concise_sentence_budget(rambling, 75, false, false, false),
+                rambling
+            );
+            assert_eq!(
+                enforce_concise_sentence_budget(rambling, 15, true, false, false),
+                rambling
+            );
+
+            // 4. Inverse directive raises verbosity back up
+            let c3 = compile_for_turn(&st, "give me more detailed answers");
+            let r3 = process_chat_turn("give me more detailed answers", &c3, &[], &ctx, None).await;
+            assert_eq!(r3["provider_used"], "persona_verbosity_control");
+            assert_eq!(st.config.lock().unwrap().persona.verbosity_pct, 75);
+
+            // 5. Compound directive ("be more concise and I want to go mining") updates slider AND plans mining concisely
+            let c4 = compile_for_turn(&st, "be more concise and I want to go mining");
+            let r4 = process_chat_turn("be more concise and I want to go mining", &c4, &[], &ctx, None).await;
+            assert_eq!(st.config.lock().unwrap().persona.verbosity_pct, 15);
+            assert!(r4["ui_commands"].as_array().unwrap().iter().any(|u| u["type"] == "config_updated"));
+            assert!(r4["reply"].as_str().unwrap().contains("Yela"));
         });
     }
 }

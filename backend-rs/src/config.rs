@@ -296,9 +296,47 @@ impl PersonaProfile {
         self.verbosity_pct = jitter(chosen.verbosity_pct, &mut rng);
         self.loyalty_pct = jitter(chosen.loyalty_pct, &mut rng);
         self.persona_summary = format!("{} — {}. {}", self.archetype, self.tone, self.quirk);
+        self.sync_verbosity_from_pct();
         self.calibrated = true;
         self.seed_locked = true;
         chosen
+    }
+
+    pub fn sync_verbosity_from_pct(&mut self) {
+        self.verbosity = match self.verbosity_pct {
+            0..=25 => "Ultra-concise: 1-2 short spoken sentences max (~30 words). Zero filler.".to_string(),
+            26..=45 => "Concise: 2 short spoken sentences max unless detailed briefing requested.".to_string(),
+            46..=70 => "Balanced: 2-3 clear spoken sentences.".to_string(),
+            _ => "Detailed: 3-5 spoken sentences with full tactical context.".to_string(),
+        };
+    }
+
+    pub fn sync_verbosity_pct_from_label(&mut self) {
+        let low = self.verbosity.trim().to_lowercase();
+        if [
+            "ultra-concise",
+            "ultra concise",
+            "very short",
+            "one sentence",
+            "1 sentence",
+            "1-2",
+            "brief",
+            "terse",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
+        {
+            self.verbosity_pct = 15;
+        } else if low.contains("concise") || low.contains("short") {
+            self.verbosity_pct = 25;
+        } else if ["detailed", "verbose", "thorough", "long", "full"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            self.verbosity_pct = 78;
+        } else if ["balanced", "medium", "normal"].iter().any(|k| low.contains(k)) {
+            self.verbosity_pct = 50;
+        }
     }
 }
 

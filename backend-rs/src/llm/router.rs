@@ -19,7 +19,7 @@ use crate::telemetry::simulator::TelemetrySimulator;
 use crate::telemetry::sandbox_ops::{execute_cockpit_macro, FixerSandboxManager, QuantumBridgeRadio};
 use crate::telemetry::tactical::{
     analyze_combat_threat, analyze_mining_rock, calculate_crew_payout_split,
-    calculate_klescher_parole, plan_quantum_route, QuantaniumTimer,
+    calculate_klescher_parole, plan_industrial_operation, plan_quantum_route, QuantaniumTimer,
 };
 use crate::voice::tts::VoiceEngine;
 use futures_util::StreamExt;
@@ -329,38 +329,126 @@ pub fn sanitize_for_speech_and_display(raw: &str) -> String {
     joined.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_sentence_boundary(buf: &str, idx: usize, ch: char, require_trailing_ws: bool) -> bool {
+    if ch != '.' && ch != '!' && ch != '?' {
+        return false;
+    }
+    let after = &buf[idx + ch.len_utf8()..];
+    if require_trailing_ws {
+        if !after.chars().next().map_or(false, char::is_whitespace) {
+            return false;
+        }
+    } else if let Some(next_ch) = after.chars().next() {
+        // Avoid splitting mid-decimal/number ("27.8k") or ellipsis ("...")
+        if ch == '.' && (next_ch.is_ascii_alphanumeric() || next_ch == '.') {
+            return false;
+        }
+        if !next_ch.is_whitespace() && !matches!(next_ch, '"' | '\'' | ')' | ']') {
+            return false;
+        }
+    }
+    if ch == '.' {
+        let before = buf[..idx].trim_end();
+        let prev_tok = before
+            .rsplit(|c: char| c.is_whitespace() || c == '(' || c == '[' || c == '"')
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
+        let tok_low = prev_tok.to_lowercase();
+        if matches!(
+            tok_low.as_str(),
+            "vs" | "est" | "approx" | "dr" | "mr" | "mrs" | "ms" | "st" | "no" | "lt" | "cmdr" | "e.g" | "i.e" | "u.s"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn find_safe_sentence_split(buf: &str) -> Option<usize> {
     if buf.len() < 18 {
         return None;
     }
     let mut best: Option<usize> = None;
     for (idx, ch) in buf.char_indices() {
-        if idx < 18 || (ch != '.' && ch != '!' && ch != '?') {
+        if idx < 18 || !is_sentence_boundary(buf, idx, ch, true) {
             continue;
-        }
-        let after = &buf[idx + ch.len_utf8()..];
-        // During streaming, ONLY split once whitespace follows so decimal numbers ("43.4", "226.8k") never fracture across chunks
-        if !after.chars().next().map_or(false, char::is_whitespace) {
-            continue;
-        }
-        if ch == '.' {
-            let before = buf[..idx].trim_end();
-            let prev_tok = before
-                .rsplit(|c: char| c.is_whitespace() || c == '(' || c == '[' || c == '"')
-                .next()
-                .unwrap_or("")
-                .trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
-            let tok_low = prev_tok.to_lowercase();
-            if matches!(
-                tok_low.as_str(),
-                "vs" | "est" | "approx" | "dr" | "mr" | "mrs" | "ms" | "st" | "no" | "lt" | "cmdr" | "e.g" | "i.e" | "u.s"
-            ) {
-                continue;
-            }
         }
         best = Some(idx);
     }
     best
+}
+
+pub(crate) fn effective_max_tokens(verbosity_pct: u8, is_detail_req: bool, is_industrial_plan: bool) -> u32 {
+    match verbosity_pct {
+        0..=25 => {
+            if is_detail_req {
+                340
+            } else if is_industrial_plan {
+                220
+            } else {
+                140
+            }
+        }
+        26..=45 => {
+            if is_detail_req {
+                440
+            } else if is_industrial_plan {
+                300
+            } else {
+                220
+            }
+        }
+        46..=70 => {
+            if is_detail_req {
+                540
+            } else if is_industrial_plan {
+                420
+            } else {
+                340
+            }
+        }
+        _ => {
+            if is_detail_req {
+                680
+            } else if is_industrial_plan {
+                540
+            } else {
+                480
+            }
+        }
+    }
+}
+
+pub(crate) fn enforce_concise_sentence_budget(
+    text: &str,
+    verbosity_pct: u8,
+    is_detail_req: bool,
+    is_industrial_plan: bool,
+    has_pending_confirm: bool,
+) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_detail_req || has_pending_confirm || verbosity_pct > 30 {
+        return trimmed.to_string();
+    }
+    let max_sentences = if verbosity_pct <= 25 {
+        if is_industrial_plan { 3 } else { 2 }
+    } else if is_industrial_plan {
+        4
+    } else {
+        3
+    };
+    let mut count = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        if idx < 8 || !is_sentence_boundary(trimmed, idx, ch, false) {
+            continue;
+        }
+        count += 1;
+        if count >= max_sentences {
+            return trimmed[..idx + ch.len_utf8()].trim().to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 pub fn tool_definitions() -> Value {
@@ -591,6 +679,24 @@ pub fn tool_definitions() -> Value {
                         "ship_type": {"type": "string"},
                     },
                     "required": ["mass"],
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "plan_industrial_operation",
+                "description": "Build a Star Citizen 4.x Mining or Salvage Operations Game Plan & ship-readiness assessment (zero mobiGlas API needed). Use whenever the pilot wants to go mining or salvage (e.g. 'I want to go mining', 'where should I mine?', 'I want to go salvage') to recommend ship readiness/rentals, best belts/moons/Lagrange zones, target ores or 2000-RS RMC panels, refinery/TDD sell hubs, loadout tips, risk, and quantum target.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "operation": {"type": "string", "enum": ["mining", "salvage"]},
+                        "ship_name": {"type": "string"},
+                        "system_hint": {"type": "string", "description": "Optional Stanton, Pyro, or Nyx"},
+                        "method_hint": {"type": "string", "enum": ["auto", "ship", "roc", "hand", "panel", "contract"]},
+                        "spoken_reply": spoken,
+                    },
+                    "required": ["operation"],
                 }
             }
         },
@@ -952,7 +1058,11 @@ pub fn apply_control_settings_updates(
             "ai_name" => if let Some(s) = v.as_str() { c.persona.ai_name = s.into(); applied.push(k.clone()); },
             "pilot_name" => if let Some(s) = v.as_str() { c.persona.pilot_name = s.into(); applied.push(k.clone()); },
             "tone" => if let Some(s) = v.as_str() { c.persona.tone = s.into(); applied.push(k.clone()); },
-            "verbosity" => if let Some(s) = v.as_str() { c.persona.verbosity = s.into(); applied.push(k.clone()); },
+            "verbosity" => if let Some(s) = v.as_str() {
+                c.persona.verbosity = s.into();
+                c.persona.sync_verbosity_pct_from_label();
+                applied.push(k.clone());
+            },
             "question_style" => if let Some(s) = v.as_str() { c.persona.question_style = s.into(); applied.push(k.clone()); },
             "humor_style" => if let Some(s) = v.as_str() { c.persona.humor_style = s.into(); applied.push(k.clone()); },
             "custom_rules" => if let Some(s) = v.as_str() { c.persona.custom_rules = s.into(); applied.push(k.clone()); },
@@ -1447,7 +1557,10 @@ pub async fn execute_single_tool_with_utterance(
                     if let Some(v) = args["honesty_pct"].as_u64() { c.persona.honesty_pct = v.clamp(0, 100) as u8; }
                     if let Some(v) = args["sass_pct"].as_u64() { c.persona.sass_pct = v.clamp(0, 100) as u8; }
                     if let Some(v) = args["skepticism_pct"].as_u64() { c.persona.skepticism_pct = v.clamp(0, 100) as u8; }
-                    if let Some(v) = args["verbosity_pct"].as_u64() { c.persona.verbosity_pct = v.clamp(0, 100) as u8; }
+                    if let Some(v) = args["verbosity_pct"].as_u64() {
+                        c.persona.verbosity_pct = v.clamp(0, 100) as u8;
+                        c.persona.sync_verbosity_from_pct();
+                    }
                     if let Some(v) = args["loyalty_pct"].as_u64() { c.persona.loyalty_pct = v.clamp(0, 100) as u8; }
                     c.save_to_disk();
                     format!(
@@ -1589,6 +1702,10 @@ pub async fn execute_single_tool_with_utterance(
                 args["ship_type"].as_str().unwrap_or("Prospector"),
             );
             (res.to_string(), None, None)
+        }
+        "plan_industrial_operation" => {
+            let plan = build_industrial_operation_plan(args, utterance, ctx);
+            (plan.to_string(), None, None)
         }
         "analyze_combat_threat" => {
             let own = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).ship_name.clone();
@@ -3736,6 +3853,29 @@ fn demo_reply(compiled: &CompiledPrompt, ctx: &ToolContext<'_>) -> Value {
             "pending_confirmations": pending,
         });
     }
+    if let Some((_tn, args)) = detect_industrial_fallback_tool(&compiled.user_message, ctx) {
+        let plan = build_industrial_operation_plan(&args, &compiled.user_message, ctx);
+        let reply = if cfg.persona.verbosity_pct <= 25 {
+            plan["concise_summary"]
+                .as_str()
+                .unwrap_or("Ready to deploy — ask me to set a quantum route when ready.")
+                .to_string()
+        } else {
+            plan["full_briefing"]
+                .as_str()
+                .unwrap_or("Industrial operation plan ready.")
+                .to_string()
+        };
+        return json!({
+            "reply": reply,
+            "provider_used": "offline_demo_copilot",
+            "mood": "FOCUSED",
+            "receipts": [],
+            "saved_memories": [],
+            "ui_commands": [],
+            "pending_confirmations": [],
+        });
+    }
     let low = compiled.user_message.to_lowercase();
     if low.contains("upgrade") || low.contains("erkul") || low.contains("ship viewer") || low.contains("loadout") || low.contains("ballistic") || low.contains("laser cannon") || low.contains("shopping list") {
         let Some(spec) = ctx.shipyard.resolve_ship_if_known_offline(ctx.store, &active_ship, &ship.planet) else {
@@ -4153,7 +4293,10 @@ pub(crate) fn detect_shipyard_fallback_tool(utterance: &str, ctx: &ToolContext<'
         || low.contains("cargo")
         || low.contains("trade")
         || low.contains("trading")
-        || low.contains("scu");
+        || low.contains("scu")
+        || low.contains("mining")
+        || low.contains("salvage")
+        || low.contains("salvaging");
     if declaring_ship && !other_hangar_act {
         if let Some(ref sh) = mentioned_ship {
             return Some((
@@ -4455,9 +4598,15 @@ fn extract_terminal_or_location_with_ctx(utterance: &str, ctx: Option<&ToolConte
         ("ruin station", "Ruin Station"),
         ("brio's", "Brio's Breaker Yard"),
         ("arc-l1", "ARC-L1"),
+        ("arc-l2", "ARC-L2"),
         ("cru-l1", "CRU-L1"),
+        ("cru-l4", "CRU-L4"),
+        ("cru-l5", "CRU-L5"),
         ("hur-l1", "HUR-L1"),
+        ("hur-l2", "HUR-L2"),
         ("mic-l1", "MIC-L1"),
+        ("mic-l2", "MIC-L2"),
+        ("aaron halo", "Aaron Halo"),
         ("area18", "Area18"),
         ("area 18", "Area 18"),
         ("new babbage", "New Babbage"),
@@ -4491,6 +4640,9 @@ fn extract_terminal_or_location_with_ctx(utterance: &str, ctx: Option<&ToolConte
         ("wala", "Wala"),
         ("aberdeen", "Aberdeen"),
         ("arial", "Arial"),
+        ("clio", "Clio"),
+        ("calliope", "Calliope"),
+        ("euterpe", "Euterpe"),
     ];
     let toks: Vec<&str> = low
         .split(|c: char| !c.is_alphanumeric() && c != '-')
@@ -4806,7 +4958,9 @@ fn is_non_economy_utterance(low: &str) -> bool {
         "weapon", "gun", "cannon", "repeater", "gatling", "turret", "shield", "quantum drive",
         "power plant", "cooler", "missile", "loadout", "hardpoint", "ship viewer",
         "fight", "fighting", "combat", "bounty", "tactical", "dogfight", "enemy", "threat",
-        "pirate", "tips", "quantanium", "mining", "hologram", "plot a route", "plot route",
+        "pirate", "tips", "quantanium", "mining", "salvage", "salvaging", "hull scraping",
+        "panel scraping", "go mine", "where to mine", "where should i mine", "hologram",
+        "plot a route", "plot route",
         "plot a course", "plot course", "set a route", "set route", "set a quantum route",
         "set quantum route", "set course", "set a course", "set destination", "navigate to",
         "quantum route", "switched to", "i switched", "claim my", "destroyed",
@@ -5235,6 +5389,302 @@ pub(crate) fn detect_tactical_fallback_tool(utterance: &str, ctx: &ToolContext<'
     ))
 }
 
+fn collect_industrial_market_prices(store: &MemoryStore) -> Value {
+    let mut out = serde_json::Map::new();
+    for comm in [
+        "Quantanium",
+        "Taranite",
+        "Bexalite",
+        "Gold",
+        "Recycled Material Composite",
+        "RMC",
+        "Construction Materials",
+    ] {
+        let rows = store.query_economy_prices(comm, "", 6);
+        let mut best_px = 0.0f64;
+        let mut best_term = String::new();
+        let mut best_src = String::new();
+        for r in &rows {
+            let px = r
+                .pilot_price_sell
+                .unwrap_or(if r.uex_price_sell > 0.0 { r.uex_price_sell } else { 0.0 });
+            if px > best_px {
+                best_px = px;
+                best_term = r.terminal_name.clone();
+                best_src = if r.pilot_price_sell.is_some() {
+                    "pilot report".to_string()
+                } else {
+                    "UEX cache".to_string()
+                };
+            }
+        }
+        if best_px > 0.0 {
+            out.insert(
+                comm.to_string(),
+                json!({
+                    "price_sell": best_px,
+                    "terminal": best_term,
+                    "source": best_src,
+                }),
+            );
+        }
+    }
+    Value::Object(out)
+}
+
+fn build_industrial_operation_plan(args: &Value, utterance: &str, ctx: &ToolContext<'_>) -> Value {
+    let op = args["operation"].as_str().unwrap_or("mining");
+    let explicit_ship = args["ship_name"].as_str().unwrap_or("").trim().to_string();
+    let ship_name = if !explicit_ship.is_empty() {
+        explicit_ship
+    } else if let Some(m) = extract_ship_mention(utterance, ctx) {
+        m
+    } else {
+        resolve_active_ship(ctx)
+    };
+    let hangar_ships: Vec<String> = ctx
+        .store
+        .list_hangar_ships()
+        .into_iter()
+        .filter(|h| h["status"].as_str().unwrap_or("") != "DESTROYED")
+        .filter_map(|h| h["ship_name"].as_str().map(str::to_string))
+        .collect();
+    let planet = resolve_active_planet(ctx);
+    let system_hint = args["system_hint"].as_str().unwrap_or("");
+    let method_hint = args["method_hint"].as_str().unwrap_or("auto");
+    let market = collect_industrial_market_prices(ctx.store);
+    plan_industrial_operation(
+        op,
+        &ship_name,
+        &hangar_ships,
+        &planet,
+        system_hint,
+        method_hint,
+        &market,
+    )
+}
+
+pub(crate) fn apply_inline_verbosity_directive(
+    utterance: &str,
+    ctx: &ToolContext<'_>,
+) -> Option<(bool, String, Value)> {
+    let low = utterance.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+
+    let detail_cues = [
+        "less concise",
+        "not concise",
+        "don't be concise",
+        "dont be concise",
+        "not brief",
+        "not too short",
+        "stop being so brief",
+        "more detailed",
+        "be more detailed",
+        "give me detailed",
+        "more detail in your",
+        "longer answers",
+        "longer responses",
+        "longer replies",
+        "more verbose",
+        "talk more",
+    ];
+    let balanced_cues = [
+        "normal length",
+        "balanced verbosity",
+        "medium verbosity",
+        "default verbosity",
+    ];
+    let concise_cues = [
+        "make your answers more concise",
+        "make your answers concise",
+        "make answers more concise",
+        "make answers concise",
+        "make your responses more concise",
+        "make your responses concise",
+        "make your replies more concise",
+        "make your answers shorter",
+        "make answers shorter",
+        "more concise",
+        "be concise",
+        "be more concise",
+        "less verbose",
+        "shorter answers",
+        "shorter responses",
+        "shorter replies",
+        "short answers",
+        "brief answers",
+        "concise answers",
+        "keep it short",
+        "keep it brief",
+        "be brief",
+        "more brief",
+        "too wordy",
+        "too long",
+        "too verbose",
+        "talk less",
+        "stop rambling",
+        "cut the fluff",
+        "answer more concisely",
+        "speak more concisely",
+        "reply more concisely",
+    ];
+
+    let mode = if detail_cues.iter().any(|c| low.contains(c)) {
+        "detailed"
+    } else if balanced_cues.iter().any(|c| low.contains(c)) {
+        "balanced"
+    } else if concise_cues.iter().any(|c| low.contains(c)) {
+        "concise"
+    } else {
+        return None;
+    };
+
+    let (new_pct, msg) = {
+        let mut c = ctx.config.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = c.persona.verbosity_pct;
+        let next = match mode {
+            "concise" => {
+                if cur > 25 {
+                    15
+                } else {
+                    cur.saturating_sub(5).max(10)
+                }
+            }
+            "detailed" => {
+                if cur < 65 {
+                    75
+                } else {
+                    (cur + 15).min(95)
+                }
+            }
+            _ => 45,
+        };
+        c.persona.verbosity_pct = next;
+        c.persona.sync_verbosity_from_pct();
+        c.save_to_disk();
+        let pilot = c.persona.pilot_name.clone();
+        let reply = match mode {
+            "concise" => format!("Copy, {pilot} — verbosity locked to {next}%. Answers will stay short."),
+            "detailed" => format!("Understood, {pilot} — verbosity set to {next}%. I'll give fuller briefings."),
+            _ => format!("Verbosity balanced at {next}%, {pilot}."),
+        };
+        (next, reply)
+    };
+
+    let rcpt = ctx.store.record_receipt(
+        "set_personality_sliders",
+        &json!({"verbosity_pct": new_pct, "mode": mode}),
+        "CONFIRMED",
+        &msg,
+        "spoken_verbosity_directive",
+    );
+
+    let has_other_task = [
+        "mining", "mine", "salvage", "salvaging", "scrap", "trade", "cargo", "route",
+        "quantum", "upgrade", "loadout", "hardpoint", "shopping", "ship", "shield",
+        "fuel", "status", "threat", "fight", "rock", "mass", "resistance", "price",
+        "buy", "sell", "timer", "macro", "fixer", "hangar", "fleet", "claim", "hud",
+        "overlay",
+    ]
+    .iter()
+    .any(|k| {
+        low.split(|ch: char| !ch.is_alphanumeric())
+            .any(|tok| tok == *k)
+    }) || (low.split_whitespace().count() > 12
+        && (low.contains(" and ") || low.contains(',') || low.contains(';')));
+
+    Some((!has_other_task, msg, rcpt))
+}
+
+pub(crate) fn detect_industrial_fallback_tool(
+    utterance: &str,
+    _ctx: &ToolContext<'_>,
+) -> Option<(String, Value)> {
+    let low = utterance.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+
+    let reject_cues = [
+        "upgrade", "upgrades", "swap", "loadout", "hardpoint", "shopping list", "cart",
+        "price of", "what's the price", "whats the price", "selling for", "buying for",
+        "bought", "sold", "start quantanium", "stop quantanium", "refinery job",
+        "set a route", "set route", "set a quantum route", "set quantum route",
+        "plot a route", "plot route", "set course", "set a course", "quantum route",
+        "compatible", "fit on", "mass", "resistance", "instability", "crack a",
+        "crack this", "how much is",
+    ];
+    if reject_cues.iter().any(|w| low.contains(w)) {
+        return None;
+    }
+
+    let mining_cues = [
+        "go mining", "want to mine", "wanna mine", "where should i mine",
+        "where to mine", "where can i mine", "mining operation", "mining operations",
+        "mining op", "mining run", "mining plan", "mining game plan", "mining loop",
+        "mining spots", "best place to mine", "start mining", "do some mining",
+        "roc mining", "hand mining", "cave mining", "asteroid mining",
+        "quantanium mining", "mine some", "let's mine", "lets mine", "help me mine",
+        "what should i mine", "try mining",
+    ];
+    let salvage_cues = [
+        "go salvage", "go salvaging", "want to salvage", "wanna salvage",
+        "where should i salvage", "where to salvage", "where can i salvage",
+        "salvage operation", "salvage operations", "salvage op", "salvage run",
+        "salvage plan", "salvage game plan", "salvage loop", "salvage spots",
+        "best place to salvage", "start salvaging", "do some salvage", "do salvage",
+        "panel salvage", "panel scraping", "hull scraping", "scrap panels",
+        "scrap some panels", "scrape hulls", "let's salvage", "lets salvage",
+        "help me salvage", "what should i salvage", "try salvage", "try salvaging",
+    ];
+
+    let op = if salvage_cues.iter().any(|c| low.contains(c)) {
+        "salvage"
+    } else if mining_cues.iter().any(|c| low.contains(c)) {
+        "mining"
+    } else {
+        return None;
+    };
+
+    let method_hint = if op == "mining" {
+        if low.contains("roc") || low.contains("hadanite") || low.contains("gem") {
+            "roc"
+        } else if low.contains("hand") || low.contains("cave") || low.contains("multi-tool") {
+            "hand"
+        } else {
+            "auto"
+        }
+    } else if low.contains("contract") || low.contains("wreck") || low.contains("munch") {
+        "contract"
+    } else if low.contains("panel") {
+        "panel"
+    } else {
+        "auto"
+    };
+
+    let system_hint = if low.contains("pyro") {
+        "Pyro"
+    } else if low.contains("nyx") || low.contains("glaciem") || low.contains("levski") {
+        "Nyx"
+    } else if low.contains("stanton") {
+        "Stanton"
+    } else {
+        ""
+    };
+
+    Some((
+        "plan_industrial_operation".into(),
+        json!({
+            "operation": op,
+            "method_hint": method_hint,
+            "system_hint": system_hint,
+        }),
+    ))
+}
+
 pub async fn process_chat_turn(
     utterance: &str,
     compiled: &CompiledPrompt,
@@ -5250,6 +5700,31 @@ pub async fn process_chat_turn(
         return gate_res;
     }
 
+    let mut inline_receipt: Option<Value> = None;
+    let mut inline_ui_cmd: Option<Value> = None;
+    if let Some((is_pure, msg, rcpt)) = apply_inline_verbosity_directive(utterance, ctx) {
+        let ui_upd = json!({"type": "config_updated"});
+        if is_pure {
+            let res = json!({
+                "reply": msg,
+                "provider_used": "persona_verbosity_control",
+                "mood": "CALM",
+                "receipts": [rcpt],
+                "saved_memories": [],
+                "ui_commands": [ui_upd],
+                "pending_confirmations": [],
+            });
+            if let Some(tx) = &sse_tx {
+                let _ = tx.send(("ui_command".into(), ui_upd));
+                let _ = tx.send(("sentence".into(), json!({"text": msg})));
+                let _ = tx.send(("done".into(), res.clone()));
+            }
+            return res;
+        }
+        inline_receipt = Some(rcpt);
+        inline_ui_cmd = Some(ui_upd);
+    }
+
     let cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let prov = cfg.llm_provider.trim().to_lowercase();
     if prov == "demo" {
@@ -5257,6 +5732,20 @@ pub async fn process_chat_turn(
         let (clean, mood) = strip_mood_tag(res["reply"].as_str().unwrap_or(""), "CALM");
         res["reply"] = json!(clean);
         res["mood"] = json!(mood);
+        if let Some(r) = inline_receipt {
+            if let Some(arr) = res["receipts"].as_array_mut() {
+                arr.push(r);
+            } else {
+                res["receipts"] = json!([r]);
+            }
+        }
+        if let Some(uc) = inline_ui_cmd {
+            if let Some(arr) = res["ui_commands"].as_array_mut() {
+                arr.push(uc);
+            } else {
+                res["ui_commands"] = json!([uc]);
+            }
+        }
         if let Some(tx) = &sse_tx {
             for uc in res["ui_commands"].as_array().into_iter().flatten() {
                 let _ = tx.send(("ui_command".into(), uc.clone()));
@@ -5291,18 +5780,46 @@ pub async fn process_chat_turn(
         return res;
     }
 
-    let mut messages: Vec<Value> = vec![json!({"role": "system", "content": compiled.system_prompt})];
+    let mut sys_prompt = compiled.system_prompt.clone();
+    if inline_receipt.is_some() {
+        sys_prompt.push_str(&format!(
+            "\n<verbosity_override authority=\"mandatory_override\">Pilot updated verbosity to {}% ({}). Follow that length strictly on this turn.</verbosity_override>",
+            cfg.persona.verbosity_pct, cfg.persona.verbosity
+        ));
+    }
+    let mut messages: Vec<Value> = vec![json!({"role": "system", "content": sys_prompt})];
     for (r, c) in recent_history.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
         messages.push(json!({"role": r, "content": c}));
     }
     messages.push(json!({"role": "user", "content": compiled.user_message}));
 
     let allow_tools = !compiled.truth.lie_detected && !compiled.truth.flipflop_detected;
+    let potential_fallback = if allow_tools {
+        detect_shipyard_fallback_tool(utterance, ctx)
+            .or_else(|| detect_quantum_route_fallback_tool(utterance, ctx))
+            .or_else(|| detect_industrial_fallback_tool(utterance, ctx))
+            .or_else(|| detect_economy_fallback_tool(utterance, ctx))
+            .or_else(|| detect_tactical_fallback_tool(utterance, ctx))
+    } else {
+        None
+    };
+
     let u_low = utterance.to_lowercase();
     let is_detail_req = ["loadout", "breakdown", "detail", "all slots", "every slot"]
         .iter()
         .any(|w| u_low.contains(w));
-    let max_toks: u32 = if is_detail_req { 560 } else { 420 };
+    let is_industrial_plan = potential_fallback
+        .as_ref()
+        .map_or(false, |(tn, _)| tn == "plan_industrial_operation")
+        || u_low.contains("mining")
+        || u_low.contains("salvage");
+    let max_toks = effective_max_tokens(cfg.persona.verbosity_pct, is_detail_req, is_industrial_plan);
+    let stream_sentence_cap: usize = if cfg.persona.verbosity_pct <= 25 && !is_detail_req {
+        if is_industrial_plan { 3 } else { 2 }
+    } else {
+        usize::MAX
+    };
+
     let mut payload = json!({
         "messages": messages,
         "stream": sse_tx.is_some(),
@@ -5332,12 +5849,33 @@ pub async fn process_chat_turn(
         }
     }
 
+    let attach_inline_extras = |obj: &mut Value, ir: Option<Value>, iuc: Option<Value>| {
+        if let Some(r) = ir {
+            if let Some(arr) = obj["receipts"].as_array_mut() {
+                arr.push(r);
+            } else {
+                obj["receipts"] = json!([r]);
+            }
+        }
+        if let Some(uc) = iuc {
+            if let Some(arr) = obj["ui_commands"].as_array_mut() {
+                arr.push(uc);
+            } else {
+                obj["ui_commands"] = json!([uc]);
+            }
+        }
+    };
+
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
             let mut fb = demo_reply(compiled, ctx);
             fb["provider_used"] = json!(format!("{prov_label} unreachable ({e}) -> demo"));
+            attach_inline_extras(&mut fb, inline_receipt, inline_ui_cmd);
             if let Some(tx) = &sse_tx {
+                for uc in fb["ui_commands"].as_array().into_iter().flatten() {
+                    let _ = tx.send(("ui_command".into(), uc.clone()));
+                }
                 let _ = tx.send(("sentence".into(), json!({"text": fb["reply"]})));
                 let _ = tx.send(("done".into(), fb.clone()));
             }
@@ -5347,7 +5885,8 @@ pub async fn process_chat_turn(
 
     if resp.status().as_u16() == 402 {
         let msg = format!("Player2 Joules depleted, {}. Top up in Player2 or switch to OpenRouter.", cfg.persona.pilot_name);
-        let res = json!({"reply": msg, "provider_used": "player2 (402)", "mood": "FOCUSED", "receipts": [], "saved_memories": [], "ui_commands": [], "pending_confirmations": []});
+        let mut res = json!({"reply": msg, "provider_used": "player2 (402)", "mood": "FOCUSED", "receipts": [], "saved_memories": [], "ui_commands": [], "pending_confirmations": []});
+        attach_inline_extras(&mut res, inline_receipt, inline_ui_cmd);
         if let Some(tx) = &sse_tx {
             let _ = tx.send(("sentence".into(), json!({"text": msg})));
             let _ = tx.send(("done".into(), res.clone()));
@@ -5359,21 +5898,16 @@ pub async fn process_chat_turn(
         let code = resp.status().as_u16();
         let mut fb = demo_reply(compiled, ctx);
         fb["provider_used"] = json!(format!("{prov_label} HTTP {code} -> demo"));
+        attach_inline_extras(&mut fb, inline_receipt, inline_ui_cmd);
         if let Some(tx) = &sse_tx {
+            for uc in fb["ui_commands"].as_array().into_iter().flatten() {
+                let _ = tx.send(("ui_command".into(), uc.clone()));
+            }
             let _ = tx.send(("sentence".into(), json!({"text": fb["reply"]})));
             let _ = tx.send(("done".into(), fb.clone()));
         }
         return fb;
     }
-
-    let potential_fallback = if allow_tools {
-        detect_shipyard_fallback_tool(utterance, ctx)
-            .or_else(|| detect_quantum_route_fallback_tool(utterance, ctx))
-            .or_else(|| detect_economy_fallback_tool(utterance, ctx))
-            .or_else(|| detect_tactical_fallback_tool(utterance, ctx))
-    } else {
-        None
-    };
 
     let mut content_acc = String::new();
     let mut sentence_buf = String::new();
@@ -5427,8 +5961,10 @@ pub async fn process_chat_turn(
                                 if potential_fallback.is_some() || !tool_acc.is_empty() {
                                     turn1_buffered_sentences.push(clean_s);
                                 } else if let Some(tx) = &sse_tx {
-                                    emitted_sentence_count += 1;
-                                    let _ = tx.send(("sentence".into(), json!({"text": clean_s})));
+                                    if emitted_sentence_count < stream_sentence_cap {
+                                        emitted_sentence_count += 1;
+                                        let _ = tx.send(("sentence".into(), json!({"text": clean_s})));
+                                    }
                                 }
                             }
                         }
@@ -5472,6 +6008,15 @@ pub async fn process_chat_turn(
 
     let mut receipts = Vec::new();
     let mut ui_commands = Vec::new();
+    if let Some(r) = inline_receipt {
+        receipts.push(r);
+    }
+    if let Some(uc) = inline_ui_cmd {
+        if let Some(tx) = &sse_tx {
+            let _ = tx.send(("ui_command".into(), uc.clone()));
+        }
+        ui_commands.push(uc);
+    }
     let mut spoken_candidates = Vec::new();
     let mut tool_outputs = Vec::new();
     let mut assistant_tool_calls: Vec<Value> = Vec::new();
@@ -5517,8 +6062,10 @@ pub async fn process_chat_turn(
     if tool_acc.is_empty() && !turn1_buffered_sentences.is_empty() {
         if let Some(tx) = &sse_tx {
             for s in turn1_buffered_sentences.drain(..) {
-                emitted_sentence_count += 1;
-                let _ = tx.send(("sentence".into(), json!({"text": s})));
+                if emitted_sentence_count < stream_sentence_cap {
+                    emitted_sentence_count += 1;
+                    let _ = tx.send(("sentence".into(), json!({"text": s})));
+                }
             }
         }
     } else {
@@ -5539,6 +6086,7 @@ pub async fn process_chat_turn(
                 | "query_trade_routes"
                 | "search_api_reference"
                 | "analyze_mining_rock"
+                | "plan_industrial_operation"
                 | "plan_quantum_route"
                 | "analyze_combat_threat"
         )
@@ -5586,6 +6134,15 @@ pub async fn process_chat_turn(
         }
     }
 
+    let has_industrial = tool_results
+        .iter()
+        .any(|(_, tn, _)| tn == "plan_industrial_operation");
+    let has_quantum_pending = tool_results.iter().any(|(_, tn, out)| {
+        tn == "plan_quantum_route"
+            && (out.contains("\"status\":\"PENDING_CONFIRMATION\"")
+                || out.contains("\"status\": \"PENDING_CONFIRMATION\""))
+    });
+
     let skip_turn2_direct = tool_outputs.iter().any(|o| {
         o.starts_with("Which ")
             || o.starts_with("Cannot equip:")
@@ -5595,6 +6152,24 @@ pub async fn process_chat_turn(
     let need_turn2 = !tool_results.is_empty()
         && !skip_turn2_direct
         && (spoken_candidates.is_empty() || tool_results.iter().any(|(_, tn, _)| requires_grounded_turn2(tn)));
+
+    let verbosity_suffix = if is_detail_req {
+        ""
+    } else if cfg.persona.verbosity_pct <= 25 {
+        if has_industrial {
+            " STRICT CONCISENESS LOCK (Verbosity <=25%): Reply in 2-3 ultra-short spoken sentences max covering readiness, recommended zone + targets + sell/refinery hub, and the route offer. Zero fluff."
+        } else {
+            " STRICT CONCISENESS LOCK (Verbosity <=25%): Reply in 1-2 ultra-short spoken sentences MAX (~35 words total). Zero preamble, zero filler."
+        }
+    } else if cfg.persona.verbosity_pct <= 45 {
+        if has_industrial {
+            " CONCISE MODE: Keep to 3 crisp spoken sentences max (readiness, zone + targets, refinery/sell + route offer)."
+        } else {
+            " CONCISE MODE: Keep to 2 crisp spoken sentences max."
+        }
+    } else {
+        ""
+    };
 
     let mut turn2_reply = String::new();
     if need_turn2 {
@@ -5628,6 +6203,12 @@ pub async fn process_chat_turn(
                     "content": out,
                 }));
             }
+            if !verbosity_suffix.is_empty() {
+                t2_msgs.push(json!({
+                    "role": "system",
+                    "content": verbosity_suffix.trim(),
+                }));
+            }
         } else {
             // Player2's strict MessageContent enum rejects null/tool payloads; relay verified tool output cleanly.
             let has_hangar_only = !tool_results.is_empty()
@@ -5658,11 +6239,6 @@ pub async fn process_chat_turn(
                 tn == "manage_trade_plan"
                     && (out.contains("\"state\":\"PLANNING\"") || out.contains("\"state\": \"PLANNING\""))
             });
-            let has_quantum_pending = tool_results.iter().any(|(_, tn, out)| {
-                tn == "plan_quantum_route"
-                    && (out.contains("\"status\":\"PENDING_CONFIRMATION\"")
-                        || out.contains("\"status\": \"PENDING_CONFIRMATION\""))
-            });
             let relay_guidance = if has_hangar_only && !has_compat_check && has_hangar_lifecycle_detail {
                 "Relay this exact hangar fleet status or update concisely in 1-2 natural spoken sentences in character. If a ship is destroyed and unclaimed, mention where it was lost and offer to start an ASOP insurance claim. If a ship was removed or not owned, confirm cleanly—do NOT offer to open its 3D loadout or check upgrades. The tool ALREADY executed — speak ONLY plain natural prose to the pilot; NEVER write tool/function names, parentheses, or spoken_reply=... syntax. End with [MOOD:TAG]."
             } else if has_hangar_only && !has_compat_check {
@@ -5671,6 +6247,8 @@ pub async fn process_chat_turn(
                 "Briefly acknowledge any fields already saved in known_* (such as known_budget_auec or known_ship or known_starting_location) and ask ONLY 1 short natural spoken question for the items in missing_fields. NEVER re-ask for budget/allocation if known_budget_auec > 0, NEVER ask about legal vs illegal cargo unless the pilot brings it up, and NEVER invent placeholder numbers such as 500k, 96 SCU, or Crusader. The tool ALREADY executed — speak ONLY plain natural prose to the pilot; NEVER write tool/function names, parentheses, or spoken_reply=... syntax. End with [MOOD:TAG]."
             } else if has_quantum_pending {
                 "Ask the pilot concisely in 1-2 natural spoken sentences to confirm setting this quantum route (mention destination, distance in Gm, and ETA from the tool output, and say 'confirm' or 'yes' to lock it on the HoloDeck). Do NOT say the route is already locked. End with [MOOD:TAG]."
+            } else if has_industrial {
+                "Deliver this exact Star Citizen mining/salvage Game Plan naturally in character in 3-4 tight spoken sentences (plain prose, ZERO numbered lists): state ship readiness/rental assessment, recommended zone + targets (include the RS multiple of 2,000 panel trick if panel salvage), refinery/TDD sell hub & risk level, and end with the quantum route offer in next_offer. Do NOT invent owned ships or stats not in the tool output. The tool ALREADY executed — speak ONLY plain natural prose; NEVER write tool/function names or spoken_reply=... syntax. End with [MOOD:TAG]."
             } else if has_economy {
                 "Relay these exact verified economy/trade numbers naturally in 2-4 crisp spoken sentences in character. On price lookups, hedge certainty ('I can't be 100% certain, but according to my database...') and cite the data source & update age/date. Never mention ship hardpoints or PIP warnings. The tool ALREADY executed — speak ONLY plain natural prose to the pilot; NEVER write tool/function names, parentheses, or spoken_reply=... syntax. End with [MOOD:TAG]."
             } else if has_tactical {
@@ -5687,9 +6265,10 @@ pub async fn process_chat_turn(
             t2_msgs.push(json!({
                 "role": "user",
                 "content": format!(
-                    "[LIVE SYSTEM TOOL DATA — GROUND TRUTH]: {}\n\n{}",
+                    "[LIVE SYSTEM TOOL DATA — GROUND TRUTH]: {}\n\n{}{}",
                     tool_outputs.join(" "),
-                    relay_guidance
+                    relay_guidance,
+                    verbosity_suffix
                 )
             }));
         }
@@ -5759,8 +6338,10 @@ pub async fn process_chat_turn(
                                         let clean_s = sanitize_for_speech_and_display(&clean_s);
                                         if !clean_s.is_empty() {
                                             if let Some(tx) = &sse_tx {
-                                                emitted_sentence_count += 1;
-                                                let _ = tx.send(("sentence".into(), json!({"text": clean_s})));
+                                                if emitted_sentence_count < stream_sentence_cap {
+                                                    emitted_sentence_count += 1;
+                                                    let _ = tx.send(("sentence".into(), json!({"text": clean_s})));
+                                                }
                                             }
                                         }
                                     }
@@ -5792,6 +6373,13 @@ pub async fn process_chat_turn(
 
     let (clean_reply_raw, mood) = strip_mood_tag(&raw_final, "CALM");
     let mut clean_reply = sanitize_for_speech_and_display(&clean_reply_raw);
+    clean_reply = enforce_concise_sentence_budget(
+        &clean_reply,
+        cfg.persona.verbosity_pct,
+        is_detail_req,
+        has_industrial || is_industrial_plan,
+        has_quantum_pending,
+    );
     if clean_reply.trim().is_empty() {
         clean_reply = format!("Systems nominal, {}.", cfg.persona.pilot_name);
     }
@@ -5808,7 +6396,7 @@ pub async fn process_chat_turn(
             if !clean_reply.is_empty() {
                 let _ = tx.send(("sentence".into(), json!({"text": clean_reply})));
             }
-        } else if !tail.is_empty() {
+        } else if !tail.is_empty() && emitted_sentence_count < stream_sentence_cap {
             let (clean_t, _) = strip_mood_tag(&tail, "CALM");
             let clean_t = sanitize_for_speech_and_display(&clean_t);
             if !clean_t.is_empty() {
