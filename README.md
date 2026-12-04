@@ -46,6 +46,16 @@ Meanwhile, your actual cockpit feels mute.
 | <img src="./docs/assets/aether-holodeck-stanton.png" alt="3D Stanton System fleet holodeck with allied ship status cards" width="430"/> | <img src="./docs/assets/aether-tactical-ops.png" alt="Tactical & Log drawer showing Voice Macros, AI Fixer Contracts, KOS Radar, and Mo.Trader 0.5% Payout Splitter" width="430"/> |
 | *Interactive Stanton / Pyro / Nyx orbital map syncing encrypted squad ships, shields, fuel, and Quantum destinations.* | *Chained cockpit voice macros, Game.log-driven Fixer contracts, stowaway/KOS radar, and `0.5%` Mo.Trader crew math.* |
 
+| Live CIG API Monitor (`StarCitizen.exe` + `Game.log`) | Embedded CIG `proto3` Schema Extractor |
+| :---: | :---: |
+| <img src="./docs/assets/aether-cig-api-monitor.png" alt="CIG and Star Citizen API Monitor tracking embedded StarCitizen.exe gRPC protos, Game.log build, Wiki v2, and UEX 2.0" width="430"/> | <img src="./docs/assets/aether-cig-proto-extractor.png" alt="Extracted CIG proto3 definition viewer decoded from StarCitizen.exe" width="430"/> |
+| *Passive disk-only scanner tracking embedded `StarCitizen.exe` descriptors (`132 sc/*.proto`), `Game.log` build shifts, and upstream schemas.* | *Live reconstructed `proto3` messages (`sc/external/common/types/v1/gameversion.proto`, `GameTelemetryService`) decoded straight from your local build.* |
+
+| Hardpoint Upgrade Inspector & Stat Deltas | Encrypted P2P Mesh, WASAPI Mic & Cockpit Actions |
+| :---: | :---: |
+| <img src="./docs/assets/aether-shipyard-hardpoints.png" alt="Cutlass Black Quantum Drive hardpoint upgrade dropdown comparing XL-1, Hemera, and Khaos" width="430"/> | <img src="./docs/assets/aether-systems-deck.png" alt="Manual safety-gated cockpit triggers, AES-256-GCM Squad Lobby, and Direct UDP P2P Mesh with WASAPI mic probe" width="430"/> |
+| *Click any 3D hardpoint node to inspect exact `=S#` component upgrades (`XL-1` / `Hemera` / `Khaos`), stat deltas, and station pricing.* | *Safety-gated cockpit triggers, `AES-256-GCM` squad lobbies, direct UDP P2P mesh (`AETHER-P2P:`), and native Windows WASAPI microphone probing.* |
+
 ---
 
 ## Who It's Built For
@@ -174,8 +184,8 @@ cd aether-sc-companion
 
 ### Run Automated Verification Suites
 ```powershell
-# Rust core tests (45 unit & integration suites: RAG, SPEC-912, Shipyard, Economy, Lobby Crypto, Security)
-cd backend-rs ; cargo test ; cd ..
+# Rust core tests (65 unit & integration suites: RAG, SPEC-912, Shipyard, Economy, P2P Crypto, WASAPI, Vision, API Watcher, Security)
+cd backend-rs ; cargo test --offline ; cd ..
 
 # Legacy Python parity suite (30 tests)
 cd backend ; .\.venv\Scripts\python.exe -m pytest -q ; cd ..
@@ -222,9 +232,10 @@ aether-sc-companion/
 ## Roadmap
 
 - [x] **Phase 0 (`v0.1`–`v0.6`):** FastAPI PoC, SPEC-912 SQLite BM25+Vector RAG, prompt-injection sanitizer, 3D Jarvis Core & HoloDeck, `AES-256-GCM` squad lobbies.
-- [x] **Phase 1 (`v0.7`–`v0.9.5`):** Full rewrite into a single `16.4 MB` Rust + WebView2 `.exe`, retail `Game.log` forensics, `=S# EXACT` 3D Shipyard + Shopping List, UEX price overrides, AI Fixer sandbox contracts, Ground-Truth Lie Detector, VKB/HOSAS + `actionmaps.xml`, Klescher/Mo.Trader math, and clean-PC CRT + security hardening.
-- [ ] **Phase 2 (`Next`):** Automated `BL-005` multi-ship industrial loadout stress matrix + pluggable `sc_telemetry.proto` decoder for live `StarCitizen.exe` `127.0.0.1:2942` gRPC frame streaming.
-- [ ] **Phase 3 (`Future`):** Direct Star Citizen desktop overlay hotkey refinement & community-contributed ship/loadout telemetry packs.
+- [x] **Phase 1 (`v0.7`–`v0.9.5`):** Single static-CRT Rust + WebView2 `.exe`, retail `Game.log` forensics, `=S# EXACT` 3D Shipyard + Shopping List, UEX price overrides, AI Fixer sandbox contracts, Ground-Truth Lie Detector, VKB/HOSAS + `actionmaps.xml`, Klescher/Mo.Trader math, and clean-PC CRT + security hardening.
+- [x] **Phase 2 Core (`v0.10.0 dev`):** Implemented & verified locally/offline for [SPEC-001](./docs/specs/SPEC-001-system-tray-and-overlay.md)–[SPEC-006](./docs/specs/SPEC-006-cig-api-watcher-and-diff-notifier.md): Native Win32 System Tray + `TaskbarCreated` recovery, WASAPI auto-ducking & PCM mic VAD + Web Audio radio DSP, DXGI Desktop Duplication + offline WinRT OCR mining/TDD scanners, direct UDP P2P AES-256-GCM mesh + RFC 5389 STUN, SemVer + constant-time SHA-256 auto-updater staging, embedded `StarCitizen.exe` `FileDescriptorProto` extractor + live CIG API Monitor, and app-wide WebGL/ErrorBoundary/mutex/UTF-8 stability pass.
+- [ ] **Phase 2 Live-Hardware Verification & Release (`Next`):** Live in-game verification over fullscreen Star Citizen (real `127.0.0.1:2942` protobuf wire stream decoding, Explorer tray clicks, WAN P2P across NATs, DXGI mining/kiosk OCR tuning, unproxied HTTPS auto-update test), `dev → main` fast-forward, and cutting `v0.10.0` GitHub Release.
+- [ ] **Phase 3 (`Future`):** GitHub Actions Windows CI release pipeline, optional on-demand local `whisper.cpp` GGML model downloader, and Ship Builder minor HUD polish.
 
 ---
 
