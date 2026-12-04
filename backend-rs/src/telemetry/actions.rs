@@ -145,6 +145,76 @@ impl ActionExecutor {
         rcpt
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_quantum_route_confirmation(
+        &self,
+        origin: &str,
+        destination: &str,
+        dest_name: &str,
+        system: &str,
+        drive_size: &str,
+        distance_gm: f64,
+        travel_time_sec: f64,
+        fuel_required_pct: f64,
+        target_node: &str,
+        ui_command: Value,
+        source: &str,
+    ) -> Value {
+        let token = format!("confirm_qt_{}", &Uuid::new_v4().simple().to_string()[..6]);
+        let secs = travel_time_sec.round().max(1.0) as u64;
+        let eta_label = if secs >= 60 {
+            format!("{}m {:02}s", secs / 60, secs % 60)
+        } else {
+            format!("{secs}s")
+        };
+        let badge = format!("{system} · {distance_gm:.1} Gm · ~{eta_label}");
+        let params = json!({
+            "origin": origin,
+            "destination": destination,
+            "dest_name": dest_name,
+            "system": system,
+            "drive_size": drive_size,
+            "distance_gm": distance_gm,
+            "travel_time_sec": travel_time_sec,
+            "eta_label": eta_label,
+            "fuel_required_pct": fuel_required_pct,
+            "target_node": target_node,
+            "ui_command": ui_command,
+        });
+        let entry = PendingConfirmation {
+            token: token.clone(),
+            kind: "quantum_route".into(),
+            action_id: format!("set_quantum_route:{target_node}"),
+            display_label: format!("Quantum Route -> {dest_name}"),
+            detail_badge: badge.clone(),
+            parameters: params.clone(),
+            created_at: now_epoch(),
+        };
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), entry);
+
+        let mut p_with_tok = params;
+        if let Some(obj) = p_with_tok.as_object_mut() {
+            obj.insert("confirmation_token".into(), json!(token));
+        }
+        let prompt = format!(
+            "Confirm you want to set a quantum route to {dest_name} ({system}, {distance_gm:.1} Gm, ~{eta_label}, ~{fuel_required_pct:.1}% QT fuel)? Say confirm or yes to plot it on the HoloDeck."
+        );
+        let mut rcpt = self.store.record_receipt(
+            &format!("set_quantum_route:{target_node}"),
+            &p_with_tok,
+            "PENDING_CONFIRMATION",
+            &prompt,
+            source,
+        );
+        if let Some(obj) = rcpt.as_object_mut() {
+            obj.insert("confirmation_token".into(), json!(token));
+        }
+        rcpt
+    }
+
     pub fn execute_ship_action(
         &self,
         action_id: &str,
@@ -278,6 +348,39 @@ impl ActionExecutor {
                 &msg,
                 "pilot_confirmed",
             );
+        }
+
+        if p.kind == "quantum_route" {
+            let dest_name = p.parameters["dest_name"]
+                .as_str()
+                .or_else(|| p.parameters["destination"].as_str())
+                .unwrap_or("destination");
+            let system = p.parameters["system"].as_str().unwrap_or("Stanton");
+            let distance_gm = p.parameters["distance_gm"].as_f64().unwrap_or(0.0);
+            let eta_label = p.parameters["eta_label"].as_str().unwrap_or("1m");
+            if !approve {
+                return self.store.record_receipt(
+                    &p.action_id,
+                    &p.parameters,
+                    "REJECTED",
+                    &format!("Cancelled quantum route to {dest_name}."),
+                    "pilot_confirmation",
+                );
+            }
+            let msg = format!(
+                "Quantum route confirmed to {dest_name} — {distance_gm:.1} Gm (~{eta_label}) in {system}. Plotted on your 3D HoloDeck."
+            );
+            let mut rcpt = self.store.record_receipt(
+                &p.action_id,
+                &p.parameters,
+                "CONFIRMED",
+                &msg,
+                "pilot_confirmed",
+            );
+            if let Some(obj) = rcpt.as_object_mut() {
+                obj.insert("ui_command".into(), p.parameters["ui_command"].clone());
+            }
+            return rcpt;
         }
 
         if !approve {

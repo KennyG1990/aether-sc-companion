@@ -60,6 +60,27 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: Multi-Turn Trade Route Allocation & Spoken Quantum Route Confirmation Gate
+Lane: FULL | Timestamp: 2026-12-04 00:32 America/Toronto | Status: SPECIFIED -> VERIFIED
+
+BASELINE: git dev at 1683513 (main at 003ec61); 67/67 Rust & 30/30 Python tests passing. User reported: (1) asking to optimize a trade route repeatedly asked for budget allocation even after saying "a million", and kept nagging about legal cargo instead of asking next missing slot (starting area / ship); (2) needed voice/UI confirmation when saying "set a route to Hurston" before plotting the quantum route.
+RECONCILE: Audited `backend-rs/src/llm/router.rs`, `backend-rs/src/telemetry/actions.rs`, `backend-rs/src/telemetry/tactical.rs`, `backend-rs/src/main.rs`, and `frontend/src/App.tsx`. Root causes `[REPRODUCED]`: (a) `BUDGET_RE` only matched digit+suffix/currency strings and ignored spoken "a million" / "credits"; (b) `start_planning` unconditionally pushed `"risk_or_commodity_preference"`, wiped prior `PLANNING` slots on partial follow-ups, and `"optimize a trade route"` missed `wants_trade_start`; (c) `plan_quantum_route` had no `ActionExecutor` confirmation gate or spoken fallback detector. Capability-map delta: strengthened multi-turn economy slot-filling and added navigation confirmation gate.
+PLAN: Add `parse_spoken_budget_auec` + short station/moon aliases + "anywhere" start handling + `PLANNING` slot preservation & auto-promotion once core slots are filled; add `queue_quantum_route_confirmation` (`quantum_route` kind in `ActionExecutor`) + `detect_quantum_route_fallback_tool` + `api_confirm_action` UI command forwarding + obsidian-teal HUD confirmation pill (`App.tsx`). Verify via new unit tests, `pytest`, `vite build`, native `.exe` build, and isolated `:8786` Chromium QA.
+IMPLEMENT:
+- Updated `backend-rs/src/llm/router.rs`: added `parse_spoken_budget_auec`, short location aliases in `extract_terminal_or_location_with_ctx`, multi-turn `PLANNING` slot merging (defaulting `allow_illegal = false` without re-asking), auto-promotion on core readiness, `detect_quantum_route_fallback_tool` (before economy fallback & inside `demo_reply`), confirmation gating in `plan_quantum_route`, and token-length-guarded `check_spoken_confirmation_shortcut` (`<= 8` tokens).
+- Updated `backend-rs/src/telemetry/actions.rs` (`queue_quantum_route_confirmation` + `confirm_pending` `ui_command` propagation), `backend-rs/src/main.rs` (`api_confirm_action` WS broadcast + `test_trade_plan_natural_million_credits_no_loop_and_partial_merge` + `test_quantum_route_voice_confirmation_gate_and_holodeck_plot`), and `frontend/src/App.tsx` (teal `Orbit` pill styling + `applyUiCommand` on confirmation receipt).
+VALIDATE:
+- `npm run build` (`frontend/`): 0 errors (1594 modules).
+- `cargo test --offline` (`backend-rs`): 69 passed, 0 failed, 0 compiler warnings.
+- `python -m pytest tests -q` (`backend/`): 30 passed.
+- `.\build-exe.ps1`: exit 0, `dist/AETHER.exe` (17.87 MB), `--headless-smoke` exit 0, `ALL_CRT_DLL_HITS: []`, `WEBVIEW2_SIDECAR_EXISTS: False`.
+- Isolated `:8786` Chromium `1280x800` QA (`AETHER_DATA_DIR=%TEMP%\aether_nav_trade_qa_8786`, demo mode): typing `"set a route to Hurston"` surfaced floating pill `Confirm Quantum Route -> Hurston (Lorville / Everus)?` (`Stanton · 30.3 Gm · ~2m 48s`) with `0px` overlap; clicking `Confirm` dismissed pill, switched to 3D HoloDeck, and plotted `Crusader -> Hurston` (`30.26 Gm`, `2m 48s`) with `0` HUD console errors and `0` HTTP `>=400` responses. Clean teardown verified (`QA_DIR_EXISTS=False`, `LISTEN_8785=0`, `LISTEN_8786=0`, live settings & `Game.log` preserved).
+REVIEW: All planned requirements verified with deterministic unit tests, release binary build, and real `1280x800` Chromium inspection. Honest EAC boundary noted: confirming sets and plots the quantum route in AETHER's 3D HoloDeck (Star Citizen does not expose an EAC-safe external waypoint setter for the in-game F2 Starmap).
+CLOSE: Committed & pushed cleanly to `origin/dev` (`main` untouched at `003ec61`).
+AAR: Triggers: 1 minor test fixture key fix (`v4["active_plan"]["status"]`), resolved cleanly on retry. Sustain: deterministic multi-turn conversation unit tests plus live end-to-end Chromium verification of confirmation-gated UI commands. Highest-risk evidenced weakness: none.
+```
+
+```text
 Task: Phase 2/3 Feature & Infrastructure Sprint — SPEC-007 Live CIG gRPC h2c Decoder, Local Offline whisper.cpp/GGML Manager, Ship Builder Polish, 8-Tab Hype Deck & Windows CI
 Lane: FULL | Timestamp: 2026-12-04 00:12 America/Toronto | Status: SPECIFIED -> VERIFIED
 

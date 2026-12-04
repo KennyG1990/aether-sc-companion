@@ -1094,6 +1094,9 @@ export default function App() {
       body: JSON.stringify({ token, approve }),
     });
     const rcpt = await res.json();
+    if (rcpt.ui_command) {
+      applyUiCommand(rcpt.ui_command);
+    }
     setSubtitle(rcpt.reason);
     setSubtitleMeta(`SYSTEM GATE // ${rcpt.status}`);
     speak(rcpt.reason);
@@ -1358,15 +1361,17 @@ export default function App() {
         </div>
       )}
 
-      {/* Floating System Confirmation Gate Pill (Destructive Actions & Model Switches) */}
+      {/* Floating System Confirmation Gate Pill (Destructive Actions, Quantum Routes & Model Switches) */}
       {pendingConfirmations.map((p) => {
         const isModelSwitch = p.kind === "model_switch" || p.action_id.startsWith("switch_model:");
+        const isQuantumRoute = p.kind === "quantum_route" || p.action_id.startsWith("set_quantum_route:");
+        const isAdvisory = isModelSwitch || isQuantumRoute;
         return (
           <div
             key={p.token}
             className="safety-pill"
             style={
-              isModelSwitch
+              isAdvisory
                 ? {
                     background: "rgba(4, 24, 30, 0.92)",
                     borderColor: "rgba(94, 234, 212, 0.55)",
@@ -1376,7 +1381,13 @@ export default function App() {
                 : undefined
             }
           >
-            {isModelSwitch ? <Sparkles size={15} color="#5eead4" /> : <ShieldAlert size={15} />}
+            {isQuantumRoute ? (
+              <Orbit size={15} color="#5eead4" />
+            ) : isModelSwitch ? (
+              <Sparkles size={15} color="#5eead4" />
+            ) : (
+              <ShieldAlert size={15} />
+            )}
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               <span>
                 Confirm <strong>{p.display_label || p.action_id.replace(/_/g, " ")}</strong>?
@@ -1386,7 +1397,7 @@ export default function App() {
               )}
             </div>
             <button
-              className={`btn ${isModelSwitch ? "active" : "danger"}`}
+              className={`btn ${isAdvisory ? "active" : "danger"}`}
               onClick={() => confirmAction(p.token, true)}
             >
               Confirm
