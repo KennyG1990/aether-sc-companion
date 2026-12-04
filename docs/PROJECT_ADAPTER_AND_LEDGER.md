@@ -60,6 +60,28 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: Phase 2/3 Feature & Infrastructure Sprint — SPEC-007 Live CIG gRPC h2c Decoder, Local Offline whisper.cpp/GGML Manager, Ship Builder Polish, 8-Tab Hype Deck & Windows CI
+Lane: FULL | Timestamp: 2026-12-04 00:12 America/Toronto | Status: SPECIFIED -> VERIFIED
+
+BASELINE: git dev at 30abd9f (main at 003ec61); 65/65 Rust & 30/30 Python tests passing; live AETHER.exe running on :8785 (preserved untouched). `GrpcBridge` reported `proto_loaded: false`, `VoiceEngine::transcribe_audio` lacked direct loopback `whisper-server`/`whisper-cli.exe` + GGML model downloaders, `.github/` CI did not exist, `docs/index.html` showed 4 legacy tabs, and Ship Builder had 2 minor label-spacing tightness items at 1280x800.
+RECONCILE: Reused `is_loopback_endpoint`, `constant_time_hex_eq`, `ShipTelemetry`, and `VoiceEngine::transcribe_audio` rather than adding external crates or duplicate helpers. Verified `#[folder = "../frontend/dist"]` in `main.rs` requires building `frontend/` before `cargo test` inside CI. Capability-map delta: strengthened telemetry bridge (`SPEC-007`), offline STT options (`SPEC-002`), CI automation, and public showcase docs.
+PLAN: Implement pure-Rust HTTP/2 h2c `TelemetryStream` client + `sc.game.telemetry.v1` protobuf wire decoder (`grpc_stream.rs`, `SPEC-007`), add 3-tier local Whisper priority (`local_whisper_url` -> `whisper-cli.exe` -> Player2) + verified HF LFS SHA-256 GGML downloader (`tiny.en`/`base.en`), fix Ship Builder callout/hangar-bar truncation CSS, upgrade `docs/index.html` to 8 tabs, add `.github/workflows/ci.yml`, and verify via unit/parity tests, static-CRT EXE build, isolated `:8786`/`:8787` Chromium QA, and privacy scan.
+IMPLEMENT:
+- Created `backend-rs/src/telemetry/grpc_stream.rs` (`MAX_PROTO_DEPTH=8`, `MAX_GRPC_FRAME_BYTES=1 MiB`, loopback-only `stream_once_over_h2c`, `decode_telemetry_stream_response`, `apply_cig_delta_to_ship`, `LiveGrpcTelemetryState`) & `docs/specs/SPEC-007-live-cig-grpc-telemetry-decoder.md`; wired into `telemetry/mod.rs`, `grpc_bridge.rs` (`proto_loaded: true`), `docs/specs/README.md`, and `main.rs` (`GET /api/grpc/stream-status`, quiet background poller while `StarCitizen.exe` runs, 17 Hz overlay).
+- Updated `config.rs`, `voice/audio_engine.rs`, `voice/tts.rs`, and `main.rs` (`GET /api/audio/whisper/status`, `POST /api/audio/whisper/download-model`) for loopback `whisper-server`, allowlisted `whisper-cli.exe`, and constant-time SHA-256 verified HF LFS downloads.
+- Polished `frontend/src/styles.css` (`.callout-head` 8px gap + ellipsis, `.hangar-bar-status` ellipsis), refreshed `docs/index.html` (`v0.10.0 dev`, 8-tab `#hud` grid), refreshed `docs/assets/aether-shipyard-hardpoints.png`, and added `.github/workflows/ci.yml`.
+VALIDATE:
+- `npm run build` (`frontend/`): 0 errors (1594 modules).
+- `python -m pytest tests -q` (`backend/`): 30 passed.
+- `cargo test --offline` (`backend-rs`): 67 passed, 0 failed, 0 warnings (incl. `test_spec007_cig_grpc_h2c_stream_and_protobuf_wire_decoder` & `test_local_whisper_server_and_verified_ggml_model_download`).
+- `.\build-exe.ps1`: exit 0; live running `dist/AETHER.exe` (:8785) preserved untouched -> staged `dist/AETHER-latest.exe` (17.79 MB), `--headless-smoke` exit 0, `LATEST_CRT_DLL_HITS: []`, `WEBVIEW2_SIDECAR_EXISTS: False`.
+- Isolated `:8786` (`AETHER-latest.exe`) + `:8787` (`docs/`) live QA: `GET /api/grpc/stream-status` `200`, `GET /api/audio/whisper/status` `200`, invalid model `400`, non-loopback `local_whisper_url` `400`; `1280x800` Chromium verified `8px` callout gap & `6px` hangar-bar gap (`0px` overlap), `8/8` Hype Deck tabs loading cleanly (`200`, `0` broken images, `0` HUD console errors); exact CI `privacy-gate` snippet passed (`PRIVACY_SCAN_HITS= 0`). Clean teardown verified (`LISTEN_8786=0`, `LISTEN_8787=0`, live `:8785` untouched).
+REVIEW: All planned deliverables implemented and verified against real builds, tests, and rendered 1280x800 UI. `dist/AETHER.exe` swap deferred cleanly while live user instance owns the lock.
+CLOSE: Committed & pushed strictly to `origin/dev` (`main` untouched at `003ec61`). Remaining items strictly require live in-game flight session (`PARTIAL` -> `VERIFIED`) or release approval (`dev` -> `main`, `v0.10.0` release).
+AAR: Triggers: 1 compile typo (`hydration_pct` on `PlayerVitals`, fixed immediately) + CI regex false-positive on `C:\Users\You\` placeholder caught via local CI execution + running `dist/AETHER.exe` lock handled without touching user session. Sustain: testing CI regexes locally in `pwsh` before pushing and preserving active user binaries via `AETHER-latest.exe` staging. Highest-risk evidenced weakness: none (all new wire decoders & downloaders bounded and SSRF/hash-verified).
+```
+
+```text
 Task: GitHub README 1280x800 Showcase Gallery & Status Audit | Lane: LIGHT | Status: VERIFIED | Timestamp: 2026-12-03 23:28 America/Toronto
 BASELINE & RECONCILE: dev at 2a214fc; docs/assets held 4 legacy PNGs; README Roadmap stopped at v0.9.5 while SPEC-001..006 & QOL pass already landed on dev. no capability-map delta
 PLAN & EDIT: Capture 3 new clean 1280x800 PNGs on isolated :8786 + promote verified Ship Builder hardpoint capture into docs/assets/{aether-cig-api-monitor,aether-cig-proto-extractor,aether-shipyard-hardpoints,aether-systems-deck}.png; update README.md gallery, test counts, and Roadmap.

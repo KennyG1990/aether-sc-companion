@@ -542,6 +542,86 @@ impl VoiceEngine {
         if audio_bytes.len() < 400 {
             return json!({"ok": true, "text": "", "provider": "player2_whisper"});
         }
+
+        let local_url = cfg.local_whisper_url.trim();
+        if !local_url.is_empty() {
+            if !crate::security::is_loopback_endpoint(local_url) {
+                return json!({
+                    "ok": false,
+                    "text": "",
+                    "provider": "local_whisper_server",
+                    "error": "local_whisper_url must target loopback (127.0.0.1 or localhost).",
+                });
+            }
+            let part = match reqwest::multipart::Part::bytes(audio_bytes)
+                .file_name(filename)
+                .mime_str(&content_type)
+            {
+                Ok(p) => p,
+                Err(e) => return json!({"ok": false, "text": "", "error": e.to_string()}),
+            };
+            let form = reqwest::multipart::Form::new()
+                .part("file", part)
+                .text("response_format", "json")
+                .text("temperature", "0.0")
+                .text("language", "en");
+            let trimmed = local_url.trim_end_matches('/');
+            let endpoint = if trimmed.ends_with("/inference")
+                || trimmed.ends_with("/audio/transcriptions")
+                || trimmed.ends_with("/transcriptions")
+            {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}/inference")
+            };
+            return match http
+                .post(endpoint)
+                .multipart(form)
+                .timeout(std::time::Duration::from_secs(25))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
+                    json!({
+                        "ok": true,
+                        "text": v["text"].as_str().unwrap_or("").trim(),
+                        "provider": "local_whisper_server",
+                    })
+                }
+                Ok(r) => json!({
+                    "ok": false,
+                    "text": "",
+                    "error": format!("local_whisper_server HTTP {}", r.status().as_u16()),
+                    "provider": "local_whisper_server",
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "text": "",
+                    "error": format!("local_whisper_server unreachable: {e}"),
+                    "provider": "local_whisper_server",
+                }),
+            };
+        }
+
+        let data_dir = crate::config::resolve_data_dir();
+        let setup = crate::voice::audio_engine::detect_local_whisper_setup(&data_dir, cfg);
+        if setup.cli_found && setup.model_found {
+            let cli = setup.cli_path.clone();
+            let mdl = setup.model_path.clone();
+            let dir = data_dir.clone();
+            let bytes_clone = audio_bytes.clone();
+            let cli_res = tokio::task::spawn_blocking(move || {
+                crate::voice::audio_engine::transcribe_via_local_whisper_cli(&cli, &mdl, &dir, &bytes_clone)
+            })
+            .await;
+            return match cli_res {
+                Ok(Ok(txt)) => json!({"ok": true, "text": txt, "provider": "local_whisper_cli"}),
+                Ok(Err(e)) => json!({"ok": false, "text": "", "error": e, "provider": "local_whisper_cli"}),
+                Err(e) => json!({"ok": false, "text": "", "error": format!("whisper CLI task failed: {e}"), "provider": "local_whisper_cli"}),
+            };
+        }
+
         let base = cfg.player2_base_url.trim_end_matches('/');
         let part = match reqwest::multipart::Part::bytes(audio_bytes)
             .file_name(filename)

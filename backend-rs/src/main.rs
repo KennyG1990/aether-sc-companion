@@ -78,6 +78,7 @@ use crate::telemetry::actions::ActionExecutor;
 use crate::telemetry::api_watcher::{proto_payload_from_store, run_api_watch_cycle, ApiWatcherState};
 use crate::telemetry::gamelog::GameLogWatcher;
 use crate::telemetry::grpc_bridge::GrpcBridge;
+use crate::telemetry::grpc_stream::{apply_cig_delta_to_ship, stream_once_over_h2c, LiveGrpcTelemetryState};
 use crate::telemetry::hosas::HosasManager;
 use crate::telemetry::keybinds::ActionMapsProfile;
 use crate::telemetry::sandbox_ops::{execute_cockpit_macro, FixerSandboxManager, QuantumBridgeRadio, COCKPIT_VOICE_MACROS};
@@ -92,7 +93,10 @@ use crate::updater::{
     check_latest_release, default_updates_dir, stage_verified_update, UpdaterState,
     DEFAULT_RELEASE_API_URL,
 };
-use crate::voice::audio_engine::{capture_wasapi_wav, probe_mic_capture, AudioDucker};
+use crate::voice::audio_engine::{
+    capture_wasapi_wav, detect_local_whisper_setup, download_whisper_ggml_model, probe_mic_capture,
+    AudioDucker,
+};
 use crate::voice::tts::VoiceEngine;
 
 #[derive(RustEmbed)]
@@ -135,6 +139,7 @@ struct AppState {
     p2p_mesh: Arc<P2pSquadMesh>,
     updater: Arc<UpdaterState>,
     api_watcher: Arc<ApiWatcherState>,
+    grpc_stream: Arc<Mutex<LiveGrpcTelemetryState>>,
     bound_port: AtomicU16,
     api_doc_path: PathBuf,
     spa_dist_dir: PathBuf,
@@ -199,6 +204,7 @@ impl AppState {
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
             api_watcher: Arc::new(ApiWatcherState::default()),
+            grpc_stream: Arc::new(Mutex::new(LiveGrpcTelemetryState::default())),
             bound_port: AtomicU16::new(port),
             api_doc_path,
             spa_dist_dir,
@@ -279,7 +285,17 @@ impl AppState {
                 _ => json!({"state":"red","status":"OFFLINE","exe_configured":false,"exe_path":"","exe_running":false,"exe_pid":null,"grpc_env_enabled":false,"api_connected":false,"grpc_target":"127.0.0.1:2942","label":"StarCitizen.exe offline (Simulated RED)","detail":"Launch StarCitizen.exe or choose Simulator."}),
             };
         }
-        self.grpc.lock().unwrap_or_else(|e| e.into_inner()).last_state.clone()
+        let mut st_val = self.grpc.lock().unwrap_or_else(|e| e.into_inner()).last_state.clone();
+        let stream_st = self.grpc_stream.lock().unwrap_or_else(|e| e.into_inner()).status_json();
+        if let Some(obj) = st_val.as_object_mut() {
+            obj.insert("proto_loaded".into(), json!(true));
+            obj.insert("proto_schema".into(), stream_st["proto_schema"].clone());
+            obj.insert("stream_connected".into(), stream_st["stream_connected"].clone());
+            obj.insert("frames_received".into(), stream_st["frames_received"].clone());
+            obj.insert("last_vehicle_name".into(), stream_st["last_vehicle_name"].clone());
+            obj.insert("last_uec_balance".into(), stream_st["last_uec_balance"].clone());
+        }
+        st_val
     }
 }
 
@@ -400,6 +416,14 @@ async fn api_get_config(State(st): State<Arc<AppState>>) -> Json<Value> {
             st.api_watcher
                 .status_json(&st.store, cfg.api_watch_enabled, cfg.api_watch_interval_minutes),
         );
+        obj.insert(
+            "grpc_stream".into(),
+            st.grpc_stream.lock().unwrap_or_else(|e| e.into_inner()).status_json(),
+        );
+        obj.insert(
+            "local_whisper".into(),
+            json!(detect_local_whisper_setup(&resolve_data_dir(), &cfg)),
+        );
         obj.insert("engine".into(), json!("rust-axum"));
     }
     Json(val)
@@ -407,8 +431,11 @@ async fn api_get_config(State(st): State<Arc<AppState>>) -> Json<Value> {
 
 async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Value>) -> impl IntoResponse {
     if let Some(obj) = patch.as_object() {
-        for lb in ["player2_base_url", "player2_mcp_url", "grpc_target"] {
+        for lb in ["player2_base_url", "player2_mcp_url", "grpc_target", "local_whisper_url"] {
             if let Some(v) = obj.get(lb).and_then(Value::as_str) {
+                if lb == "local_whisper_url" && v.trim().is_empty() {
+                    continue;
+                }
                 if !is_loopback_endpoint(v) {
                     return (
                         StatusCode::BAD_REQUEST,
@@ -493,6 +520,19 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             if let Some(b) = obj.get("api_watch_enabled").and_then(Value::as_bool) { cfg.api_watch_enabled = b; }
             if let Some(n) = obj.get("api_watch_interval_minutes").and_then(Value::as_u64) {
                 cfg.api_watch_interval_minutes = (n as u32).clamp(5, 1440);
+            }
+            if let Some(s) = obj.get("grpc_target").and_then(Value::as_str) {
+                cfg.grpc_target = s.trim().to_string();
+                st.grpc.lock().unwrap_or_else(|e| e.into_inner()).target = cfg.grpc_target.clone();
+            }
+            if let Some(s) = obj.get("local_whisper_url").and_then(Value::as_str) {
+                cfg.local_whisper_url = s.trim().to_string();
+            }
+            if let Some(s) = obj.get("local_whisper_cli_path").and_then(Value::as_str) {
+                cfg.local_whisper_cli_path = s.trim().to_string();
+            }
+            if let Some(s) = obj.get("local_whisper_model_path").and_then(Value::as_str) {
+                cfg.local_whisper_model_path = s.trim().to_string();
             }
             st.hosas.set_ptt_binding(cfg.hosas_ptt_device.clone(), cfg.hosas_ptt_button);
             cfg.save_to_disk();
@@ -800,6 +840,64 @@ async fn api_audio_mic_transcribe(
         .await;
     stt_res["vad"] = meta;
     (StatusCode::OK, Json(stt_res)).into_response()
+}
+
+async fn api_grpc_stream_status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(st.grpc_stream.lock().unwrap_or_else(|e| e.into_inner()).status_json())
+}
+
+async fn api_audio_whisper_status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let status = detect_local_whisper_setup(&resolve_data_dir(), &cfg);
+    let mut v = json!(status);
+    v["ok"] = json!(true);
+    Json(v)
+}
+
+#[derive(Deserialize, Default)]
+struct WhisperModelReq {
+    model: Option<String>,
+}
+
+async fn api_audio_whisper_download_model(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<WhisperModelReq>>,
+) -> impl IntoResponse {
+    if !st.rate_limiter.allow("whisper_download") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "detail": "Whisper model download rate limited."})),
+        )
+            .into_response();
+    }
+    let model = body
+        .and_then(|b| b.0.model)
+        .unwrap_or_else(|| "tiny.en".to_string())
+        .trim()
+        .to_string();
+    if !matches!(model.as_str(), "tiny.en" | "base.en") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "detail": "Allowed models: tiny.en, base.en"})),
+        )
+            .into_response();
+    }
+    let data_dir = resolve_data_dir();
+    match download_whisper_ggml_model(&data_dir, &model, None, None, false).await {
+        Ok(res) => {
+            if let Some(mpath) = res["model_path"].as_str() {
+                let mut cfg = st.config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.local_whisper_model_path = mpath.to_string();
+                cfg.save_to_disk();
+            }
+            (StatusCode::OK, Json(res)).into_response()
+        }
+        Err(detail) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"ok": false, "model": model, "detail": detail})),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_vision_monitors() -> impl IntoResponse {
@@ -3227,6 +3325,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/simulator/scenario", post(api_scenario))
         .route("/api/game-link/test", post(api_game_link_test))
         .route("/api/gamelink/preview", post(api_game_link_test))
+        .route("/api/grpc/stream-status", get(api_grpc_stream_status))
         .route("/api/hosas/devices", get(api_hosas_devices))
         .route("/api/hosas/refresh", post(api_hosas_refresh))
         .route("/api/hosas/bind-ptt", post(api_hosas_bind_ptt))
@@ -3237,6 +3336,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/audio/duck", post(api_audio_duck))
         .route("/api/audio/mic/probe", post(api_audio_mic_probe))
         .route("/api/audio/mic/transcribe", post(api_audio_mic_transcribe))
+        .route("/api/audio/whisper/status", get(api_audio_whisper_status))
+        .route("/api/audio/whisper/download-model", post(api_audio_whisper_download_model))
         .route("/api/vision/monitors", get(api_vision_monitors))
         .route("/api/vision/scan", post(api_vision_scan))
         .route("/api/p2p/status", get(api_p2p_status))
@@ -3428,6 +3529,43 @@ fn spawn_background_loops(st: &Arc<AppState>) {
         });
     }
 
+    // Live CIG 127.0.0.1:2942 gRPC h2c TelemetryStream watcher (polls quietly every 3s while StarCitizen.exe runs)
+    {
+        let st_grpc = Arc::clone(st);
+        tokio::spawn(async move {
+            loop {
+                let (running, target) = {
+                    let mut g = st_grpc.grpc.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = g.refresh_game_link();
+                    (
+                        state["exe_running"].as_bool().unwrap_or(false),
+                        g.target.clone(),
+                    )
+                };
+                if running {
+                    match stream_once_over_h2c(
+                        &target,
+                        Arc::clone(&st_grpc.grpc_stream),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(e) => {
+                            if let Ok(mut gs) = st_grpc.grpc_stream.lock() {
+                                gs.stream_connected = false;
+                                gs.last_error = e;
+                            }
+                        }
+                    }
+                } else if let Ok(mut gs) = st_grpc.grpc_stream.lock() {
+                    gs.stream_connected = false;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+    }
+
     // 17 Hz Telemetry + Game.log + Triggers + 30s Friend Follow-Ups + Native VKB HOSAS PTT Broadcast Loop
     {
         let st_loop = Arc::clone(st);
@@ -3439,15 +3577,31 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                 tokio::select! {
                     _ = interval.tick() => {
                         tick_count += 1;
-                        let (ship, mut fleet) = {
+                        let (mut ship, mut fleet) = {
                             let mut sim = st_loop.simulator.lock().unwrap_or_else(|e| e.into_inner());
                             sim.step();
                             (sim.ship.clone(), sim.allies.clone())
+                        };
+                        let grpc_events = {
+                            let mut gs = st_loop.grpc_stream.lock().unwrap_or_else(|e| e.into_inner());
+                            if gs.is_live_recent(3.0) {
+                                let mut out_evs = Vec::new();
+                                while let Some(ev_delta) = gs.pending_events.pop_front() {
+                                    out_evs.extend(apply_cig_delta_to_ship(&mut ship, &ev_delta));
+                                }
+                                if let Some(ref delta) = gs.last_delta {
+                                    let _ = apply_cig_delta_to_ship(&mut ship, delta);
+                                }
+                                out_evs
+                            } else {
+                                Vec::new()
+                            }
                         };
                         fleet.extend(st_loop.lobby.live_peer_allies());
                         fleet.extend(st_loop.p2p_mesh.live_peer_allies());
 
                         let mut events: Vec<Value> = Vec::new();
+                        events.extend(grpc_events);
                         if tick_count % 17 == 0 {
                             let (g_evs, gl_planet, gl_zone) = {
                                 let mut gl = st_loop.gamelog.lock().unwrap_or_else(|e| e.into_inner());
@@ -4200,6 +4354,7 @@ mod tests {
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
             api_watcher: Arc::new(ApiWatcherState::default()),
+            grpc_stream: Arc::new(Mutex::new(LiveGrpcTelemetryState::default())),
             bound_port: AtomicU16::new(port),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5486,6 +5641,7 @@ mod tests {
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
             api_watcher: Arc::new(ApiWatcherState::default()),
+            grpc_stream: Arc::new(Mutex::new(LiveGrpcTelemetryState::default())),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5625,6 +5781,7 @@ mod tests {
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
             api_watcher: Arc::new(ApiWatcherState::default()),
+            grpc_stream: Arc::new(Mutex::new(LiveGrpcTelemetryState::default())),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5793,6 +5950,7 @@ mod tests {
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
             api_watcher: Arc::new(ApiWatcherState::default()),
+            grpc_stream: Arc::new(Mutex::new(LiveGrpcTelemetryState::default())),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -5909,6 +6067,7 @@ mod tests {
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
             api_watcher: Arc::new(ApiWatcherState::default()),
+            grpc_stream: Arc::new(Mutex::new(LiveGrpcTelemetryState::default())),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -6039,6 +6198,7 @@ mod tests {
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
             api_watcher: Arc::new(ApiWatcherState::default()),
+            grpc_stream: Arc::new(Mutex::new(LiveGrpcTelemetryState::default())),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -6095,6 +6255,7 @@ mod tests {
             p2p_mesh: P2pSquadMesh::new(),
             updater: Arc::new(UpdaterState::default()),
             api_watcher: Arc::new(ApiWatcherState::default()),
+            grpc_stream: Arc::new(Mutex::new(LiveGrpcTelemetryState::default())),
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
@@ -7066,6 +7227,369 @@ mod tests {
                 .unwrap();
             assert_ne!(bad_hangar.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
 
+            srv.abort();
+        });
+    }
+
+    #[test]
+    fn test_spec007_cig_grpc_h2c_stream_and_protobuf_wire_decoder() {
+        use crate::telemetry::grpc_stream::{
+            apply_cig_delta_to_ship, decode_telemetry_stream_response, stream_once_over_h2c,
+            LiveGrpcTelemetryState,
+        };
+        use crate::telemetry::simulator::ShipTelemetry;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_tag(field: u32, wire: u8, out: &mut Vec<u8>) {
+            pb_varint(((field as u64) << 3) | (wire as u64), out);
+        }
+        fn pb_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
+            pb_tag(field, 2, out);
+            pb_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        fn pb_f32(field: u32, val: f32, out: &mut Vec<u8>) {
+            pb_tag(field, 5, out);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        fn pb_gauge(cur: f32, max: f32) -> Vec<u8> {
+            let mut g = Vec::new();
+            pb_f32(1, cur, &mut g);
+            pb_f32(2, max, &mut g);
+            g
+        }
+
+        // Build valid CIG TelemetryStreamResponse protobuf wire payload
+        let mut resp_pb = Vec::new();
+        {
+            let mut instruments = Vec::new();
+            pb_f32(1, 412.5, &mut instruments);
+            pb_f32(2, 0.72, &mut instruments);
+            pb_f32(3, 0.91, &mut instruments);
+            pb_bytes(4, &pb_gauge(2.5, 10.0), &mut instruments);
+            pb_f32(7, 825.0, &mut instruments);
+            pb_f32(10, 185.0, &mut instruments);
+
+            let mut flight_state = Vec::new();
+            pb_tag(2, 0, &mut flight_state);
+            pb_varint(3, &mut flight_state); // gear = DEPLOYED
+
+            let mut coupled = Vec::new();
+            pb_tag(2, 0, &mut coupled);
+            pb_varint(1, &mut coupled);
+            let mut fsettings = Vec::new();
+            pb_bytes(1, &coupled, &mut fsettings);
+
+            let mut flight = Vec::new();
+            pb_bytes(1, &flight_state, &mut flight);
+            pb_bytes(2, &fsettings, &mut flight);
+            pb_bytes(3, &instruments, &mut flight);
+
+            let mut ann = Vec::new();
+            pb_tag(6, 0, &mut ann);
+            pb_varint(3, &mut ann); // qdrv = DEPLOYED (spooling)
+            pb_tag(9, 0, &mut ann);
+            pb_varint(5, &mut ann); // hit = MAJOR_FLASHING
+            pb_tag(10, 0, &mut ann);
+            pb_varint(5, &mut ann); // misl = MAJOR_FLASHING
+
+            let mut vstate = Vec::new();
+            pb_bytes(1, b"Cutlass Black", &mut vstate);
+            pb_bytes(2, b"DRAK_Cutlass_Black", &mut vstate);
+            pb_tag(5, 0, &mut vstate);
+            pb_varint(1, &mut vstate);
+            pb_bytes(7, &ann, &mut vstate);
+            pb_bytes(8, &flight, &mut vstate);
+
+            let mut vframe = Vec::new();
+            pb_bytes(2, &vstate, &mut vframe);
+            pb_bytes(3, &vframe, &mut resp_pb);
+        }
+        {
+            let mut wset = Vec::new();
+            pb_tag(8, 0, &mut wset);
+            pb_varint(1, &mut wset); // gimbals_locked = true
+            let mut cm1 = Vec::new();
+            pb_tag(1, 0, &mut cm1);
+            pb_varint(1, &mut cm1); // DECOY
+            pb_tag(2, 0, &mut cm1);
+            pb_varint(40, &mut cm1);
+            let mut cm2 = Vec::new();
+            pb_tag(1, 0, &mut cm2);
+            pb_varint(2, &mut cm2); // NOISE
+            pb_tag(2, 0, &mut cm2);
+            pb_varint(20, &mut cm2);
+            let mut wframe = Vec::new();
+            pb_bytes(1, &wset, &mut wframe);
+            pb_bytes(5, &cm1, &mut wframe);
+            pb_bytes(5, &cm2, &mut wframe);
+            pb_bytes(4, &wframe, &mut resp_pb);
+        }
+        {
+            let mut ge = Vec::new();
+            pb_tag(1, 0, &mut ge);
+            pb_varint(3, &mut ge); // ACTOR_ENTER_SEAT
+            let mut eframe = Vec::new();
+            pb_bytes(1, &ge, &mut eframe);
+            pb_bytes(5, &eframe, &mut resp_pb);
+        }
+        {
+            let mut vitals = Vec::new();
+            pb_bytes(1, &pb_gauge(95.0, 100.0), &mut vitals);
+            pb_bytes(2, &pb_gauge(98.0, 100.0), &mut vitals);
+            pb_f32(7, 84.0, &mut vitals);
+            let mut astate = Vec::new();
+            pb_tag(1, 0, &mut astate);
+            pb_varint(3, &mut astate); // SEATED
+            pb_tag(4, 0, &mut astate);
+            pb_varint(1_250_500, &mut astate);
+            let mut aframe = Vec::new();
+            pb_bytes(1, &vitals, &mut aframe);
+            pb_bytes(2, &astate, &mut aframe);
+            pb_bytes(6, &aframe, &mut resp_pb);
+        }
+
+        // Negative: truncated varint returns Err, never panics
+        assert!(decode_telemetry_stream_response(&[0xff, 0xff, 0xff]).is_err());
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let shared = Arc::new(Mutex::new(LiveGrpcTelemetryState::default()));
+
+            // Negative SSRF check: non-loopback rejected before connecting
+            assert!(
+                stream_once_over_h2c(
+                    "http://169.254.169.254:2942",
+                    Arc::clone(&shared),
+                    Duration::from_secs(1)
+                )
+                .await
+                .is_err()
+            );
+
+            fn h2_frame(ftype: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+                let len = payload.len();
+                let mut out = vec![
+                    ((len >> 16) & 0xff) as u8,
+                    ((len >> 8) & 0xff) as u8,
+                    (len & 0xff) as u8,
+                    ftype,
+                    flags,
+                ];
+                out.extend_from_slice(&(sid & 0x7fff_ffff).to_be_bytes());
+                out.extend_from_slice(payload);
+                out
+            }
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let payload_for_srv = resp_pb.clone();
+            let mock_srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut preface = [0u8; 24];
+                sock.read_exact(&mut preface).await.unwrap();
+                assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+                // Send server SETTINGS + PING
+                sock.write_all(&h2_frame(0x4, 0x0, 0, &[])).await.unwrap();
+                sock.write_all(&h2_frame(0x6, 0x0, 0, &[1, 2, 3, 4, 5, 6, 7, 8])).await.unwrap();
+
+                // Read client SETTINGS/WINDOW_UPDATE/HEADERS/DATA(END_STREAM)
+                let mut saw_end_stream = false;
+                while !saw_end_stream {
+                    let mut hdr = [0u8; 9];
+                    sock.read_exact(&mut hdr).await.unwrap();
+                    let flen = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                    let mut buf = vec![0u8; flen];
+                    if flen > 0 {
+                        sock.read_exact(&mut buf).await.unwrap();
+                    }
+                    if hdr[3] == 0x0 && (hdr[4] & 0x01) != 0 {
+                        saw_end_stream = true;
+                    }
+                }
+
+                // Wait briefly for client PING ACK before responding
+                let mut grpc_msg = vec![0u8];
+                grpc_msg.extend_from_slice(&(payload_for_srv.len() as u32).to_be_bytes());
+                grpc_msg.extend_from_slice(&payload_for_srv);
+                // Minimal response HEADERS (indexed :status 200 = 0x88) + DATA(END_STREAM)
+                sock.write_all(&h2_frame(0x1, 0x04, 1, &[0x88])).await.unwrap();
+                sock.write_all(&h2_frame(0x0, 0x01, 1, &grpc_msg)).await.unwrap();
+                sock.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            });
+
+            let count = stream_once_over_h2c(
+                &format!("127.0.0.1:{port}"),
+                Arc::clone(&shared),
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            assert_eq!(count, 1);
+            let _ = mock_srv.await;
+
+            let gs = shared.lock().unwrap();
+            assert_eq!(gs.frames_received, 1);
+            let delta = gs.last_delta.as_ref().unwrap();
+            assert_eq!(delta.vehicle_name.as_deref(), Some("Cutlass Black"));
+            assert_eq!(delta.uec_balance, Some(1_250_500));
+
+            let mut ship = ShipTelemetry::default();
+            let evs = apply_cig_delta_to_ship(&mut ship, delta);
+            assert_eq!(ship.source, "cig_grpc_live");
+            assert!((ship.speed_mps - 412.5).abs() < 0.1);
+            assert!((ship.hydrogen_fuel_pct - 72.0).abs() < 0.2);
+            assert!(ship.landing_gear_down);
+            assert_eq!(ship.gimbal_mode, "LOCKED");
+            assert_eq!(ship.decoy_count, 40);
+            assert_eq!(ship.noise_count, 20);
+            assert_eq!(ship.alert_level, "CRITICAL");
+            assert!((ship.vitals.health_pct - 95.0).abs() < 0.2);
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0]["event_type"], "ACTOR_ENTER_SEAT");
+        });
+    }
+
+    #[test]
+    fn test_local_whisper_server_and_verified_ggml_model_download() {
+        use crate::voice::audio_engine::{
+            download_whisper_ggml_model, is_allowed_hf_download_url, parse_hf_lfs_pointer,
+        };
+        use sha2::{Digest, Sha256};
+
+        assert!(is_allowed_hf_download_url(
+            "https://huggingface.co/ggerganov/whisper.cpp/raw/main/ggml-tiny.en.bin",
+            false
+        ));
+        assert!(is_allowed_hf_download_url(
+            "https://cdn-lfs.huggingface.co/repos/abc/def",
+            false
+        ));
+        assert!(!is_allowed_hf_download_url(
+            "http://huggingface.co/ggerganov/whisper.cpp/raw/main/ggml-tiny.en.bin",
+            false
+        ));
+        assert!(!is_allowed_hf_download_url(
+            "https://user:pass@huggingface.co/a",
+            false
+        ));
+        assert!(!is_allowed_hf_download_url("https://evil.example/model.bin", false));
+
+        let fake_payload = b"GGML_TEST_WEIGHTS_PAYLOAD_0123456789";
+        let expected_sha = Sha256::digest(fake_payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let good_ptr = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{expected_sha}\nsize {}\n",
+            fake_payload.len()
+        );
+        assert_eq!(parse_hf_lfs_pointer(&good_ptr).unwrap(), (expected_sha.clone(), fake_payload.len() as u64));
+
+        let bad_ptr = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+            "0".repeat(64),
+            fake_payload.len()
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let ptr_good = Arc::new(Mutex::new(good_ptr.clone()));
+            let ptr_state = Arc::clone(&ptr_good);
+
+            let mock_app = axum::Router::new()
+                .route(
+                    "/inference",
+                    axum::routing::post(|| async {
+                        axum::Json(serde_json::json!({"text": "Engage Quantum Drive to Crusader"}))
+                    }),
+                )
+                .route(
+                    "/raw/ggml-tiny.en.bin",
+                    axum::routing::get({
+                        let p = Arc::clone(&ptr_state);
+                        move || async move { p.lock().unwrap().clone() }
+                    }),
+                )
+                .route(
+                    "/resolve/ggml-tiny.en.bin",
+                    axum::routing::get(move || async move { fake_payload.to_vec() }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, mock_app).await;
+            });
+
+            // 1. VoiceEngine::transcribe_audio prioritizes loopback local_whisper_server
+            let ve = VoiceEngine::new("");
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut cfg = AetherConfig::default();
+            cfg.local_whisper_url = format!("http://127.0.0.1:{port}");
+            let fake_wav = vec![0u8; 512];
+            let res = ve
+                .transcribe_audio(&http, &cfg, fake_wav.clone(), "mic.wav".into(), "audio/wav".into())
+                .await;
+            assert_eq!(res["ok"], true);
+            assert_eq!(res["provider"], "local_whisper_server");
+            assert_eq!(res["text"], "Engage Quantum Drive to Crusader");
+
+            // 2. Non-loopback local_whisper_url rejected strictly
+            cfg.local_whisper_url = "https://remote-stt.example/inference".into();
+            let blocked = ve
+                .transcribe_audio(&http, &cfg, fake_wav, "mic.wav".into(), "audio/wav".into())
+                .await;
+            assert_eq!(blocked["ok"], false);
+
+            // 3. Verified GGML download promotes model on exact SHA-256
+            let tmp_dir = std::env::temp_dir().join(format!("aether_whisper_test_{port}"));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let ok_dl = download_whisper_ggml_model(
+                &tmp_dir,
+                "tiny.en",
+                Some(&format!("http://127.0.0.1:{port}/raw")),
+                Some(&format!("http://127.0.0.1:{port}/resolve")),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok_dl["verified"], true);
+            assert!(tmp_dir.join("whisper").join("ggml-tiny.en.bin").is_file());
+            assert!(!tmp_dir.join("whisper").join("ggml-tiny.en.bin.part").exists());
+
+            // 4. Tampered hash rejects download & deletes .part
+            let tmp_dir_bad = std::env::temp_dir().join(format!("aether_whisper_bad_{port}"));
+            let _ = std::fs::remove_dir_all(&tmp_dir_bad);
+            *ptr_good.lock().unwrap() = bad_ptr;
+            let err_dl = download_whisper_ggml_model(
+                &tmp_dir_bad,
+                "tiny.en",
+                Some(&format!("http://127.0.0.1:{port}/raw")),
+                Some(&format!("http://127.0.0.1:{port}/resolve")),
+                true,
+            )
+            .await;
+            assert!(err_dl.is_err());
+            assert!(!tmp_dir_bad.join("whisper").join("ggml-tiny.en.bin.part").exists());
+            assert!(!tmp_dir_bad.join("whisper").join("ggml-tiny.en.bin").exists());
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = std::fs::remove_dir_all(&tmp_dir_bad);
             srv.abort();
         });
     }

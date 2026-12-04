@@ -1868,6 +1868,7 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 9px;
   font-weight: 700;
   letter-spacing: 0.1em;
@@ -1875,9 +1876,18 @@ body,
   color: var(--teal-dim);
 }
 
+.callout-head > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .callout-size {
   color: var(--teal-bright);
   font-family: "Consolas", monospace;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .callout-eq {
@@ -2583,6 +2593,8 @@ body,
   font-weight: 700;
   line-height: 1.2;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hangar-bar-loc {

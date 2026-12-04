@@ -352,6 +352,12 @@ pub struct AetherConfig {
     pub auto_update_check_enabled: bool,
     pub api_watch_enabled: bool,
     pub api_watch_interval_minutes: u32,
+    #[serde(default)]
+    pub local_whisper_url: String,
+    #[serde(default)]
+    pub local_whisper_cli_path: String,
+    #[serde(default)]
+    pub local_whisper_model_path: String,
     pub persona: PersonaProfile,
 }
 
@@ -407,6 +413,9 @@ impl Default for AetherConfig {
             auto_update_check_enabled: true,
             api_watch_enabled: true,
             api_watch_interval_minutes: 60,
+            local_whisper_url: env::var("AETHER_LOCAL_WHISPER_URL").unwrap_or_default(),
+            local_whisper_cli_path: env::var("AETHER_LOCAL_WHISPER_CLI").unwrap_or_default(),
+            local_whisper_model_path: env::var("AETHER_LOCAL_WHISPER_MODEL").unwrap_or_default(),
             persona: PersonaProfile::default(),
         }
     }

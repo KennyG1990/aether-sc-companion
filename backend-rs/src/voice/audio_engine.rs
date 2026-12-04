@@ -695,3 +695,417 @@ pub fn probe_mic_capture(duration_ms: u64) -> Value {
         }),
     }
 }
+
+const ALLOWED_HF_DOWNLOAD_HOSTS: &[&str] = &[
+    "huggingface.co",
+    "cdn-lfs.huggingface.co",
+    "cdn-lfs-us-1.huggingface.co",
+    "cas-bridge.xethub.hf.co",
+    "transfer.xethub.hf.co",
+];
+const MAX_HF_POINTER_BYTES: usize = 4096;
+const MAX_WHISPER_MODEL_BYTES: u64 = 250 * 1024 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalWhisperStatus {
+    pub local_whisper_url: String,
+    pub cli_found: bool,
+    pub cli_path: String,
+    pub model_found: bool,
+    pub model_path: String,
+    pub available_models: Vec<String>,
+    pub whisper_dir: String,
+    pub mode: String,
+}
+
+pub fn is_allowed_whisper_cli_exe(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "whisper-cli.exe" | "whisper.exe" | "main.exe" | "whisper-cli"
+    )
+}
+
+pub fn detect_local_whisper_setup(
+    data_dir: &std::path::Path,
+    cfg: &crate::config::AetherConfig,
+) -> LocalWhisperStatus {
+    let whisper_dir = data_dir.join("whisper");
+    let mut cli_path = String::new();
+    let cfg_cli = cfg.local_whisper_cli_path.trim();
+    if !cfg_cli.is_empty() {
+        let p = std::path::Path::new(cfg_cli);
+        if is_allowed_whisper_cli_exe(p) {
+            cli_path = p.to_string_lossy().to_string();
+        }
+    }
+    if cli_path.is_empty() {
+        for cand_name in ["whisper-cli.exe", "whisper.exe", "main.exe"] {
+            let cand = whisper_dir.join(cand_name);
+            if is_allowed_whisper_cli_exe(&cand) {
+                cli_path = cand.to_string_lossy().to_string();
+                break;
+            }
+        }
+    }
+
+    let mut available_models = Vec::new();
+    if whisper_dir.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&whisper_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                        let low = name.to_ascii_lowercase();
+                        if low.starts_with("ggml-") && low.ends_with(".bin") {
+                            available_models.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    available_models.sort();
+
+    let mut model_path = String::new();
+    let cfg_model = cfg.local_whisper_model_path.trim();
+    if !cfg_model.is_empty() {
+        let p = std::path::Path::new(cfg_model);
+        if p.is_file() {
+            model_path = p.to_string_lossy().to_string();
+        }
+    }
+    if model_path.is_empty() {
+        for pref in ["ggml-base.en.bin", "ggml-tiny.en.bin"] {
+            let cand = whisper_dir.join(pref);
+            if cand.is_file() {
+                model_path = cand.to_string_lossy().to_string();
+                break;
+            }
+        }
+        if model_path.is_empty() {
+            if let Some(first) = available_models.first() {
+                let cand = whisper_dir.join(first);
+                if cand.is_file() {
+                    model_path = cand.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+
+    let cli_found = !cli_path.is_empty();
+    let model_found = !model_path.is_empty();
+    let mode = if !cfg.local_whisper_url.trim().is_empty()
+        && crate::security::is_loopback_endpoint(&cfg.local_whisper_url)
+    {
+        "local_whisper_server".to_string()
+    } else if cli_found && model_found {
+        "local_whisper_cli".to_string()
+    } else {
+        "player2_or_pluggable".to_string()
+    };
+
+    LocalWhisperStatus {
+        local_whisper_url: cfg.local_whisper_url.clone(),
+        cli_found,
+        cli_path,
+        model_found,
+        model_path,
+        available_models,
+        whisper_dir: whisper_dir.to_string_lossy().to_string(),
+        mode,
+    }
+}
+
+pub fn transcribe_via_local_whisper_cli(
+    cli_path: &str,
+    model_path: &str,
+    data_dir: &std::path::Path,
+    wav_bytes: &[u8],
+) -> Result<String, String> {
+    let cli = std::path::Path::new(cli_path.trim());
+    if !is_allowed_whisper_cli_exe(cli) {
+        return Err("Rejected disallowed whisper CLI binary path.".into());
+    }
+    let model = std::path::Path::new(model_path.trim());
+    if !model.is_file() {
+        return Err("GGML model file not found.".into());
+    }
+    if wav_bytes.len() < 44 {
+        return Ok(String::new());
+    }
+
+    let tmp_dir = data_dir.join("whisper").join("tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed creating whisper tmp dir: {e}"))?;
+    let tmp_wav = tmp_dir.join(format!("stt_{}.wav", uuid::Uuid::new_v4()));
+    if let Err(e) = std::fs::write(&tmp_wav, wav_bytes) {
+        return Err(format!("Failed writing temp WAV: {e}"));
+    }
+
+    let mut cmd = std::process::Command::new(cli);
+    cmd.arg("-m")
+        .arg(model)
+        .arg("-f")
+        .arg(&tmp_wav)
+        .arg("-nt")
+        .arg("-np")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let spawn_res = cmd.spawn();
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_wav);
+            return Err(format!("Failed spawning whisper CLI: {e}"));
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&tmp_wav);
+                    return Err("Local whisper CLI timed out after 15s.".into());
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = std::fs::remove_file(&tmp_wav);
+                return Err(format!("Whisper CLI wait failed: {e}"));
+            }
+        }
+    }
+
+    let output = child.wait_with_output();
+    let _ = std::fs::remove_file(&tmp_wav);
+    let out = output.map_err(|e| format!("Whisper CLI output error: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Whisper CLI failed: {}", err.trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn parse_hf_lfs_pointer(raw: &str) -> Result<(String, u64), String> {
+    let mut oid_hex: Option<String> = None;
+    let mut size_val: Option<u64> = None;
+    for line in raw.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("oid sha256:") {
+            let hex = rest.trim().to_ascii_lowercase();
+            if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                oid_hex = Some(hex);
+            }
+        } else if let Some(rest) = l.strip_prefix("size ") {
+            if let Ok(sz) = rest.trim().parse::<u64>() {
+                size_val = Some(sz);
+            }
+        }
+    }
+    match (oid_hex, size_val) {
+        (Some(hex), Some(sz)) if sz > 0 && sz <= MAX_WHISPER_MODEL_BYTES => Ok((hex, sz)),
+        _ => Err("Invalid Hugging Face LFS pointer (missing sha256 oid or size exceeds 250 MiB).".into()),
+    }
+}
+
+pub fn is_allowed_hf_download_url(raw: &str, allow_loopback_test: bool) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_low = host.to_ascii_lowercase();
+    if parsed.scheme() == "https" && ALLOWED_HF_DOWNLOAD_HOSTS.contains(&host_low.as_str()) {
+        return true;
+    }
+    allow_loopback_test
+        && parsed.scheme() == "http"
+        && (host_low == "127.0.0.1" || host_low == "localhost")
+}
+
+async fn get_allowlisted_no_redirect(
+    client: &reqwest::Client,
+    start_url: &str,
+    allow_loopback_test: bool,
+) -> Result<reqwest::Response, String> {
+    let mut current = start_url.to_string();
+    for _ in 0..=3 {
+        if !is_allowed_hf_download_url(&current, allow_loopback_test) {
+            return Err(format!("Blocked unallowlisted Whisper download URL: {current}"));
+        }
+        let resp = client
+            .get(&current)
+            .send()
+            .await
+            .map_err(|e| format!("Download request failed: {e}"))?;
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "Redirect missing Location header".to_string())?;
+            let resolved = url::Url::parse(&current)
+                .and_then(|base| base.join(loc))
+                .map_err(|e| format!("Invalid redirect URL: {e}"))?;
+            current = resolved.to_string();
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {} from {current}", resp.status().as_u16()));
+        }
+        return Ok(resp);
+    }
+    Err("Too many redirects while downloading Whisper model.".into())
+}
+
+pub async fn download_whisper_ggml_model(
+    data_dir: &std::path::Path,
+    model_id: &str,
+    pointer_base_override: Option<&str>,
+    resolve_base_override: Option<&str>,
+    allow_loopback_test: bool,
+) -> Result<Value, String> {
+    let filename = match model_id.trim() {
+        "tiny.en" => "ggml-tiny.en.bin",
+        "base.en" => "ggml-base.en.bin",
+        _ => return Err("Unsupported Whisper model ID (allowed: tiny.en, base.en).".into()),
+    };
+    let pointer_base = pointer_base_override
+        .unwrap_or("https://huggingface.co/ggerganov/whisper.cpp/raw/main")
+        .trim_end_matches('/');
+    let resolve_base = resolve_base_override
+        .unwrap_or("https://huggingface.co/ggerganov/whisper.cpp/resolve/main")
+        .trim_end_matches('/');
+    let pointer_url = format!("{pointer_base}/{filename}");
+    let resolve_url = format!("{resolve_base}/{filename}");
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("HTTP client build error: {e}"))?;
+
+    let ptr_resp = get_allowlisted_no_redirect(&client, &pointer_url, allow_loopback_test).await?;
+    let mut ptr_bytes = Vec::new();
+    let mut ptr_stream = ptr_resp.bytes_stream();
+    use futures_util::StreamExt;
+    while let Some(chunk) = ptr_stream.next().await {
+        let b = chunk.map_err(|e| format!("LFS pointer stream error: {e}"))?;
+        if ptr_bytes.len() + b.len() > MAX_HF_POINTER_BYTES {
+            return Err("Hugging Face LFS pointer exceeded 4 KiB safety limit.".into());
+        }
+        ptr_bytes.extend_from_slice(&b);
+    }
+    let ptr_text = String::from_utf8(ptr_bytes)
+        .map_err(|_| "Hugging Face LFS pointer was not valid UTF-8.".to_string())?;
+    let (expected_sha256, expected_size) = parse_hf_lfs_pointer(&ptr_text)?;
+
+    let whisper_dir = data_dir.join("whisper");
+    std::fs::create_dir_all(&whisper_dir)
+        .map_err(|e| format!("Failed creating whisper dir: {e}"))?;
+    let part_path = whisper_dir.join(format!("{filename}.part"));
+    let final_path = whisper_dir.join(filename);
+    let _ = std::fs::remove_file(&part_path);
+
+    let bin_resp = match get_allowlisted_no_redirect(&client, &resolve_url, allow_loopback_test).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(e);
+        }
+    };
+
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let mut file = match std::fs::File::create(&part_path) {
+        Ok(f) => f,
+        Err(e) => return Err(format!("Failed creating part file: {e}")),
+    };
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut bin_stream = bin_resp.bytes_stream();
+    while let Some(chunk) = bin_stream.next().await {
+        let b = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(format!("Model stream read failed: {e}"));
+            }
+        };
+        total_bytes = total_bytes.saturating_add(b.len() as u64);
+        if total_bytes > expected_size || total_bytes > MAX_WHISPER_MODEL_BYTES {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err("Downloaded Whisper model exceeded declared LFS size.".into());
+        }
+        hasher.update(&b);
+        if let Err(e) = file.write_all(&b) {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            return Err(format!("Failed writing model part: {e}"));
+        }
+    }
+    if let Err(e) = file.flush() {
+        drop(file);
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("Failed flushing model part: {e}"));
+    }
+    drop(file);
+
+    if total_bytes != expected_size {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!(
+            "Downloaded model size mismatch (got {total_bytes} bytes, expected {expected_size})."
+        ));
+    }
+    let computed_sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    if !crate::updater::constant_time_hex_eq(&computed_sha256, &expected_sha256) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded Whisper model SHA-256 verification failed; partial artifact deleted.".into());
+    }
+
+    if final_path.exists() {
+        let _ = std::fs::remove_file(&final_path);
+    }
+    if let Err(e) = std::fs::rename(&part_path, &final_path) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!("Failed promoting verified Whisper model: {e}"));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "model": model_id,
+        "filename": filename,
+        "model_path": final_path.to_string_lossy().to_string(),
+        "size_bytes": total_bytes,
+        "sha256": computed_sha256,
+        "verified": true,
+    }))
+}

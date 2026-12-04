@@ -435,7 +435,7 @@
       margin: 0;
     }
 
-    /* Interactive 4-Tab HUD Tour */
+    /* Interactive 8-Tab HUD Tour */
     .hud-deck {
       background: var(--bg-panel);
       border: 1px solid var(--border);
@@ -447,18 +447,18 @@
     .hud-tabs {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      border-bottom: 1px solid var(--border);
       background: rgba(4, 13, 19, 0.9);
     }
 
     .hud-tab {
-      padding: 14px 16px;
+      padding: 13px 15px;
       background: transparent;
       border: 0;
       border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
       color: var(--text-dim);
       font-family: var(--font-mono);
-      font-size: 0.76rem;
+      font-size: 0.74rem;
       letter-spacing: 0.05em;
       text-transform: uppercase;
       text-align: left;
@@ -466,7 +466,7 @@
       transition: background 0.18s ease, color 0.18s ease;
     }
 
-    .hud-tab:last-child {
+    .hud-tab:nth-child(4n) {
       border-right: 0;
     }
 
@@ -905,7 +905,7 @@
         <img src="./assets/favicon.svg" alt="AETHER icon" class="brand-mark" />
         <div class="brand-text">
           <span class="brand-name">AETHER</span>
-          <span class="brand-sub">v0.9.5 // Native Rust C2</span>
+          <span class="brand-sub">v0.10.0 dev // Native Rust C2</span>
         </div>
       </a>
 
@@ -993,7 +993,7 @@
         <div class="section-head">
           <div class="section-kicker">01 // Unretouched 1280×800 Desktop Captures</div>
           <h2>Built for Your Second Monitor. Zero Clutter.</h2>
-          <p class="section-sub">Switch between the four real runtime screens running inside AETHER v0.9.5's native Rust WebView2 shell.</p>
+          <p class="section-sub">Switch between eight live runtime screens running inside AETHER v0.10.0's native Rust WebView2 shell — from 3D Squad Holodecks and Hardpoint Upgrades to CIG Proto Extraction and UDP P2P.</p>
         </div>
 
         <div class="hud-deck">
@@ -1006,13 +1006,29 @@
               02 // Loadouts
               <span>3D Shipyard &amp; List</span>
             </button>
+            <button type="button" class="hud-tab" role="tab" aria-selected="false" data-hud="hardpoints">
+              03 // Upgrades
+              <span>Hardpoint Inspector</span>
+            </button>
             <button type="button" class="hud-tab" role="tab" aria-selected="false" data-hud="orb">
-              03 // Voice Core
+              04 // Voice Core
               <span>Atomic Neural Orb</span>
             </button>
             <button type="button" class="hud-tab" role="tab" aria-selected="false" data-hud="tactical">
-              04 // Bridge Ops
+              05 // Bridge Ops
               <span>Fixer, KOS &amp; Splits</span>
+            </button>
+            <button type="button" class="hud-tab" role="tab" aria-selected="false" data-hud="cig_api">
+              06 // API Drift
+              <span>CIG API Monitor</span>
+            </button>
+            <button type="button" class="hud-tab" role="tab" aria-selected="false" data-hud="cig_proto">
+              07 // gRPC Schema
+              <span>Extracted CIG .proto</span>
+            </button>
+            <button type="button" class="hud-tab" role="tab" aria-selected="false" data-hud="systems">
+              08 // Native Systems
+              <span>P2P UDP &amp; WASAPI Mic</span>
             </button>
           </div>
 
@@ -1432,6 +1448,18 @@
             "Automatically speaks when telemetry detects orbit near a queued shop"
           ]
         },
+        hardpoints: {
+          img: "./assets/aether-shipyard-hardpoints.png",
+          alt: "Cutlass Black Quantum Drive hardpoint upgrade inspector comparing XL-1, Hemera, and Khaos",
+          module: "MODULE // ShipBay3D.tsx (Glassy Hardpoint Dropdown)",
+          title: "Live 3D Hardpoint Upgrade Inspector & Stat Deltas",
+          desc: "Click any 3D hardpoint node directly on your ship hull to preview exact stat deltas, toggle owned equipment, stage planned swaps, or queue components by planetary vendor.",
+          bullets: [
+            "In-viewport component swap preview with real-time Burst DPS & QT speed diffs",
+            "Separates MY FIT owned inventory from station store purchases",
+            "Graceful WebGL context recovery + 2D Blueprint fallback mode"
+          ]
+        },
         orb: {
           img: "./assets/aether-core-orb.png",
           alt: "AETHER dissolved 3D neural core orb",
@@ -1441,7 +1469,7 @@
           bullets: [
             "Streaming token -> sentence TTS playback for ultra-low voice latency",
             "Works out of the box with zero API keys in built-in Offline Demo Co-Pilot mode",
-            "Supports Player2 local AI, OpenRouter frontier models & Spotify PKCE OAuth"
+            "Supports Player2, OpenRouter, local whisper.cpp STT & Spotify PKCE OAuth"
           ]
         },
         tactical: {
@@ -1454,6 +1482,42 @@
             "5 Fixer contract templates advancing via live Game.log location updates",
             "Mo.Trader 0.5% tax + captain principal reimbursement payout calculator",
             "5 foreground-gated voice cockpit macros tied to actionmaps.xml"
+          ]
+        },
+        cig_api: {
+          img: "./assets/aether-cig-api-monitor.png",
+          alt: "CIG and Star Citizen API Monitor tracking embedded StarCitizen.exe gRPC protos, Game.log build, Wiki v2, and UEX 2.0",
+          module: "MODULE // telemetry/api_watcher.rs + ApiUpdatesModal.tsx",
+          title: "Passive CIG API Drift Watcher & Structural Diff Alerts",
+          desc: "Watches StarCitizen.exe embedded descriptors, Game.log build headers, SC Wiki v2, and UEX 2.0 schemas—surfacing BREAKING, MINOR, and INFO changes and syncing Auto-RAG api_canon.",
+          bullets: [
+            "0.16s passive buffered scan on local StarCitizen.exe with zero process hooks",
+            "Tracks BREAKING vs MINOR protobuf/schema shifts across patch drops",
+            "Paired with constant-time SHA-256 verified GitHub Release update staging"
+          ]
+        },
+        cig_proto: {
+          img: "./assets/aether-cig-proto-extractor.png",
+          alt: "Extracted CIG proto3 definition viewer decoded from StarCitizen.exe",
+          module: "MODULE // telemetry/grpc_stream.rs + sc.game.telemetry.v1",
+          title: "Embedded CIG proto3 Extractor & h2c Telemetry Decoder",
+          desc: "Extracts 132 sc/*.proto descriptors directly from your installed build and drives an EAC-safe loopback HTTP/2 gRPC TelemetryStream client when 127.0.0.1:2942 goes live.",
+          bullets: [
+            "Reconstructs GameTelemetryService.TelemetryStream, VehicleFrame & ActorFrame",
+            "Clean pure-Rust HTTP/2 cleartext (h2c) client strictly gated to loopback",
+            "Instant fallback to 17 Hz local simulator & Game.log whenever offline"
+          ]
+        },
+        systems: {
+          img: "./assets/aether-systems-deck.png",
+          alt: "Native Systems deck showing safety-gated triggers, AES-256-GCM Squad Lobby, Direct UDP P2P Mesh, and WASAPI Mic",
+          module: "MODULE // network/p2p_mesh.rs + voice/audio_engine.rs",
+          title: "Direct UDP P2P Encrypted Mesh, WASAPI & Safety Triggers",
+          desc: "Link wingmen peer-to-peer over AES-256-GCM UDP with RFC 5389 STUN discovery, probe native Windows WASAPI microphone capture/auto-ducking, or test 22 cockpit controls.",
+          bullets: [
+            "AETHER-P2P direct UDP mesh reuses HKDF-SHA256 keys & replay-nonce guards",
+            "WASAPI per-process auto-ducking lowers game/music volume while AETHER speaks",
+            "DXGI Desktop Duplication + offline WinRT OCR + pluggable local whisper.cpp"
           ]
         }
       };
