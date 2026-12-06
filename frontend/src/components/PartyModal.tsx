@@ -5,8 +5,10 @@ import {
   ChevronUp,
   Compass,
   Copy,
+  Crosshair,
   Navigation,
   RefreshCw,
+  Rocket,
   Shield,
   Trash2,
   UserPlus,
@@ -30,6 +32,7 @@ interface PartyModalProps {
   onRefresh: () => Promise<void>;
   onSaveConfig: (patch: Record<string, any>) => Promise<void>;
   onLocateAlly: (ally: AllyShipState) => void;
+  onInspectAllyShip?: (ally: AllyShipState) => void;
   onPlotRouteToAlly: (ally: AllyShipState) => void;
   onRespondInvite: (inviteId: string, accept: boolean) => Promise<void>;
 }
@@ -44,12 +47,14 @@ export const PartyModal: React.FC<PartyModalProps> = ({
   onRefresh,
   onSaveConfig,
   onLocateAlly,
+  onInspectAllyShip,
   onPlotRouteToAlly,
   onRespondInvite,
 }) => {
   const [joinInput, setJoinInput] = useState("");
   const [friendCodeInput, setFriendCodeInput] = useState("");
   const [friendNickInput, setFriendNickInput] = useState("");
+  const [peerSearch, setPeerSearch] = useState("");
   const [callsignDraft, setCallsignDraft] = useState(config?.pilot_callsign || "CMDR-01");
   const [customRelayDraft, setCustomRelayDraft] = useState(status?.custom_relay_url || "");
   const [relayModeDraft, setRelayModeDraft] = useState(
@@ -95,28 +100,48 @@ export const PartyModal: React.FC<PartyModalProps> = ({
           callsign: p.callsign,
           pilot_name: p.pilot_name || p.callsign,
           ship_name: p.ship_name,
-          ship_class: "Co-Pilot",
-          squad: "Party Wing",
-          role: "PILOT",
+          ship_class: p.ship_class || "Co-Pilot",
+          squad: p.squad || "Party Wing",
+          role: p.role || "PILOT",
           planet: p.planet || "Crusader",
           zone: p.zone || "Stanton",
           orbit_angle_rad: 0.4,
           orbit_radius: 1.9,
           shields_pct: p.shields_pct ?? 100,
+          shield_front_pct: p.shield_front_pct ?? p.shields_pct ?? 100,
+          shield_back_pct: p.shield_back_pct ?? p.shields_pct ?? 100,
+          shield_left_pct: p.shield_left_pct ?? p.shields_pct ?? 100,
+          shield_right_pct: p.shield_right_pct ?? p.shields_pct ?? 100,
           hull_pct: p.hull_pct ?? 100,
           fuel_pct: p.fuel_pct ?? 100,
+          quantum_fuel_pct: p.quantum_fuel_pct ?? 100,
           ammo_pct: p.ammo_pct ?? 100,
           health_pct: p.health_pct ?? 100,
-          oxygen_pct: 100,
+          oxygen_pct: p.oxygen_pct ?? 100,
+          missiles_remaining: p.missiles_remaining ?? 0,
+          missiles_max: p.missiles_max ?? 0,
+          weapons_summary: p.weapons_summary || "",
+          missiles_summary: p.missiles_summary || "",
+          shields_summary: p.shields_summary || "",
+          power_summary: p.power_summary || "",
+          telemetry_authority: p.telemetry_authority || "encrypted_lobby",
           status: p.status || "PATROL",
-          under_fire: p.status === "DISTRESS",
-          incoming_missile: false,
-          incapacitated: false,
+          under_fire: Boolean(p.under_fire || p.status === "DISTRESS" || p.status === "UNDER FIRE"),
+          incoming_missile: Boolean(p.incoming_missile),
+          incapacitated: Boolean(p.incapacitated),
           last_seen: p.last_seen ?? Date.now() / 1000,
           relay_source: "mqtt_ws",
           shard_id: p.shard_id || "",
         }))
     : [];
+
+  const filteredPeers = peerSearch.trim()
+    ? partyPeers.filter((a) =>
+        `${a.callsign} ${a.pilot_name} ${a.ship_name} ${a.planet} ${a.zone} ${a.squad}`
+          .toLowerCase()
+          .includes(peerSearch.trim().toLowerCase())
+      )
+    : partyPeers;
 
   const copyText = (key: string, text: string, label: string) => {
     if (!text) return;
@@ -182,6 +207,34 @@ export const PartyModal: React.FC<PartyModalProps> = ({
     try {
       await fetch("/api/party/leave", { method: "POST" });
       setNotice("Left party and wiped session keys.");
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSimulateParty = async (preset: "duo" | "trio" | "org_24" | "clear") => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/party/simulate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preset }),
+      });
+      const d = await res.json();
+      if (res.ok && d.ok) {
+        if (preset === "clear") {
+          setNotice("Stopped loopback party simulation.");
+        } else {
+          const cnt = d.lobby?.peer_count || (preset === "org_24" ? 24 : 2);
+          setNotice(
+            `Simulated ${cnt}-pilot encrypted party active — ask Aether about your buddy's health, guns, missiles, or say "Show me my buddy's ship".`
+          );
+        }
+      } else {
+        setNotice(d.error || "Could not toggle simulated party.");
+      }
       await onRefresh();
     } finally {
       setBusy(false);
@@ -479,76 +532,121 @@ export const PartyModal: React.FC<PartyModalProps> = ({
                     Waiting for friends to join or accept your invite...
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {partyPeers.map((ally) => {
-                      const sameShard = Boolean(ally.shard_id && localShard && ally.shard_id === localShard);
-                      const diffShard = Boolean(ally.shard_id && localShard && ally.shard_id !== localShard);
-                      return (
-                        <div
-                          key={ally.callsign}
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            gap: 8,
-                            padding: "8px 10px",
-                            borderRadius: 8,
-                            background: "rgba(4, 24, 28, 0.56)",
-                            border: "1px solid rgba(94, 234, 212, 0.22)",
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <div>
-                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                              <strong style={{ color: "#5eead4", fontSize: 12.5 }}>{ally.callsign}</strong>
-                              <span style={{ fontSize: 11, color: "#ecfeff" }}>{ally.ship_name}</span>
-                              {sameShard && (
-                                <span style={{ fontSize: 9, fontWeight: 700, color: "#6ee7b7" }}>
-                                  ● SAME SHARD
+                  <>
+                    {partyPeers.length > 4 && (
+                      <input
+                        className="text-input"
+                        value={peerSearch}
+                        onChange={(e) => setPeerSearch(e.target.value)}
+                        placeholder={`Filter ${partyPeers.length} wingmen by callsign, ship, planet...`}
+                      />
+                    )}
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                        maxHeight: partyPeers.length > 4 ? 260 : undefined,
+                        overflowY: partyPeers.length > 4 ? "auto" : undefined,
+                      }}
+                    >
+                      {filteredPeers.map((ally) => {
+                        const sameShard = Boolean(ally.shard_id && localShard && ally.shard_id === localShard);
+                        const diffShard = Boolean(ally.shard_id && localShard && ally.shard_id !== localShard);
+                        return (
+                          <div
+                            key={ally.callsign}
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 8,
+                              padding: "8px 10px",
+                              borderRadius: 8,
+                              background: ally.under_fire ? "rgba(42, 12, 16, 0.56)" : "rgba(4, 24, 28, 0.56)",
+                              border: `1px solid ${ally.under_fire ? "rgba(248, 113, 113, 0.42)" : "rgba(94, 234, 212, 0.22)"}`,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div style={{ flex: 1, minWidth: 210 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <strong style={{ color: ally.under_fire ? "#fca5a5" : "#5eead4", fontSize: 12.5 }}>
+                                  {ally.callsign}
+                                </strong>
+                                <span style={{ fontSize: 11, color: "#ecfeff" }}>
+                                  {ally.ship_name}
                                 </span>
-                              )}
-                              {diffShard && (
-                                <span style={{ fontSize: 9, fontWeight: 700, color: "#fbbf24" }}>
-                                  ▲ DIFFERENT SHARD
-                                </span>
+                                {ally.pilot_name && ally.pilot_name !== ally.callsign && (
+                                  <span style={{ fontSize: 10, color: "var(--text-muted)" }}>({ally.pilot_name})</span>
+                                )}
+                                {sameShard && (
+                                  <span style={{ fontSize: 9, fontWeight: 700, color: "#6ee7b7" }}>● SAME SHARD</span>
+                                )}
+                                {diffShard && (
+                                  <span style={{ fontSize: 9, fontWeight: 700, color: "#fbbf24" }}>▲ DIFFERENT SHARD</span>
+                                )}
+                              </div>
+                              <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 2 }}>
+                                <strong style={{ color: "#ecfeff" }}>{ally.zone || ally.planet}</strong> ({ally.planet}) ·{" "}
+                                SHD {Number(ally.shields_pct ?? 100).toFixed(0)}% · HULL{" "}
+                                {Number(ally.hull_pct ?? 100).toFixed(0)}% · HP{" "}
+                                {Number(ally.health_pct ?? 100).toFixed(0)}%
+                              </div>
+                              {(ally.weapons_summary || ally.missiles_summary || (ally.missiles_max ?? 0) > 0) && (
+                                <div style={{ fontSize: 10, color: "#99f6e4", marginTop: 2 }}>
+                                  {ally.weapons_summary ? `Guns: ${ally.weapons_summary}` : ""}
+                                  {ally.weapons_summary && (ally.missiles_summary || (ally.missiles_max ?? 0) > 0) ? " · " : ""}
+                                  {(ally.missiles_max ?? 0) > 0
+                                    ? `Missiles: ${ally.missiles_remaining ?? 0}/${ally.missiles_max}`
+                                    : ally.missiles_summary
+                                      ? `Load: ${ally.missiles_summary}`
+                                      : ""}
+                                </div>
                               )}
                             </div>
-                            <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-                              Location: <strong style={{ color: "#ecfeff" }}>{ally.zone || ally.planet}</strong> ({ally.planet}) ·
-                              SHD {Number(ally.shields_pct ?? 100).toFixed(0)}% · HULL{" "}
-                              {Number(ally.hull_pct ?? 100).toFixed(0)}%
+                            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                              {onInspectAllyShip && (
+                                <button
+                                  className="btn active"
+                                  onClick={() => {
+                                    onInspectAllyShip(ally);
+                                    onClose();
+                                  }}
+                                  title="Open secondary 3D Buddy Ship Tactical View"
+                                >
+                                  <Rocket size={12} /> Inspect Ship
+                                </button>
+                              )}
+                              <button
+                                className="btn"
+                                onClick={() => {
+                                  onLocateAlly(ally);
+                                  onClose();
+                                }}
+                                title="Open 3D StarMap focused on this friend"
+                              >
+                                <Compass size={12} /> Locate
+                              </button>
+                              <button
+                                className="btn"
+                                onClick={() => {
+                                  onPlotRouteToAlly(ally);
+                                  onClose();
+                                }}
+                                title="Set quantum route to friend's location"
+                              >
+                                <Navigation size={12} /> Route
+                              </button>
                             </div>
                           </div>
-                          <div style={{ display: "flex", gap: 6 }}>
-                            <button
-                              className="btn active"
-                              onClick={() => {
-                                onLocateAlly(ally);
-                                onClose();
-                              }}
-                              title="Open 3D StarMap focused on this friend"
-                            >
-                              <Compass size={12} /> Locate on Map
-                            </button>
-                            <button
-                              className="btn"
-                              onClick={() => {
-                                onPlotRouteToAlly(ally);
-                                onClose();
-                              }}
-                              title="Set quantum route to friend's location"
-                            >
-                              <Navigation size={12} /> Route
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  </>
                 )}
 
                 <button className="btn danger" disabled={busy} onClick={() => void handleLeaveParty()}>
-                  Leave Party &amp; Wipe Session Key
+                  {lobby?.simulated ? "Stop Simulation & Leave" : "Leave Party & Wipe Session Key"}
                 </button>
               </div>
             ) : (
@@ -574,6 +672,47 @@ export const PartyModal: React.FC<PartyModalProps> = ({
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Loopback Party Simulation Controls */}
+          <div className="card">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6 }}>
+              <div className="card-title" style={{ marginBottom: 0 }}>
+                Simulate Party Connection (Live Encrypted Loopback)
+              </div>
+              {lobby?.simulated && (
+                <span style={{ fontSize: 9.5, fontWeight: 700, color: "#5eead4" }}>SIMULATION ACTIVE</span>
+              )}
+            </div>
+            <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginBottom: 8, lineHeight: 1.4 }}>
+              Generates real AES-256-GCM party packets so you can test buddy queries (location, health, guns, missiles),
+              &ldquo;Show me my buddy&apos;s ship&rdquo;, and 20–30 pilot fleet scaling immediately.
+            </div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button
+                className="btn active"
+                disabled={busy}
+                onClick={() => void handleSimulateParty("duo")}
+              >
+                <Crosshair size={12} /> Simulate 2-Buddy Squad
+              </button>
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => void handleSimulateParty("org_24")}
+              >
+                <Users size={12} /> Simulate 24-Pilot Org Wing
+              </button>
+              {lobby?.simulated && (
+                <button
+                  className="btn danger"
+                  disabled={busy}
+                  onClick={() => void handleSimulateParty("clear")}
+                >
+                  Stop Simulation
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Friends List & One-Click In-App Invites */}

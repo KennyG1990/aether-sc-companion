@@ -17,6 +17,7 @@ export interface HologramCommand {
     | "close"
     | "focus_self"
     | "focus_ally"
+    | "inspect_ally_ship"
     | "focus_planet"
     | "focus_location"
     | "switch_system"
@@ -29,7 +30,7 @@ export interface HologramCommand {
   target?: string;
   system?: string;
   steps?: number;
-  view_mode?: "fleet" | "ship";
+  view_mode?: "fleet" | "ship" | "ally_ship";
   route?: HoloRouteDescriptor;
   location_info?: HoloLocationDossier;
 }
@@ -46,6 +47,7 @@ interface HoloDeck3DProps {
   onOpenParty?: () => void;
   onRequestRouteToAlly?: (ally: AllyShipState) => void;
   onOpenPower?: () => void;
+  onInspectAllyInShipyard?: (shipName: string) => void;
 }
 
 interface MoonDef {
@@ -482,14 +484,17 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   onOpenParty,
   onRequestRouteToAlly,
   onOpenPower,
+  onInspectAllyInShipyard,
 }) => {
-  const [viewMode, setViewMode] = useState<"fleet" | "ship">("fleet");
+  const [viewMode, setViewMode] = useState<"fleet" | "ship" | "ally_ship">("fleet");
   const [activeSystem, setActiveSystem] = useState<StarSystemKey>(() => inferSystemForPlanet(ship.planet) || "Stanton");
   const [activeRoute, setActiveRoute] = useState<HoloRouteDescriptor | null>(null);
   const [activeLocation, setActiveLocation] = useState<HoloLocationDossier | null>(null);
   const [focusLabel, setFocusLabel] = useState<string>("STANTON SYSTEM OVERVIEW");
   const [zoomBand, setZoomBand] = useState<string>("SYSTEM");
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
+  const [rosterOpen, setRosterOpen] = useState<boolean>(false);
+  const [rosterSearch, setRosterSearch] = useState<string>("");
 
   const mountRef = useRef<HTMLDivElement | null>(null);
   const hudRef = useRef<HTMLDivElement | null>(null);
@@ -521,10 +526,46 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     const steps = Math.max(1, Math.min(4, holoCommand.steps || 1));
 
     if (holoCommand.action === "set_view_mode") {
-      setViewMode(holoCommand.view_mode === "ship" ? "ship" : "fleet");
+      const vm =
+        holoCommand.view_mode === "ship"
+          ? "ship"
+          : holoCommand.view_mode === "ally_ship"
+            ? "ally_ship"
+            : "fleet";
+      setViewMode(vm);
+      setRosterOpen(false);
       setFocusLabel(
-        holoCommand.view_mode === "ship" ? "OWN SHIP TACTICAL WIREFRAME" : `${dataRef.current.activeSystem.toUpperCase()} SYSTEM OVERVIEW`
+        vm === "ship"
+          ? "OWN SHIP TACTICAL WIREFRAME"
+          : vm === "ally_ship"
+            ? `WINGMAN HULL · ${(dataRef.current.selectedAlly?.callsign || "BUDDY").toUpperCase()}`
+            : `${dataRef.current.activeSystem.toUpperCase()} SYSTEM OVERVIEW`
       );
+      return;
+    }
+
+    if (holoCommand.action === "inspect_ally_ship") {
+      const rawT = (holoCommand.target || "").toLowerCase();
+      const all = dataRef.current.fleet;
+      const found =
+        all.find(
+          (a) =>
+            rawT &&
+            !["buddy", "friend", "wingman", "ship"].includes(rawT) &&
+            `${a.callsign} ${a.pilot_name} ${a.ship_name} ${a.squad}`.toLowerCase().includes(rawT)
+        ) ||
+        all.find((a) => a.under_fire || a.incapacitated || a.status === "DISTRESS") ||
+        all[0];
+      if (found) {
+        onSelectAlly(found);
+        setViewMode("ally_ship");
+        setRosterOpen(false);
+        setFocusLabel(`WINGMAN HULL · ${found.callsign.toUpperCase()} (${found.ship_name.toUpperCase()})`);
+      } else {
+        setViewMode("ally_ship");
+        setRosterOpen(false);
+        setFocusLabel("WINGMAN HULL // NO BUDDY SYNCED");
+      }
       return;
     }
 
@@ -1297,6 +1338,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         ship: s,
         fleet: f,
         viewMode: mode,
+        selectedAlly: curSelAlly,
         shipName: sName,
         activeSystem: curSys,
         activeRoute: rt,
@@ -1305,7 +1347,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       const ctrl = camCtrlRef.current;
 
       fleetGroup.visible = mode === "fleet";
-      shipGroup.visible = mode === "ship";
+      shipGroup.visible = mode === "ship" || mode === "ally_ship";
 
       planetShaders.forEach((u) => {
         u.uTime.value = t;
@@ -1409,6 +1451,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         }
 
         const allyWorldPos: Record<string, THREE.Vector3> = {};
+        const planetAllyCounter = new Map<string, number>();
         f.forEach((ally) => {
           let entry = allyNodes.get(ally.callsign);
           if (!entry) {
@@ -1445,11 +1488,14 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           if (!entry.group.visible) return;
 
           const anchor = resolveBodyAnchor(ally.planet, ally.zone, planetPositions, moonPositions);
-          const rDist = anchor.isMoon
-            ? 0.48
-            : Math.min(2.65, Math.max(1.3, ally.orbit_radius * 0.88));
-          const ax = anchor.pos.x + Math.cos(ally.orbit_angle_rad) * rDist;
-          const az = anchor.pos.z + Math.sin(ally.orbit_angle_rad) * rDist;
+          const localSlot = planetAllyCounter.get(ally.planet) ?? 0;
+          planetAllyCounter.set(ally.planet, localSlot + 1);
+          const formationScale = f.length > 3 ? (localSlot % 3) * 0.24 : 0;
+          const formationAngleOffset = f.length > 3 ? Math.floor(localSlot / 3) * 0.42 : 0;
+          const rDist =
+            (anchor.isMoon ? 0.48 : Math.min(2.65, Math.max(1.3, ally.orbit_radius * 0.88))) + formationScale;
+          const ax = anchor.pos.x + Math.cos(ally.orbit_angle_rad + formationAngleOffset) * rDist;
+          const az = anchor.pos.z + Math.sin(ally.orbit_angle_rad + formationAngleOffset) * rDist;
           entry.group.position.set(ax, 0.22, az);
           entry.core.rotation.y += 0.02;
           entry.outerRing.rotation.y -= 0.01;
@@ -1577,16 +1623,31 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             pushLabel("corpse-mk", corpseGroup.position, "CORPSE BEACON", "corpse", deathMk.zone, 0.48);
           }
 
+          const crowdedFleet = f.length > 4 && ctrl.currentDist >= 8.5;
+          let projectedAllyTags = 0;
           f.forEach((ally) => {
             const ap = allyWorldPos[ally.callsign];
             if (ap) {
-              const isAlert = ally.under_fire || ally.status === "DISTRESS";
+              const isAlert = ally.incapacitated || ally.under_fire || ally.status === "DISTRESS";
+              const isFocused = curSelAlly?.callsign === ally.callsign;
+              const isClose = ap.distanceTo(ctrl.currentTarget) < 5.5;
+              if (crowdedFleet && !isAlert && !isFocused && !isClose) {
+                return;
+              }
+              if (f.length > 6 && projectedAllyTags >= 10 && !isAlert && !isFocused) {
+                return;
+              }
+              projectedAllyTags += 1;
               pushLabel(
                 `ally-${ally.callsign}`,
                 ap,
                 ally.callsign.toUpperCase(),
                 isAlert ? "alert" : "ally",
-                ally.ship_name ? `${ally.ship_name} · ${ally.zone || ally.planet}` : (ally.zone || ally.planet),
+                f.length > 6 && !isFocused && !isAlert
+                  ? ally.planet
+                  : ally.ship_name
+                    ? `${ally.ship_name} · ${ally.zone || ally.planet}`
+                    : (ally.zone || ally.planet),
                 0.56
               );
             }
@@ -1618,19 +1679,33 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         camera.lookAt(0, 0, 0);
         if (frameCount % 6 === 0) setLabels([]);
 
-        hullGroup.rotation.x = THREE.MathUtils.degToRad(s.pitch_deg);
-        hullGroup.rotation.z = THREE.MathUtils.degToRad(-s.roll_deg);
-        hullGroup.rotation.y = THREE.MathUtils.degToRad(s.yaw_deg * 0.25);
-
         const updateArc = (arc: THREE.Mesh, pct: number) => {
           const mat = arc.material as THREE.MeshBasicMaterial;
           mat.color.setHex(shieldColor(pct));
           mat.opacity = Math.max(0.12, (pct / 100) * 0.85);
         };
-        updateArc(shieldFront, s.shields.front);
-        updateArc(shieldBack, s.shields.back);
-        updateArc(shieldLeft, s.shields.left);
-        updateArc(shieldRight, s.shields.right);
+
+        if (mode === "ally_ship" && curSelAlly) {
+          hullGroup.rotation.x = Math.sin(t * 0.55) * 0.08;
+          hullGroup.rotation.z = Math.cos(t * 0.42) * 0.1;
+          hullGroup.rotation.y = t * 0.16;
+          hullMat.color.setHex(
+            curSelAlly.incapacitated || curSelAlly.under_fire ? 0xf87171 : 0x6ee7b7
+          );
+          updateArc(shieldFront, curSelAlly.shield_front_pct ?? curSelAlly.shields_pct);
+          updateArc(shieldBack, curSelAlly.shield_back_pct ?? curSelAlly.shields_pct);
+          updateArc(shieldLeft, curSelAlly.shield_left_pct ?? curSelAlly.shields_pct);
+          updateArc(shieldRight, curSelAlly.shield_right_pct ?? curSelAlly.shields_pct);
+        } else {
+          hullGroup.rotation.x = THREE.MathUtils.degToRad(s.pitch_deg);
+          hullGroup.rotation.z = THREE.MathUtils.degToRad(-s.roll_deg);
+          hullGroup.rotation.y = THREE.MathUtils.degToRad(s.yaw_deg * 0.25);
+          hullMat.color.setHex(0x5eead4);
+          updateArc(shieldFront, s.shields.front);
+          updateArc(shieldBack, s.shields.back);
+          updateArc(shieldLeft, s.shields.left);
+          updateArc(shieldRight, s.shields.right);
+        }
       }
 
       if (!contextLost) {
@@ -1666,6 +1741,19 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     Boolean(selectedAlly?.shard_id && localShard) && selectedAlly?.shard_id === localShard;
   const diffShard =
     Boolean(selectedAlly?.shard_id && localShard) && selectedAlly?.shard_id !== localShard;
+  const alertAllyCount = fleet.filter((a) => a.under_fire || a.incapacitated || a.status === "DISTRESS").length;
+  const sortedFleet = [...fleet].sort((a, b) => {
+    const aAl = a.under_fire || a.incapacitated || a.status === "DISTRESS" ? 1 : 0;
+    const bAl = b.under_fire || b.incapacitated || b.status === "DISTRESS" ? 1 : 0;
+    return bAl - aAl;
+  });
+  const rosterMatches = rosterSearch.trim()
+    ? sortedFleet.filter((a) =>
+        `${a.callsign} ${a.pilot_name} ${a.ship_name} ${a.planet} ${a.zone} ${a.squad}`
+          .toLowerCase()
+          .includes(rosterSearch.trim().toLowerCase())
+      )
+    : sortedFleet;
 
   return (
     <div className="holo-fullscreen">
@@ -1687,80 +1775,230 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         </div>
       )}
 
-      {/* Multi-System Selector (Stanton | Pyro | Nyx) + Own Grid + Ally Quick-Focus */}
+      {/* Multi-System Selector + Adaptive 2..3 vs 20..30 Wingman Scaling + Secondary Buddy Hull View */}
       <div className="holo-top-controls">
-        {(["Stanton", "Pyro", "Nyx"] as StarSystemKey[]).map((sysKey) => (
-          <button
-            key={sysKey}
-            className={`btn ${viewMode === "fleet" && activeSystem === sysKey ? "active" : ""} ${
-              viewMode === "fleet" && sysKey === "Pyro" && activeSystem === "Pyro" ? "amber" : ""
-            }`}
-            onClick={() => switchSystemManual(sysKey)}
-          >
-            {sysKey}
-          </button>
-        ))}
-
-        <button className="btn" onClick={quickFocusSelf} title="Zoom to Your Live Ship Grid">
-          <Crosshair size={12} /> My Grid
-        </button>
-        <button className={`btn ${viewMode === "ship" ? "active" : ""}`} onClick={() => setViewMode("ship")}>
-          Own Ship
-        </button>
-        {onOpenParty && (
-          <button className="btn active" onClick={onOpenParty} title="Open Party & Friend Codes">
-            <Users size={12} /> Party{fleet.length > 0 ? ` (${fleet.length})` : ""}
-          </button>
-        )}
-        {lastDeath && (
-          <button
-            className="btn danger"
-            onClick={() => {
-              const dSys = inferSystemForPlanet(lastDeath.planet) || "Stanton";
-              setViewMode("fleet");
-              setActiveSystem(dSys);
-              camCtrlRef.current.focusMode = "corpse";
-              camCtrlRef.current.focusKey = lastDeath.planet;
-              camCtrlRef.current.desiredDist = 5.2;
-              setFocusLabel(`CORPSE BEACON · ${lastDeath.zone.toUpperCase()}`);
-            }}
-            title={`Jump camera to corpse marker at ${lastDeath.zone}`}
-          >
-            <Skull size={12} /> Corpse
-          </button>
-        )}
-        {viewMode === "fleet" &&
-          fleet.map((ally) => {
-            const isAlert = ally.under_fire || ally.status === "DISTRESS";
-            const isSelected = selectedAlly?.callsign === ally.callsign;
-            return (
+        {viewMode === "ally_ship" ? (
+          <>
+            <button
+              className="btn active"
+              onClick={() => {
+                setViewMode("fleet");
+                setFocusLabel(`${activeSystem.toUpperCase()} SYSTEM OVERVIEW`);
+              }}
+            >
+              ← Back to StarMap
+            </button>
+            <button
+              className="btn"
+              onClick={() => {
+                setViewMode("ship");
+                setFocusLabel("OWN SHIP TACTICAL WIREFRAME");
+              }}
+            >
+              Own Ship
+            </button>
+            {fleet.length <= 4 ? (
+              fleet.map((ally) => {
+                const isAlert = ally.under_fire || ally.incapacitated || ally.status === "DISTRESS";
+                const isSelected = selectedAlly?.callsign === ally.callsign;
+                return (
+                  <button
+                    key={ally.callsign}
+                    className={`btn ${isSelected ? "active" : ""} ${isAlert ? "danger" : ""}`}
+                    onClick={() => {
+                      onSelectAlly(ally);
+                      setFocusLabel(`WINGMAN HULL · ${ally.callsign.toUpperCase()} (${ally.ship_name.toUpperCase()})`);
+                    }}
+                  >
+                    <span>{ally.callsign}</span>
+                  </button>
+                );
+              })
+            ) : (
               <button
-                key={ally.callsign}
-                className={`btn ${isSelected ? "active" : ""} ${isAlert ? "danger" : ""}`}
-                onClick={() => quickFocusAlly(ally)}
-                title={`Snap hologram to ${ally.callsign} (${ally.ship_name})`}
+                className={`btn ${rosterOpen ? "active" : ""} ${alertAllyCount > 0 ? "danger" : ""}`}
+                onClick={() => setRosterOpen((o) => !o)}
               >
-                <span>{ally.callsign}</span>
-                <span style={{ opacity: 0.65, fontSize: 9.5 }}>{ally.planet}</span>
+                <Users size={12} /> Switch Buddy ({fleet.length})
               </button>
-            );
-          })}
+            )}
+            {onOpenParty && (
+              <button className="btn" onClick={onOpenParty} title="Open Party & Friend Codes">
+                Party ({fleet.length})
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            {(["Stanton", "Pyro", "Nyx"] as StarSystemKey[]).map((sysKey) => (
+              <button
+                key={sysKey}
+                className={`btn ${viewMode === "fleet" && activeSystem === sysKey ? "active" : ""} ${
+                  viewMode === "fleet" && sysKey === "Pyro" && activeSystem === "Pyro" ? "amber" : ""
+                }`}
+                onClick={() => switchSystemManual(sysKey)}
+              >
+                {sysKey}
+              </button>
+            ))}
+
+            <button className="btn" onClick={quickFocusSelf} title="Zoom to Your Live Ship Grid">
+              <Crosshair size={12} /> My Grid
+            </button>
+            <button className={`btn ${viewMode === "ship" ? "active" : ""}`} onClick={() => setViewMode("ship")}>
+              Own Ship
+            </button>
+            {onOpenParty && (
+              <button className="btn active" onClick={onOpenParty} title="Open Party & Friend Codes">
+                <Users size={12} /> Party{fleet.length > 0 ? ` (${fleet.length})` : ""}
+              </button>
+            )}
+            {lastDeath && (
+              <button
+                className="btn danger"
+                onClick={() => {
+                  const dSys = inferSystemForPlanet(lastDeath.planet) || "Stanton";
+                  setViewMode("fleet");
+                  setActiveSystem(dSys);
+                  camCtrlRef.current.focusMode = "corpse";
+                  camCtrlRef.current.focusKey = lastDeath.planet;
+                  camCtrlRef.current.desiredDist = 5.2;
+                  setFocusLabel(`CORPSE BEACON · ${lastDeath.zone.toUpperCase()}`);
+                }}
+                title={`Jump camera to corpse marker at ${lastDeath.zone}`}
+              >
+                <Skull size={12} /> Corpse
+              </button>
+            )}
+            {viewMode === "fleet" &&
+              fleet.length <= 3 &&
+              fleet.map((ally) => {
+                const isAlert = ally.under_fire || ally.incapacitated || ally.status === "DISTRESS";
+                const isSelected = selectedAlly?.callsign === ally.callsign;
+                return (
+                  <button
+                    key={ally.callsign}
+                    className={`btn ${isSelected ? "active" : ""} ${isAlert ? "danger" : ""}`}
+                    onClick={() => quickFocusAlly(ally)}
+                    title={`Snap hologram to ${ally.callsign} (${ally.ship_name})`}
+                  >
+                    <span>{ally.callsign}</span>
+                    <span style={{ opacity: 0.65, fontSize: 9.5 }}>{ally.planet}</span>
+                  </button>
+                );
+              })}
+            {viewMode === "fleet" && fleet.length > 3 && (
+              <button
+                className={`btn ${rosterOpen ? "active" : ""} ${alertAllyCount > 0 ? "danger" : ""}`}
+                onClick={() => setRosterOpen((o) => !o)}
+                title="Browse & filter large 20-30 pilot fleet roster"
+              >
+                <Users size={12} /> Wingmen ({fleet.length})
+                {alertAllyCount > 0 ? ` · ${alertAllyCount} ALERT` : ""}
+              </button>
+            )}
+          </>
+        )}
       </div>
+
+      {/* Collapsible Searchable Fleet Roster Popover for 4-36 Pilot Scaling */}
+      {rosterOpen && fleet.length > 0 && (
+        <div className="holo-roster-popover hud-glass-card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+            <span style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.14em", color: "var(--teal-bright)" }}>
+              WING ROSTER · {fleet.length} SYNCED
+            </span>
+            <button className="btn icon-only" onClick={() => setRosterOpen(false)} title="Close Roster">
+              <X size={11} />
+            </button>
+          </div>
+          <input
+            className="text-input"
+            style={{ marginBottom: 8, padding: "5px 9px", fontSize: 11 }}
+            value={rosterSearch}
+            onChange={(e) => setRosterSearch(e.target.value)}
+            placeholder="Filter callsign, ship, planet..."
+          />
+          <div className="holo-roster-scroll">
+            {rosterMatches.map((ally) => {
+              const isAlert = ally.under_fire || ally.incapacitated || ally.status === "DISTRESS";
+              const isSelected = selectedAlly?.callsign === ally.callsign;
+              return (
+                <div
+                  key={ally.callsign}
+                  style={{
+                    padding: "6px 8px",
+                    borderRadius: 10,
+                    background: isAlert
+                      ? "rgba(54, 12, 16, 0.58)"
+                      : isSelected
+                        ? "rgba(13, 148, 136, 0.22)"
+                        : "rgba(4, 18, 24, 0.45)",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 11, fontWeight: 700, color: isAlert ? "#fca5a5" : "#5eead4", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {ally.callsign} <span style={{ color: "#ecfeff", fontWeight: 500 }}>· {ally.ship_name}</span>
+                    </div>
+                    <div style={{ fontSize: 9.5, color: "var(--text-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {ally.zone} ({ally.planet}) · SHD {Number(ally.shields_pct ?? 100).toFixed(0)}% · HULL {Number(ally.hull_pct ?? 100).toFixed(0)}%
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                    <button
+                      className="btn"
+                      style={{ fontSize: 9.5, padding: "3px 7px" }}
+                      onClick={() => {
+                        quickFocusAlly(ally);
+                        setRosterOpen(false);
+                      }}
+                    >
+                      Focus
+                    </button>
+                    <button
+                      className="btn active"
+                      style={{ fontSize: 9.5, padding: "3px 7px" }}
+                      onClick={() => {
+                        onSelectAlly(ally);
+                        setViewMode("ally_ship");
+                        setFocusLabel(`WINGMAN HULL · ${ally.callsign.toUpperCase()} (${ally.ship_name.toUpperCase()})`);
+                        setRosterOpen(false);
+                      }}
+                    >
+                      Ship
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Minimalist plasma tactical telemetry + focus, Quantum Route & zoom controls */}
       <div className="holo-bottom-hud" ref={hudRef}>
         <div className="hud-glass-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <div>
             <div style={{ fontSize: 9, color: "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
-              {viewMode === "ship" ? "OWN VESSEL · HULL TELEMETRY" : `SCALE · ${zoomBand}`}
+              {viewMode === "ship"
+                ? "OWN VESSEL · HULL TELEMETRY"
+                : viewMode === "ally_ship"
+                  ? "WINGMAN HULL · TACTICAL VIEW"
+                  : `SCALE · ${zoomBand}`}
             </div>
             <div style={{ fontSize: 11, fontWeight: 600, color: "var(--teal-bright)", marginTop: 2 }}>
               {viewMode === "ship"
                 ? `${(shipName || "No Active Vessel").toUpperCase()} · ${(ship.zone || ship.planet || "Space").toUpperCase()}`
-                : focusLabel}
+                : viewMode === "ally_ship"
+                  ? `${(selectedAlly?.callsign || "WINGMAN").toUpperCase()} · ${(selectedAlly?.ship_name || "No Buddy Selected").toUpperCase()}`
+                  : focusLabel}
             </div>
           </div>
-          {viewMode === "fleet" && (
+          {viewMode === "fleet" ? (
             <div style={{ display: "flex", gap: 4 }}>
               <button className="btn icon-only" onClick={() => quickZoom(0.62)} title="Zoom In">
                 <Plus size={12} />
@@ -1772,8 +2010,89 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
                 <RotateCcw size={12} />
               </button>
             </div>
+          ) : (
+            <button
+              className="btn"
+              style={{ fontSize: 10, padding: "4px 8px" }}
+              onClick={() => {
+                setViewMode("fleet");
+                setFocusLabel(`${activeSystem.toUpperCase()} SYSTEM OVERVIEW`);
+              }}
+            >
+              StarMap
+            </button>
           )}
         </div>
+
+        {viewMode === "ally_ship" && selectedAlly && (
+          <div className="hud-glass-card">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 9.5, color: selectedAlly.under_fire || selectedAlly.incapacitated ? "#fca5a5" : "var(--teal-dim)", letterSpacing: "0.12em", textTransform: "uppercase", fontWeight: 700 }}>
+                {selectedAlly.pilot_name || selectedAlly.callsign} · {selectedAlly.ship_class || "Ship"} · {selectedAlly.status}
+              </span>
+              {sameShard && <span style={{ fontSize: 8.5, fontWeight: 700, color: "#6ee7b7" }}>● SAME SHARD</span>}
+              {diffShard && <span style={{ fontSize: 8.5, fontWeight: 700, color: "#fbbf24" }}>▲ SHARD DIFF</span>}
+            </div>
+            <div style={{ fontWeight: 700, color: "#ecfeff", marginTop: 3 }}>
+              {selectedAlly.callsign} — {selectedAlly.ship_name}
+            </div>
+            <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 2 }}>
+              {selectedAlly.zone} ({selectedAlly.planet})
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginTop: 8, fontSize: 10.5 }}>
+              <div>
+                <div style={{ fontSize: 9, color: "var(--teal-dim)", textTransform: "uppercase" }}>Shields (F/B/L/R)</div>
+                <div style={{ fontWeight: 600, color: "#5eead4" }}>
+                  {Number(selectedAlly.shields_pct ?? 100).toFixed(0)}% ({Number(selectedAlly.shield_front_pct ?? selectedAlly.shields_pct ?? 100).toFixed(0)}/{Number(selectedAlly.shield_back_pct ?? selectedAlly.shields_pct ?? 100).toFixed(0)}/{Number(selectedAlly.shield_left_pct ?? selectedAlly.shields_pct ?? 100).toFixed(0)}/{Number(selectedAlly.shield_right_pct ?? selectedAlly.shields_pct ?? 100).toFixed(0)})
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 9, color: "var(--teal-dim)", textTransform: "uppercase" }}>Hull / Pilot HP</div>
+                <div style={{ fontWeight: 600, color: "#ecfeff" }}>
+                  {Number(selectedAlly.hull_pct ?? 100).toFixed(0)}% Hull · {Number(selectedAlly.health_pct ?? 100).toFixed(0)}% HP
+                </div>
+              </div>
+            </div>
+            <div style={{ marginTop: 7, fontSize: 10.5, lineHeight: 1.38 }}>
+              <div>
+                <span style={{ color: "var(--teal-dim)" }}>Guns: </span>
+                <span style={{ color: "#ecfeff" }}>{selectedAlly.weapons_summary || "No weapon fit synced"}</span>
+              </div>
+              <div style={{ marginTop: 3 }}>
+                <span style={{ color: "var(--teal-dim)" }}>Missiles: </span>
+                <span style={{ color: "#99f6e4" }}>
+                  {(selectedAlly.missiles_max ?? 0) > 0
+                    ? `${selectedAlly.missiles_remaining ?? 0}/${selectedAlly.missiles_max} · ${selectedAlly.missiles_summary || "Ready"}`
+                    : selectedAlly.missiles_summary || "None"}
+                </span>
+              </div>
+              <div style={{ marginTop: 3, fontSize: 9.5, color: "var(--text-muted)" }}>
+                Shields: {selectedAlly.shields_summary || "Standard"} · Pwr: {selectedAlly.power_summary || "BALANCED"} · Src:{" "}
+                <strong style={{ color: "#cbd5e1" }}>{(selectedAlly.telemetry_authority || "relay").toUpperCase()}</strong>
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+              {onInspectAllyInShipyard && selectedAlly.ship_name && !selectedAlly.ship_name.toLowerCase().includes("unknown") && (
+                <button
+                  className="btn active"
+                  style={{ fontSize: 10, padding: "4px 8px" }}
+                  onClick={() => onInspectAllyInShipyard(selectedAlly.ship_name)}
+                >
+                  Open Hull in 3D Shipyard
+                </button>
+              )}
+              {onRequestRouteToAlly && (
+                <button
+                  className="btn"
+                  style={{ fontSize: 10, padding: "4px 8px" }}
+                  onClick={() => onRequestRouteToAlly(selectedAlly)}
+                >
+                  <Navigation size={11} /> Plot Route
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {activeLocation && viewMode === "fleet" && (
           <div className="hud-glass-card">
@@ -1850,8 +2169,8 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         {selectedAlly && viewMode === "fleet" && (
           <div className="hud-glass-card">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 9.5, color: "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
-                {selectedAlly.squad} Squad · {selectedAlly.status}
+              <span style={{ fontSize: 9.5, color: selectedAlly.under_fire || selectedAlly.incapacitated ? "#fca5a5" : "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
+                {selectedAlly.squad} · {selectedAlly.status}
               </span>
               {sameShard && (
                 <span style={{ fontSize: 8.5, fontWeight: 700, color: "#6ee7b7", letterSpacing: "0.08em" }}>
@@ -1867,20 +2186,37 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             <div style={{ fontWeight: 600, color: "var(--teal-bright)", marginTop: 3 }}>
               {selectedAlly.callsign} — {selectedAlly.ship_name}
             </div>
-            <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-              {selectedAlly.zone} · SHD {Number(selectedAlly.shields_pct ?? 0).toFixed(0)}% · HULL {Number(selectedAlly.hull_pct ?? 0).toFixed(0)}%
+            <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 3 }}>
+              {selectedAlly.zone} · SHD {Number(selectedAlly.shields_pct ?? 0).toFixed(0)}% · HULL {Number(selectedAlly.hull_pct ?? 0).toFixed(0)}% · HP {Number(selectedAlly.health_pct ?? 100).toFixed(0)}%
             </div>
-            {onRequestRouteToAlly && (
-              <div style={{ marginTop: 6 }}>
-                <button
-                  className="btn active"
-                  style={{ fontSize: 10.5, padding: "4px 8px" }}
-                  onClick={() => onRequestRouteToAlly(selectedAlly)}
-                >
-                  <Navigation size={11} /> Plot Route to {selectedAlly.callsign}
-                </button>
+            {fleet.length <= 4 && (selectedAlly.weapons_summary || (selectedAlly.missiles_max ?? 0) > 0) && (
+              <div style={{ fontSize: 10, color: "#ccfbf1", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {selectedAlly.weapons_summary || ""}
+                {(selectedAlly.missiles_max ?? 0) > 0 ? ` · Msl ${selectedAlly.missiles_remaining ?? 0}/${selectedAlly.missiles_max}` : ""}
               </div>
             )}
+            <div style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button
+                className="btn active"
+                style={{ fontSize: 10, padding: "4px 8px" }}
+                onClick={() => {
+                  setViewMode("ally_ship");
+                  setRosterOpen(false);
+                  setFocusLabel(`WINGMAN HULL · ${selectedAlly.callsign.toUpperCase()} (${selectedAlly.ship_name.toUpperCase()})`);
+                }}
+              >
+                Inspect Ship
+              </button>
+              {onRequestRouteToAlly && (
+                <button
+                  className="btn"
+                  style={{ fontSize: 10, padding: "4px 8px" }}
+                  onClick={() => onRequestRouteToAlly(selectedAlly)}
+                >
+                  <Navigation size={11} /> Route to {selectedAlly.callsign}
+                </button>
+              )}
+            </div>
           </div>
         )}
 

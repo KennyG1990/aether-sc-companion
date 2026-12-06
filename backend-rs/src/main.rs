@@ -349,6 +349,7 @@ impl AppState {
             fixer: &self.fixer,
             radio: &self.radio,
             lobby: &self.lobby,
+            p2p_mesh: &self.p2p_mesh,
             spotify: &self.spotify,
             voice: &self.voice,
             catalog: &self.catalog,
@@ -479,6 +480,7 @@ async fn api_get_config(State(st): State<Arc<AppState>>) -> Json<Value> {
         obj.insert("openrouter_api_key_set".into(), json!(or_set));
         obj.insert("elevenlabs_api_key_set".into(), json!(el_set));
         obj.insert("jev_active".into(), json!(cfg.jev_enabled && or_set));
+        obj.insert("jev_diagnostics".into(), crate::llm::jev::jev_diagnostics_json());
         let port = st.bound_port.load(Ordering::Relaxed);
         obj.insert("spotify_status".into(), SpotifyController::status_json(&cfg, port));
         obj.insert("player2_status".into(), st.voice.player2_status_json(&cfg));
@@ -561,7 +563,10 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             if let Some(s) = obj.get("player2_mcp_url").and_then(Value::as_str) { cfg.player2_mcp_url = s.to_string(); }
             if let Some(s) = obj.get("player2_game_key").and_then(Value::as_str) { cfg.player2_game_key = s.to_string(); }
             if let Some(s) = obj.get("player2_model").and_then(Value::as_str) { cfg.player2_model = s.to_string(); }
-            if let Some(s) = obj.get("openrouter_api_key").and_then(Value::as_str) { cfg.openrouter_api_key = s.to_string(); }
+            if let Some(s) = obj.get("openrouter_api_key").and_then(Value::as_str) {
+                cfg.openrouter_api_key = s.to_string();
+                crate::llm::jev::reset_jev_circuit();
+            }
             if let Some(s) = obj.get("openrouter_model").and_then(Value::as_str) { cfg.openrouter_model = s.to_string(); }
             if let Some(s) = obj.get("tts_provider").and_then(Value::as_str) { cfg.tts_provider = s.to_string(); }
             if let Some(s) = obj.get("elevenlabs_voice_id").and_then(Value::as_str) { cfg.elevenlabs_voice_id = s.to_string(); }
@@ -642,6 +647,7 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             }
             if let Some(b) = obj.get("jev_enabled").and_then(Value::as_bool) {
                 cfg.jev_enabled = b;
+                crate::llm::jev::reset_jev_circuit();
             }
             if let Some(s) = obj.get("jev_model").and_then(Value::as_str) {
                 let m = s.trim();
@@ -2651,15 +2657,20 @@ async fn api_lobby_leave(State(st): State<Arc<AppState>>) -> Json<Value> {
 fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option<&str>) -> SquadStatePacket {
     let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut ship = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.clone();
-    {
+    let grpc_live = {
         let gs = st.grpc_stream.lock().unwrap_or_else(|e| e.into_inner());
         if gs.is_live_recent(3.0) {
             if let Some(ref delta) = gs.last_delta {
                 let _ = apply_cig_delta_to_ship(&mut ship, delta);
+                true
+            } else {
+                false
             }
+        } else {
+            false
         }
-    }
-    let (gl_planet, gl_zone, gl_ship, shard, in_qt) = {
+    };
+    let (gl_planet, gl_zone, gl_ship, shard, in_qt, gl_last_death) = {
         let gl = st.gamelog.lock().unwrap_or_else(|e| e.into_inner());
         (
             gl.detected_planet.clone(),
@@ -2667,10 +2678,12 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
             gl.detected_ship.clone(),
             gl.detected_shard.clone(),
             gl.in_quantum,
+            gl.last_death.clone(),
         )
     };
     let mode = cfg.telemetry_mode.trim().to_lowercase();
-    let use_live = mode != "sandbox" && mode != "simulator_only";
+    let is_sim_mode = mode == "simulator" || mode == "sandbox" || mode == "simulator_only";
+    let use_live = !is_sim_mode;
     let planet = if use_live
         && !gl_planet.trim().is_empty()
         && !gl_planet.eq_ignore_ascii_case("Stanton")
@@ -2695,6 +2708,9 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
             "On Foot / Unknown".to_string()
         }
     };
+    let (resolved_cls, weapons_sum, missiles_sum, shields_sum, m_max) = st
+        .shipyard
+        .summarize_ship_combat_loadout(&st.store, &active_ship, &planet);
     let angle_seed: u64 = peer_id
         .bytes()
         .fold(1337u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
@@ -2705,19 +2721,43 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or(cfg.pilot_callsign);
-    let status = if in_qt {
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let recent_death = use_live
+        && gl_last_death
+            .as_ref()
+            .map_or(false, |d| now_ts - d.timestamp <= 60.0);
+    let incapacitated = recent_death || ship.vitals.health_pct <= 0.0;
+    let status = if incapacitated {
+        "INCAPACITATED"
+    } else if in_qt || ship.in_quantum {
         "QUANTUM"
     } else if ship.under_fire {
         "DISTRESS"
     } else {
         "PATROL"
     };
+    let telemetry_authority = if grpc_live {
+        "live_grpc"
+    } else if is_sim_mode {
+        "simulator"
+    } else {
+        "gamelog_plus_loadout"
+    };
+    let ps = &ship.power_state;
+    let power_summary = if !ps.master_on {
+        "OFFLINE W0/T0/S0".into()
+    } else {
+        format!("{} W{}/T{}/S{}", ps.preset, ps.weapons_pct, ps.thrusters_pct, ps.shields_pct)
+    };
     let raw = SquadStatePacket {
         peer_id: peer_id.into(),
         callsign: chosen_cs,
         pilot_name: cfg.persona.pilot_name,
         ship_name: active_ship,
-        ship_class: "Co-Pilot".into(),
+        ship_class: if resolved_cls.is_empty() { "Co-Pilot".into() } else { resolved_cls },
         squad: "Party Wing".into(),
         role: "PILOT".into(),
         planet,
@@ -2725,20 +2765,32 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
         orbit_angle_rad,
         orbit_radius: 1.9,
         shields_pct: avg_s,
+        shield_front_pct: ship.shields.front,
+        shield_back_pct: ship.shields.back,
+        shield_left_pct: ship.shields.left,
+        shield_right_pct: ship.shields.right,
         hull_pct: ship.hull_pct,
         fuel_pct: ship.hydrogen_fuel_pct,
+        quantum_fuel_pct: ship.quantum_fuel_pct,
         ammo_pct: 100.0,
-        health_pct: ship.vitals.health_pct,
+        health_pct: if recent_death { 0.0 } else { ship.vitals.health_pct },
         oxygen_pct: ship.vitals.oxygen_pct,
+        missiles_remaining: m_max,
+        missiles_max: m_max,
+        weapons_summary: weapons_sum,
+        missiles_summary: missiles_sum,
+        shields_summary: shields_sum,
+        power_summary,
+        telemetry_authority: telemetry_authority.into(),
         master_mode: ship.master_mode,
         status: status.into(),
         under_fire: ship.under_fire,
         radar_locked: !ship.radar_locks.is_empty(),
         incoming_missile: !ship.incoming_missiles.is_empty(),
-        incapacitated: false,
+        incapacitated,
         shard_id: shard,
         kos_alert_handle: String::new(),
-        timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0),
+        timestamp: now_ts,
     };
     raw.clone().sanitized().unwrap_or(raw)
 }
@@ -2848,6 +2900,31 @@ async fn api_party_leave(State(st): State<Arc<AppState>>) -> Json<Value> {
     st.lobby.leave();
     st.p2p_mesh.stop();
     Json(party_status_payload(&st, true))
+}
+
+#[derive(Deserialize, Default)]
+struct PartySimulateReq {
+    #[serde(default)]
+    preset: Option<String>,
+}
+
+async fn api_party_simulate(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<PartySimulateReq>>,
+) -> impl IntoResponse {
+    let preset = body
+        .and_then(|b| b.0.preset)
+        .unwrap_or_else(|| "duo".to_string());
+    let shard = st
+        .gamelog
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .detected_shard
+        .clone();
+    match st.lobby.start_simulated_party(&preset, &shard) {
+        Ok(_) => Json(party_status_payload(&st, true)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
 }
 
 async fn api_party_friend_code_regen(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -3863,6 +3940,7 @@ async fn api_llm_jev_test(
         .unwrap_or_else(|| "Hey Aether, show me Everus Harbor".to_string());
     let ship = st.active_ship_name();
     let planet = st.active_planet();
+    let callsigns: Vec<String> = st.effective_fleet().into_iter().map(|a| a.callsign).collect();
     match crate::llm::jev::classify_pilot_intent(
         &st.http,
         &cfg.openrouter_api_key,
@@ -3870,6 +3948,8 @@ async fn api_llm_jev_test(
         &utt,
         &ship,
         &planet,
+        &callsigns,
+        true,
     )
     .await
     {
@@ -3877,11 +3957,13 @@ async fn api_llm_jev_test(
             "ok": true,
             "jev_enabled": cfg.jev_enabled,
             "decision": dec,
+            "jev_diagnostics": crate::llm::jev::jev_diagnostics_json(),
         })),
         Err(e) => Json(json!({
             "ok": false,
             "jev_enabled": cfg.jev_enabled,
             "error": e,
+            "jev_diagnostics": crate::llm::jev::jev_diagnostics_json(),
         })),
     }
 }
@@ -4011,6 +4093,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/party/create", post(api_party_create))
         .route("/api/party/join", post(api_party_join))
         .route("/api/party/leave", post(api_party_leave))
+        .route("/api/party/simulate", post(api_party_simulate))
         .route("/api/party/friend-code/regenerate", post(api_party_friend_code_regen))
         .route("/api/party/friends", post(api_party_friends_add))
         .route("/api/party/friends/remove", post(api_party_friends_remove))
@@ -4777,6 +4860,7 @@ mod tests {
             shard_id: "pub_use1b_1".into(),
             kos_alert_handle: "".into(),
             timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64(),
+            ..SquadStatePacket::default()
         };
         let wire = encrypt_state_packet(&pkt, &code).unwrap();
         // 1. Wrong code MUST fail GCM authentication
@@ -5103,6 +5187,7 @@ mod tests {
             shard_id: "pub_1".into(),
             kos_alert_handle: "".into(),
             timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64(),
+            ..SquadStatePacket::default()
         };
         let mut seen = VecDeque::new();
         let first_wire = encrypt_state_packet(&pkt, &code).unwrap();
@@ -7193,6 +7278,7 @@ mod tests {
                     shard_id: "pub_test".into(),
                     kos_alert_handle: String::new(),
                     timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
+                    ..SquadStatePacket::default()
                 },
             )
             .await;
@@ -7233,6 +7319,7 @@ mod tests {
                     shard_id: "pub_test".into(),
                     kos_alert_handle: String::new(),
                     timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
+                    ..SquadStatePacket::default()
                 },
             )
             .await;
@@ -7272,6 +7359,7 @@ mod tests {
                 shard_id: String::new(),
                 kos_alert_handle: String::new(),
                 timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64(),
+                ..SquadStatePacket::default()
             };
             let good_wire = serde_json::to_vec(&encrypt_state_packet(&pkt, "ZXCV-BN23-4567").unwrap()).unwrap();
             let src_sa = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000));
@@ -7556,6 +7644,7 @@ mod tests {
                     shard_id: String::new(),
                     kos_alert_handle: String::new(),
                     timestamp: 0.0,
+                    ..SquadStatePacket::default()
                 },
             )
             .await;
@@ -9059,5 +9148,153 @@ mod tests {
         assert_eq!(cfg.barge_in_hold_ms, 2400);
         assert_eq!(cfg.barge_in_sensitivity_pct, 70);
         assert_eq!(cfg.wake_followup_sec, 4);
+    }
+
+    #[tokio::test]
+    async fn test_v102_party_full_ship_sync_24_org_scaling_wingman_inspect_and_jev_ailive() {
+        let _env_guard = crate::llm::jev::JEV_TEST_ENV_LOCK.lock().await;
+        let st = test_app_state(8786);
+        assert!(crate::network::lobby::MAX_PEERS_PER_ROOM >= 36);
+
+        // 1. Outbound build_local_squad_pkt includes full fitted weapons/missiles/shields & honest authority + AES-256-GCM roundtrip
+        {
+            let mut c = st.config.lock().unwrap();
+            c.ship_name = "Aegis Gladius".into();
+            c.telemetry_mode = "grpc".into();
+        }
+        let local_pkt = build_local_squad_pkt(&st, "peer_gladius_1", Some("PHOENIX-1"));
+        assert!(!local_pkt.weapons_summary.is_empty());
+        assert!(!local_pkt.shields_summary.is_empty());
+        assert_eq!(local_pkt.telemetry_authority, "gamelog_plus_loadout");
+        let wire = encrypt_state_packet(&local_pkt, "AETHER-TEST-9876-5432").unwrap();
+        let dec_pkt = decrypt_state_packet(&wire, "AETHER-TEST-9876-5432", 30.0, None).unwrap();
+        assert_eq!(dec_pkt.weapons_summary, local_pkt.weapons_summary);
+        assert_eq!(dec_pkt.telemetry_authority, "gamelog_plus_loadout");
+
+        // 2. Simulate 2-buddy party -> verify weapons/missiles/shields/health & buddy chat queries + secondary inspect view
+        {
+            st.config.lock().unwrap().llm_provider = "demo".into();
+        }
+        let resp_duo = api_party_simulate(State(Arc::clone(&st)), Some(Json(PartySimulateReq { preset: Some("duo".into()) })))
+            .await
+            .into_response();
+        assert_eq!(resp_duo.status(), StatusCode::OK);
+        let fleet_duo = st.effective_fleet();
+        assert_eq!(fleet_duo.len(), 2);
+        let mav = fleet_duo.iter().find(|a| a.callsign == "MAVERICK").expect("MAVERICK should be synced");
+        assert!(mav.weapons_summary.contains("Panther"));
+        assert_eq!(mav.missiles_remaining, 6);
+
+        let ctx = st.tool_ctx();
+        // Negative check: 1st-person own ship weapons should NOT falsely route to buddy query
+        assert!(crate::llm::router::detect_party_fallback_tool("What are my guns?", &ctx).is_none());
+
+        let q_msg = "Where is my buddy flying? What is his health? What are his guns? What's his missile state?";
+        let comp_q = compile_for_turn(&st, q_msg);
+        let res_q = process_chat_turn(q_msg, &comp_q, &[], &ctx, None).await;
+        let rep_q = res_q["reply"].as_str().unwrap_or("");
+        assert!(rep_q.contains("MAVERICK") && rep_q.contains("Grim HEX") && rep_q.contains("68%") && rep_q.contains("89%") && rep_q.contains("Panther") && rep_q.contains("6/10"), "reply={rep_q}");
+
+        let comp_inspect = compile_for_turn(&st, "Show me my buddy's ship");
+        let res_inspect = process_chat_turn("Show me my buddy's ship", &comp_inspect, &[], &ctx, None).await;
+        let uis = res_inspect["ui_commands"].as_array().unwrap();
+        assert!(uis.iter().any(|u| u["type"] == "hologram_command" && u["action"] == "inspect_ally_ship" && u["target"] == "MAVERICK"), "uis={uis:?}");
+
+        // 3. Simulate 24-pilot org wing -> prompt automatically compresses to LARGE WING ROLLUP while remaining queryable
+        let _ = api_party_simulate(State(Arc::clone(&st)), Some(Json(PartySimulateReq { preset: Some("org_24".into()) })))
+            .await;
+        assert_eq!(st.effective_fleet().len(), 24);
+        let comp_org = compile_for_turn(&st, "How is everyone looking?");
+        assert!(comp_org.system_prompt.contains("LARGE WING ROLLUP (24 pilots synced"), "missing rollup in prompt");
+
+        // 4. Parallel Player2 + OpenRouter JEV mock execution + 3-strike circuit breaker
+        let p2_turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p2_turns_cl = Arc::clone(&p2_turns);
+        let p2_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(_req): Json<Value>| {
+                let turn_idx = p2_turns_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let content = if turn_idx == 0 {
+                        "Checking telemetry now. [MOOD:FOCUSED]"
+                    } else {
+                        "Displaying Maverick's Aegis Gladius tactical hull now. [MOOD:FOCUSED]"
+                    };
+                    Json(json!({
+                        "model": "player2-fast",
+                        "choices": [{ "message": { "role": "assistant", "content": content } }]
+                    }))
+                }
+            }),
+        );
+        let p2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2_addr = p2_listener.local_addr().unwrap();
+        let p2_srv = tokio::spawn(async move {
+            let _ = axum::serve(p2_listener, p2_app).await;
+        });
+
+        let jev_app = Router::new().route(
+            "/api/alpha/decisions",
+            post(|| async {
+                Json(json!({
+                    "model": "typesafe/jev-1.14",
+                    "answers": {
+                        "intent": {
+                            "type": "choice",
+                            "choice": "show_wingman_ship",
+                            "confidence": 0.92,
+                            "probabilities": {
+                                "show_wingman_ship": 0.92,
+                                "party_wingman_status": 0.06,
+                                "general_chat": 0.02
+                            }
+                        },
+                        "action_mode": { "type": "choice", "choice": "execute_subsystem", "confidence": 0.94 }
+                    },
+                    "usage": { "input_tokens": 350, "output_tokens": 2, "cost": 0.000015 }
+                }))
+            }),
+        );
+        let jev_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jev_addr = jev_listener.local_addr().unwrap();
+        let jev_srv = tokio::spawn(async move {
+            let _ = axum::serve(jev_listener, jev_app).await;
+        });
+
+        crate::llm::jev::reset_jev_circuit();
+        std::env::set_var("AETHER_JEV_DECISIONS_URL", format!("http://{jev_addr}/api/alpha/decisions"));
+        {
+            let mut c = st.config.lock().unwrap();
+            c.llm_provider = "player2".into();
+            c.player2_base_url = format!("http://{p2_addr}");
+            c.jev_enabled = true;
+            c.openrouter_api_key = "sk-or-test-key".into();
+        }
+        let ctx_p2 = st.tool_ctx();
+        let comp_p2 = compile_for_turn(&st, "Put eyes on how his ride is holding together");
+        let res_p2 = process_chat_turn("Put eyes on how his ride is holding together", &comp_p2, &[], &ctx_p2, None).await;
+        std::env::remove_var("AETHER_JEV_DECISIONS_URL");
+        p2_srv.abort();
+        jev_srv.abort();
+        assert_eq!(
+            p2_turns.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "expected Turn 1 + grounded Turn 2 on Player2"
+        );
+
+        assert!(res_p2["provider_used"].as_str().unwrap_or("").contains("+jev"), "expected +jev marker, got {:?}", res_p2["provider_used"]);
+        assert_eq!(res_p2["jev_decision"]["intent"], "show_wingman_ship");
+        assert!(res_p2["ui_commands"].as_array().unwrap().iter().any(|u| u["action"] == "inspect_ally_ship"), "parallel JEV should have invoked inspect_ally_ship");
+
+        // 5. Verify 3 consecutive JEV failures trigger 10m circuit breaker cleanly
+        crate::llm::jev::reset_jev_circuit();
+        std::env::set_var("AETHER_JEV_DECISIONS_URL", "http://127.0.0.1:1/bad");
+        for _ in 0..3 {
+            let _ = crate::llm::jev::classify_pilot_intent(&st.http, "sk-or-test", "typesafe/jev-1.14", "hello", "Gladius", "Hurston", &[], false).await;
+        }
+        std::env::remove_var("AETHER_JEV_DECISIONS_URL");
+        assert_eq!(crate::llm::jev::jev_diagnostics_json()["circuit_open"], true);
+        crate::llm::jev::reset_jev_circuit();
+        let _ = api_party_simulate(State(Arc::clone(&st)), Some(Json(PartySimulateReq { preset: Some("clear".into()) }))).await;
     }
 }

@@ -1783,6 +1783,15 @@ export default function App() {
                 localShard={localShard}
                 onOpenParty={() => setPartyOpen(true)}
                 onOpenPower={() => setPowerOpen(true)}
+                onInspectAllyInShipyard={(shipNm) => {
+                  setStageMode("shipyard");
+                  shipyardCmdSeqRef.current += 1;
+                  setShipyardCommand({
+                    id: shipyardCmdSeqRef.current,
+                    action: "open",
+                    ship_name: shipNm,
+                  });
+                }}
                 onRequestRouteToAlly={(ally) => {
                   setPartyOpen(false);
                   const dest = ally.zone && ally.zone !== "Stanton" ? ally.zone : ally.planet;
@@ -2154,6 +2163,18 @@ export default function App() {
                 setSelectedAlly(ally);
                 holoCmdSeqRef.current += 1;
                 setHoloCommand({ id: holoCmdSeqRef.current, action: "focus_ally", target: ally.callsign });
+              }}
+              onInspectAllyShip={(ally) => {
+                setPartyOpen(false);
+                setStageMode("hologram");
+                setSelectedAlly(ally);
+                holoCmdSeqRef.current += 1;
+                setHoloCommand({
+                  id: holoCmdSeqRef.current,
+                  action: "inspect_ally_ship",
+                  target: ally.callsign,
+                  view_mode: "ally_ship",
+                });
               }}
               onPlotRouteToAlly={(ally) => {
                 setPartyOpen(false);
