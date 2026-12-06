@@ -1057,11 +1057,12 @@ pub fn tool_definitions() -> Value {
         "type": "function",
         "function": {
             "name": "manage_party",
-            "description": "Explain AETHER's zero-signup E2E-encrypted In-App Party & Friend Code system, read the pilot's Friend Code (FRIEND-XXXX-XXXX-XXXX) and connected wingmen, or open the Party & Friends HUD modal.",
+            "description": "Explain AETHER's E2E-encrypted Party & Friend Code system, report any connected buddy/wingman's live location, shields/hull/pilot HP, guns, missiles, or fleet rollup, or open the secondary 3D Wingman Ship Tactical View.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["explain_and_status", "open_party", "show_friend_code"]},
+                    "action": {"type": "string", "enum": ["explain_and_status", "open_party", "show_friend_code", "query_wingman", "inspect_wingman_ship", "fleet_overview"]},
+                    "target": {"type": "string", "description": "Wingman callsign, pilot name, ship name, or 'buddy'/'all'."},
                     "spoken_reply": spoken,
                 },
                 "required": ["action"],
@@ -1082,6 +1083,7 @@ pub struct ToolContext<'a> {
     pub fixer: &'a Mutex<FixerSandboxManager>,
     pub radio: &'a Mutex<QuantumBridgeRadio>,
     pub lobby: &'a Arc<EncryptedLobbyClient>,
+    pub p2p_mesh: &'a Arc<crate::network::p2p_mesh::P2pSquadMesh>,
     pub spotify: &'a SpotifyController,
     pub voice: &'a VoiceEngine,
     pub catalog: &'a OpenRouterCatalogAndAuth,
@@ -1092,6 +1094,27 @@ pub struct ToolContext<'a> {
     pub overlay_visible: &'a Arc<AtomicBool>,
     #[cfg(windows)]
     pub desktop_proxy: &'a Mutex<Option<tao::event_loop::EventLoopProxy<crate::desktop::DesktopCommand>>>,
+}
+
+impl<'a> ToolContext<'a> {
+    pub fn effective_allies(&self) -> (bool, Vec<crate::telemetry::simulator::AllyShipState>) {
+        if self.lobby.is_active() || self.p2p_mesh.is_active() {
+            let mut merged = Vec::new();
+            for a in self
+                .lobby
+                .live_peer_allies()
+                .into_iter()
+                .chain(self.p2p_mesh.live_peer_allies().into_iter())
+            {
+                if !merged.iter().any(|m: &crate::telemetry::simulator::AllyShipState| m.callsign.eq_ignore_ascii_case(&a.callsign)) {
+                    merged.push(a);
+                }
+            }
+            (true, merged)
+        } else {
+            (false, self.sim.lock().unwrap_or_else(|e| e.into_inner()).allies.clone())
+        }
+    }
 }
 
 pub fn apply_control_settings_updates(
@@ -3947,7 +3970,8 @@ pub async fn execute_single_tool_with_utterance(
         }
         "manage_party" => {
             let act = args["action"].as_str().unwrap_or("explain_and_status");
-            execute_manage_party_sync(act, ctx)
+            let tgt = args["target"].as_str();
+            execute_manage_party_sync(act, tgt, utterance, ctx)
         }
         _ => (format!("Unknown tool '{name}'."), None, None),
     }
@@ -4004,8 +4028,132 @@ pub(crate) fn execute_query_ship_capabilities_sync(
     (msg, None, None)
 }
 
+fn resolve_wingman_ally<'b>(
+    allies: &'b [crate::telemetry::simulator::AllyShipState],
+    target_opt: Option<&str>,
+    utterance: &str,
+    friends: &[Value],
+) -> Option<&'b crate::telemetry::simulator::AllyShipState> {
+    if allies.is_empty() {
+        return None;
+    }
+    let tgt = target_opt.unwrap_or("").trim().to_lowercase();
+    let generic_words = ["", "buddy", "friend", "wingman", "ally", "him", "his", "all", "party", "ship"];
+    if !generic_words.contains(&tgt.as_str()) {
+        if let Some(a) = allies.iter().find(|a| {
+            a.callsign.eq_ignore_ascii_case(&tgt)
+                || a.pilot_name.eq_ignore_ascii_case(&tgt)
+                || a.callsign.to_lowercase().contains(&tgt)
+                || a.pilot_name.to_lowercase().contains(&tgt)
+                || a.ship_name.to_lowercase().contains(&tgt)
+        }) {
+            return Some(a);
+        }
+        // Check saved friend nickname -> match last_callsign
+        if let Some(f) = friends.iter().find(|f| {
+            f["nickname"].as_str().unwrap_or("").to_lowercase().contains(&tgt)
+        }) {
+            let lc = f["last_callsign"].as_str().unwrap_or("");
+            if !lc.is_empty() {
+                if let Some(a) = allies.iter().find(|a| a.callsign.eq_ignore_ascii_case(lc)) {
+                    return Some(a);
+                }
+            }
+        }
+    }
+    let u_low = utterance.to_lowercase();
+    if let Some(a) = allies.iter().find(|a| {
+        let cs = a.callsign.to_lowercase();
+        let pn = a.pilot_name.to_lowercase();
+        (cs.len() >= 3 && u_low.contains(&cs)) || (pn.len() >= 3 && u_low.contains(&pn))
+    }) {
+        return Some(a);
+    }
+    // Primary buddy: prioritize anyone under fire / distress / incapacitated, else first connected peer
+    allies
+        .iter()
+        .find(|a| a.under_fire || a.incapacitated || a.status.eq_ignore_ascii_case("DISTRESS"))
+        .or_else(|| allies.first())
+}
+
+fn format_wingman_report(a: &crate::telemetry::simulator::AllyShipState, detail_view: bool) -> String {
+    let guns = if a.weapons_summary.is_empty() {
+        "Unreported loadout".to_string()
+    } else {
+        a.weapons_summary.clone()
+    };
+    let missiles = if a.missiles_summary.is_empty() {
+        if a.missiles_max > 0 {
+            format!("{}/{} missiles ready", a.missiles_remaining, a.missiles_max)
+        } else {
+            "No missile racks synced".to_string()
+        }
+    } else if a.missiles_max > 0 {
+        format!("{}/{} remaining ({})", a.missiles_remaining, a.missiles_max, a.missiles_summary)
+    } else {
+        a.missiles_summary.clone()
+    };
+    let auth_note = match a.telemetry_authority.as_str() {
+        "gamelog_plus_loadout" => " [Auth: Game.log pos + fitted Shipyard loadout; live combat % needs gRPC]",
+        "party_sim" => " [Auth: Encrypted Loopback Party Simulation]",
+        "live_grpc" => " [Auth: Live gRPC Telemetry]",
+        other if !other.is_empty() => {
+            if other == "simulator" {
+                " [Auth: Simulator]"
+            } else {
+                ""
+            }
+        }
+        _ => "",
+    };
+    let alert_tag = if a.incapacitated {
+        "INCAPACITATED — "
+    } else if a.under_fire {
+        "UNDER FIRE — "
+    } else {
+        ""
+    };
+    if detail_view {
+        format!(
+            "Opening tactical view for {} ({}) — {} at {} ({}). {alert_tag}Shields {:.0}% (F/B/L/R {:.0}/{:.0}/{:.0}/{:.0}%), Hull {:.0}%, Pilot Health {:.0}%. Guns: {}. Missiles: {}.{}",
+            a.callsign,
+            a.pilot_name,
+            a.ship_name,
+            a.zone,
+            a.planet,
+            a.shields_pct,
+            a.shield_front_pct,
+            a.shield_back_pct,
+            a.shield_left_pct,
+            a.shield_right_pct,
+            a.hull_pct,
+            a.health_pct,
+            guns,
+            missiles,
+            auth_note
+        )
+    } else {
+        format!(
+            "{} ({}) is flying a {} at {} ({}). {alert_tag}Shields {:.0}%, Hull {:.0}%, Pilot Health {:.0}%. Weapons: {}. Missiles: {}.{}",
+            a.callsign,
+            a.pilot_name,
+            a.ship_name,
+            a.zone,
+            a.planet,
+            a.shields_pct,
+            a.hull_pct,
+            a.health_pct,
+            guns,
+            missiles,
+            auth_note
+        )
+    }
+}
+
 pub(crate) fn execute_manage_party_sync(
     action: &str,
+    target_opt: Option<&str>,
+    utterance: &str,
     ctx: &ToolContext<'_>,
 ) -> (String, Option<Value>, Option<Value>) {
     let friend_code = ctx
@@ -4018,6 +4166,99 @@ pub(crate) fn execute_manage_party_sync(
     let lobby_st = ctx.lobby.status_json(true);
     let active_lobby = lobby_st["active"].as_bool().unwrap_or(false);
     let invite_code = lobby_st["invite_code"].as_str().unwrap_or("");
+    let (party_live, allies) = ctx.effective_allies();
+
+    match action {
+        "inspect_wingman_ship" => {
+            if let Some(a) = resolve_wingman_ally(&allies, target_opt, utterance, &friends) {
+                let msg = format_wingman_report(a, true);
+                let ui = json!({
+                    "cmd_id": format!("pship_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                    "type": "hologram_command",
+                    "action": "inspect_ally_ship",
+                    "target": a.callsign,
+                    "view_mode": "ally_ship",
+                });
+                return (msg, None, Some(ui));
+            }
+            return (
+                "No connected wingman ship is active yet — open Party on the dock to invite a friend or run Simulate 2-Buddy Squad first.".into(),
+                None,
+                None,
+            );
+        }
+        "query_wingman" => {
+            if !party_live && target_opt.unwrap_or("").trim().is_empty() && allies.is_empty() {
+                return (
+                    format!("No encrypted party is connected yet ({friend_code}). Open Party on the dock to invite a buddy or run Simulate 2-Buddy Squad to test live tracking."),
+                    None,
+                    None,
+                );
+            }
+            if !party_live {
+                let u_low = utterance.to_lowercase();
+                let explicit_sim = allies.iter().any(|a| {
+                    u_low.contains(&a.callsign.to_lowercase()) || u_low.contains(&a.pilot_name.to_lowercase())
+                });
+                if !explicit_sim {
+                    return (
+                        format!("No live encrypted party is connected right now (your Friend Code is {friend_code}). Open Party on the dock to invite your buddy or click Simulate 2-Buddy Squad to preview live telemetry."),
+                        None,
+                        None,
+                    );
+                }
+            }
+            if let Some(a) = resolve_wingman_ally(&allies, target_opt, utterance, &friends) {
+                let msg = format_wingman_report(a, false);
+                let ui = json!({
+                    "cmd_id": format!("pw_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                    "type": "hologram_command",
+                    "action": "focus_ally",
+                    "target": a.callsign,
+                });
+                return (msg, None, Some(ui));
+            }
+            return (
+                "No buddy found in your party room yet. Share your Friend Code or click Simulate Party in the Party window.".into(),
+                None,
+                None,
+            );
+        }
+        "fleet_overview" => {
+            if allies.is_empty() {
+                return (
+                    format!("No wingmen are synced right now. Open Party on the dock ({friend_code}) to invite buddies or run Simulate 24-Pilot Org Wing."),
+                    None,
+                    None,
+                );
+            }
+            let alerts: Vec<String> = allies
+                .iter()
+                .filter(|a| a.under_fire || a.incapacitated || a.status.eq_ignore_ascii_case("DISTRESS"))
+                .take(3)
+                .map(|a| format!("{} ({} @ {} — {}, SHD {:.0}% HULL {:.0}%)", a.callsign, a.ship_name, a.zone, a.status, a.shields_pct, a.hull_pct))
+                .collect();
+            let mut planets: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            for a in &allies {
+                *planets.entry(a.planet.clone()).or_insert(0) += 1;
+            }
+            let dist_str: Vec<String> = planets.into_iter().map(|(k, v)| format!("{k} ({v})")).collect();
+            let alert_note = if alerts.is_empty() {
+                "All wingmen nominal.".to_string()
+            } else {
+                format!("Alerts: {}.", alerts.join("; "))
+            };
+            let msg = format!(
+                "{} wingmen online across {}. {} Ask about any pilot by callsign or say 'Show me my buddy's ship' to inspect their hull.",
+                allies.len(),
+                dist_str.join(", "),
+                alert_note
+            );
+            return (msg, None, None);
+        }
+        _ => {}
+    }
+
     let open_modal = action == "open_party" || action == "open";
     let ui = if open_modal {
         Some(json!({
@@ -4028,22 +4269,112 @@ pub(crate) fn execute_manage_party_sync(
         None
     };
     let party_line = if active_lobby && !invite_code.is_empty() {
-        format!("Live E2E party active (room invite: {invite_code}).")
+        format!("Live E2E party active ({} peers synced, room {invite_code}).", allies.len())
     } else {
-        "No active party room right now — open the Party button on the dock (People icon) to create one or click Invite next to a saved friend.".to_string()
+        "No active party room right now — open Party on the dock (People icon) to create one, invite friends, or click Simulate Party.".to_string()
     };
     let msg = format!(
-        "AETHER Party & Friend Code System (Zero Third-Party Signup): Your permanent Friend Code is {friend_code} and you currently have {} saved wingman(men). Give your Friend Code to buddies so they can add you with zero external accounts; once invited (`AETHER-XXXX-XXXX-XXXX`), AETHER syncs your live Game.log planet, moon, and orbital zone E2E-encrypted (AES-256-GCM over free public MQTT-WS or direct UDP mesh) right onto the 3D Holo-Deck StarMap with accept/decline toast banners. {party_line}",
+        "AETHER Party & Friend Code System: Your Friend Code is {friend_code} with {} saved wingmen. Syncs live location, shields/hull, guns, missiles, and pilot vitals E2E-encrypted onto the 3D Holo-Deck up to 36 pilots. {party_line}",
         friends.len()
     );
     (msg, None, ui)
 }
 
-pub(crate) fn detect_party_fallback_tool(utterance: &str, _ctx: &ToolContext<'_>) -> Option<(String, Value)> {
+pub(crate) fn detect_party_fallback_tool(utterance: &str, ctx: &ToolContext<'_>) -> Option<(String, Value)> {
     let low = utterance.trim().to_lowercase();
     if low.is_empty() {
         return None;
     }
+
+    let (_, allies) = ctx.effective_allies();
+    let matched_ally = allies.iter().find(|a| {
+        let cs = a.callsign.to_lowercase();
+        let pn = a.pilot_name.to_lowercase();
+        (cs.len() >= 3 && low.contains(&cs)) || (pn.len() >= 3 && low.contains(&pn))
+    });
+    let has_buddy_noun = [
+        "my buddy",
+        "my friend",
+        "buddy's",
+        "buddys",
+        "friend's",
+        "wingman",
+        "wingmen",
+        "our party",
+        "the party",
+        "party members",
+        "my squad",
+        "squadmates",
+        "teammate",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+
+    // Negative guard: own-ship queries ("show me my ship", "what are my guns") never match buddy tools
+    let is_first_person_own = ["my ship", "my guns", "my weapons", "my missiles", "my shields", "my hull", "my loadout"]
+        .iter()
+        .any(|p| low.contains(p))
+        && !has_buddy_noun
+        && matched_ally.is_none();
+    if is_first_person_own {
+        return None;
+    }
+
+    let extracted_tgt = matched_ally
+        .map(|a| a.callsign.clone())
+        .unwrap_or_else(|| "buddy".to_string());
+
+    // 1. Secondary view: "Show me my buddy's ship", "inspect Maverick's ship"
+    let wants_ship_view = (low.contains("show me") || low.contains("inspect") || low.contains("open") || low.contains("view") || low.contains("pull up"))
+        && (low.contains("ship") || low.contains("hull") || low.contains("vessel"))
+        && (has_buddy_noun || matched_ally.is_some());
+    if wants_ship_view {
+        return Some((
+            "manage_party".into(),
+            json!({ "action": "inspect_wingman_ship", "target": extracted_tgt }),
+        ));
+    }
+
+    // 2. Large-fleet rollup cue
+    if (low.contains("everyone") || low.contains("whole party") || low.contains("all wingmen") || low.contains("roster"))
+        && (has_buddy_noun || low.contains("wingmen") || low.contains("party"))
+    {
+        return Some((
+            "manage_party".into(),
+            json!({ "action": "fleet_overview", "target": "all" }),
+        ));
+    }
+
+    // 3. Buddy location / health / shields / guns / missiles query
+    let has_status_cue = [
+        "where is",
+        "where's",
+        "flying",
+        "health",
+        "shield",
+        "hull",
+        "gun",
+        "weapon",
+        "missile",
+        "loadout",
+        "ammo",
+        "fuel",
+        "vitals",
+        "status",
+        "how is",
+        "how's",
+        "under fire",
+    ]
+    .iter()
+    .any(|c| low.contains(c));
+    if (has_buddy_noun || matched_ally.is_some()) && has_status_cue {
+        return Some((
+            "manage_party".into(),
+            json!({ "action": "query_wingman", "target": extracted_tgt }),
+        ));
+    }
+
+    // 4. General party system / invite / friend code requests
     let party_cues = [
         "party system",
         "in-app party",
@@ -4059,6 +4390,8 @@ pub(crate) fn detect_party_fallback_tool(utterance: &str, _ctx: &ToolContext<'_>
         "invite my friend",
         "how do i invite",
         "how do i add a friend",
+        "simulate party",
+        "simulate a party",
     ];
     if party_cues.iter().any(|p| low.contains(p))
         || (low.contains("party") && (low.contains("work") || low.contains("explain") || low.contains("how") || low.contains("what is")))
@@ -4415,7 +4748,8 @@ fn demo_reply(compiled: &CompiledPrompt, ctx: &ToolContext<'_>) -> Value {
     }
     if let Some((_tn, args)) = detect_party_fallback_tool(&compiled.user_message, ctx) {
         let act = args["action"].as_str().unwrap_or("explain_and_status");
-        let (msg, rcpt_opt, ui_opt) = execute_manage_party_sync(act, ctx);
+        let tgt = args["target"].as_str();
+        let (msg, rcpt_opt, ui_opt) = execute_manage_party_sync(act, tgt, &compiled.user_message, ctx);
         return json!({
             "reply": msg,
             "provider_used": "offline_demo_copilot",
@@ -7019,6 +7353,8 @@ pub async fn process_chat_turn(
     let run_jev_parallel = allow_tools && cfg.jev_enabled && !cfg.openrouter_api_key.trim().is_empty();
     let active_ship_ctx = resolve_active_ship(ctx);
     let active_planet_ctx = resolve_active_planet(ctx);
+    let (_, active_allies_ctx) = ctx.effective_allies();
+    let party_callsigns_ctx: Vec<String> = active_allies_ctx.iter().map(|a| a.callsign.clone()).collect();
     let jev_fut = async {
         if run_jev_parallel {
             classify_pilot_intent(
@@ -7028,6 +7364,8 @@ pub async fn process_chat_turn(
                 utterance,
                 &active_ship_ctx,
                 &active_planet_ctx,
+                &party_callsigns_ctx,
+                false,
             )
             .await
             .ok()
@@ -7203,35 +7541,76 @@ pub async fn process_chat_turn(
                 )];
             }
         } else if let Some(ref jdec) = jev_decision {
-            if jdec.confidence >= 0.55 {
-                if jdec.intent == "universe_location"
-                    && !tool_acc.iter().any(|(_, tn, _)| tn == "inspect_universe_location")
-                {
-                    if let Some((row, _)) = ctx.atlas.extract_location_from_utterance(ctx.store, utterance) {
+            let top1_prob = jdec.top_candidates.first().map(|x| x.1).unwrap_or(jdec.confidence);
+            let can_route_jev = jdec.action_mode != "conversation_only"
+                && (jdec.confidence >= 0.35 || top1_prob >= 0.38);
+            if can_route_jev {
+                let ordered_intents: Vec<String> = std::iter::once(jdec.intent.clone())
+                    .chain(jdec.top_candidates.iter().map(|(k, _)| k.clone()))
+                    .collect();
+                for cand_intent in ordered_intents {
+                    if cand_intent == "universe_location"
+                        && !tool_acc.iter().any(|(_, tn, _)| tn == "inspect_universe_location")
+                    {
+                        if let Some((row, _)) = ctx.atlas.extract_location_from_utterance(ctx.store, utterance) {
+                            tool_acc = vec![(
+                                format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                                "inspect_universe_location".into(),
+                                json!({"location": row.name, "action": "show_on_map"}).to_string(),
+                            )];
+                            break;
+                        }
+                    } else if cand_intent == "show_wingman_ship"
+                        && !tool_acc.iter().any(|(_, tn, _)| tn == "manage_party")
+                    {
                         tool_acc = vec![(
                             format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
-                            "inspect_universe_location".into(),
-                            json!({"location": row.name, "action": "show_on_map"}).to_string(),
+                            "manage_party".into(),
+                            json!({"action": "inspect_wingman_ship", "target": "buddy"}).to_string(),
                         )];
-                    }
-                } else if jdec.intent == "party_and_friends"
-                    && !tool_acc.iter().any(|(_, tn, _)| tn == "manage_party")
-                {
-                    tool_acc = vec![(
-                        format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
-                        "manage_party".into(),
-                        json!({"action": "explain_and_status"}).to_string(),
-                    )];
-                } else if jdec.intent == "ship_capabilities_or_fitment"
-                    && !tool_acc.iter().any(|(_, tn, _)| tn == "query_ship_capabilities")
-                {
-                    let sh = extract_ship_mention(utterance, ctx).unwrap_or_else(|| active_ship_ctx.clone());
-                    if !sh.is_empty() {
+                        break;
+                    } else if cand_intent == "party_wingman_status"
+                        && !tool_acc.iter().any(|(_, tn, _)| tn == "manage_party")
+                    {
                         tool_acc = vec![(
                             format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
-                            "query_ship_capabilities".into(),
-                            json!({"ship_name": sh}).to_string(),
+                            "manage_party".into(),
+                            json!({"action": "query_wingman", "target": "buddy"}).to_string(),
                         )];
+                        break;
+                    } else if cand_intent == "party_and_friends"
+                        && !tool_acc.iter().any(|(_, tn, _)| tn == "manage_party")
+                    {
+                        tool_acc = vec![(
+                            format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                            "manage_party".into(),
+                            json!({"action": "explain_and_status"}).to_string(),
+                        )];
+                        break;
+                    } else if cand_intent == "ship_capabilities_or_fitment"
+                        && !tool_acc.iter().any(|(_, tn, _)| tn == "query_ship_capabilities")
+                    {
+                        let sh = extract_ship_mention(utterance, ctx).unwrap_or_else(|| active_ship_ctx.clone());
+                        if !sh.is_empty() {
+                            tool_acc = vec![(
+                                format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                                "query_ship_capabilities".into(),
+                                json!({"ship_name": sh}).to_string(),
+                            )];
+                            break;
+                        }
+                    } else if cand_intent == "ship_power"
+                        && !tool_acc.iter().any(|(_, tn, _)| tn == "manage_ship_power")
+                    {
+                        let p_args = detect_power_fallback_tool(utterance, ctx)
+                            .map(|(_, a)| a)
+                            .unwrap_or_else(|| json!({"action": "status"}));
+                        tool_acc = vec![(
+                            format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                            "manage_ship_power".into(),
+                            p_args.to_string(),
+                        )];
+                        break;
                     }
                 }
             }
@@ -7608,6 +7987,9 @@ pub async fn process_chat_turn(
         .into_iter()
         .filter_map(|p| serde_json::to_value(p).ok())
         .collect();
+    if jev_decision.is_some() && !used_model.contains("+jev") {
+        used_model = format!("{used_model}+jev");
+    }
 
     if let Some(tx) = &sse_tx {
         let tail = sentence_buf.trim().to_string();

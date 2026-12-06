@@ -1565,9 +1565,39 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             <div className="card">
-              <div className="card-title">1. LLM Brain (Independent Selection)</div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <div className="card-title" style={{ marginBottom: 0 }}>
+                  1. LLM Brain &amp; Parallel JEV Router
+                </div>
+                <span
+                  style={{
+                    fontSize: 9.5,
+                    fontWeight: 700,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background:
+                      jevEnabled && config?.openrouter_api_key_set
+                        ? "rgba(16, 185, 129, 0.18)"
+                        : "rgba(148, 163, 184, 0.14)",
+                    border: `1px solid ${
+                      jevEnabled && config?.openrouter_api_key_set
+                        ? "rgba(52, 211, 153, 0.45)"
+                        : "rgba(148, 163, 184, 0.25)"
+                    }`,
+                    color: jevEnabled && config?.openrouter_api_key_set ? "#6ee7b7" : "#cbd5e1",
+                  }}
+                >
+                  {provider === "player2" && jevEnabled
+                    ? config?.openrouter_api_key_set
+                      ? "PLAYER2 + JEV ACTIVE"
+                      : "PLAYER2 + JEV (ADD OR KEY)"
+                    : provider === "openrouter" && jevEnabled
+                      ? "OPENROUTER + JEV ACTIVE"
+                      : provider.toUpperCase()}
+                </span>
+              </div>
               <div className="field-group">
-                <label>LLM Provider</label>
+                <label>Spoken LLM Provider (Paired with Parallel JEV Below)</label>
                 <select className="select-input" value={provider} onChange={(e) => setProvider(e.target.value)}>
                   <option value="player2">Player2 Local LLM (127.0.0.1:4315)</option>
                   <option value="openrouter">OpenRouter Cloud API</option>
@@ -1830,18 +1860,53 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             className="text-input"
                             style={{ flex: 1, minWidth: 180 }}
                             type="password"
-                            placeholder="sk-or-v1-... (keeps Player2 as spoken LLM)"
+                            placeholder={
+                              config?.openrouter_api_key_set
+                                ? "OpenRouter key saved (DPAPI) — paste to replace"
+                                : "sk-or-v1-... (keeps Player2 as spoken LLM)"
+                            }
                             value={openRouterKey}
                             onChange={(e) => setOpenRouterKey(e.target.value)}
                           />
+                          {openRouterKey.trim() && (
+                            <button
+                              className="btn active"
+                              type="button"
+                              onClick={async () => {
+                                await onSaveConfig({
+                                  llm_provider: provider,
+                                  openrouter_api_key: openRouterKey.trim(),
+                                  jev_enabled: true,
+                                  jev_model: jevModel.trim() || "typesafe/jev-1.14",
+                                });
+                                setOpenRouterKey("");
+                                setJevEnabled(true);
+                                setJevTestNotice("Saved OpenRouter key for Parallel JEV (kept Player2 active).");
+                              }}
+                            >
+                              SAVE KEY FOR JEV
+                            </button>
+                          )}
                           <button className="btn active" type="button" onClick={startOpenRouterOAuth}>
                             OPENROUTER OAUTH
                           </button>
                         </div>
                       </div>
                     )}
+                    {config?.jev_diagnostics && (config.jev_diagnostics.total_calls || 0) > 0 && (
+                      <div style={{ fontSize: 10, color: "#94a3b8" }}>
+                        Telemetry: {config.jev_diagnostics.ok_calls}/{config.jev_diagnostics.total_calls} OK ·
+                        ${Number(config.jev_diagnostics.total_cost_usd || 0).toFixed(5)} spent
+                        {config.jev_diagnostics.circuit_open
+                          ? ` · Circuit breaker OPEN (${config.jev_diagnostics.circuit_cooldown_sec}s cooldown)`
+                          : ""}
+                        {config.jev_diagnostics.last_decision?.intent
+                          ? ` · Last: ${config.jev_diagnostics.last_decision.intent}`
+                          : ""}
+                      </div>
+                    )}
                     {jevTestNotice && (
-                      <div style={{ fontSize: 10.5, color: jevTestNotice.startsWith("Jev OK") ? "#6ee7b7" : "#fca5a5" }}>
+                      <div style={{ fontSize: 10.5, color: jevTestNotice.startsWith("Jev OK") || jevTestNotice.startsWith("Saved") ? "#6ee7b7" : "#fca5a5" }}>
                         {jevTestNotice}
                       </div>
                     )}

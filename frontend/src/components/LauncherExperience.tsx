@@ -161,6 +161,10 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
   const [grpcBusy, setGrpcBusy] = useState(false);
   const [grpcNote, setGrpcNote] = useState<string | null>(null);
   const [oauthNote, setOauthNote] = useState<string | null>(null);
+  const [jevEnabled, setJevEnabled] = useState<boolean>(config?.jev_enabled ?? true);
+  const [jevModel, setJevModel] = useState<string>(config?.jev_model || "typesafe/jev-1.14");
+  const [jevTesting, setJevTesting] = useState(false);
+  const [jevTestResult, setJevTestResult] = useState<string | null>(null);
   const [showOnStartup, setShowOnStartup] = useState<boolean>(config?.show_launcher_on_startup ?? true);
 
   const fetchPreflight = async () => {
@@ -194,6 +198,8 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
     if (!config) return;
     setProvider(config.llm_provider || "player2");
     setOpenRouterModelInput(config.openrouter_model || "anthropic/claude-3.7-sonnet");
+    setJevEnabled(config.jev_enabled ?? true);
+    setJevModel(config.jev_model || "typesafe/jev-1.14");
     setTtsProvider(config.tts_provider || "player2_elevenlabs");
     setSelectedVoiceId(config.elevenlabs_voice_id || "");
     if (typeof config.show_launcher_on_startup === "boolean") {
@@ -208,16 +214,54 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
     void fetchPreflight();
   };
 
-  const handleSaveOpenRouterKey = async () => {
+  const handleSaveOpenRouterKey = async (preserveProvider = false) => {
     const clean = openRouterKeyInput.trim();
     if (!clean) return;
-    await onSaveConfig({
-      llm_provider: "openrouter",
+    const patch: Record<string, unknown> = {
       openrouter_api_key: clean,
-      openrouter_model: openRouterModelInput.trim() || "anthropic/claude-3.7-sonnet",
-    });
+      jev_enabled: preserveProvider ? true : jevEnabled,
+      jev_model: jevModel.trim() || "typesafe/jev-1.14",
+    };
+    if (!preserveProvider || provider === "openrouter") {
+      patch.llm_provider = "openrouter";
+      patch.openrouter_model = openRouterModelInput.trim() || "anthropic/claude-3.7-sonnet";
+    }
+    await onSaveConfig(patch);
     setOpenRouterKeyInput("");
     void fetchPreflight();
+  };
+
+  const handleTestJev = async () => {
+    setJevTesting(true);
+    setJevTestResult(null);
+    try {
+      const patch: Record<string, unknown> = {
+        jev_enabled: jevEnabled,
+        jev_model: jevModel.trim() || "typesafe/jev-1.14",
+      };
+      if (openRouterKeyInput.trim()) {
+        patch.openrouter_api_key = openRouterKeyInput.trim();
+      }
+      await onSaveConfig(patch);
+      setOpenRouterKeyInput("");
+      const res = await fetch("/api/llm/jev/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ utterance: "Show me my buddy's ship at Grim HEX" }),
+      });
+      const data = await res.json();
+      if (data.ok && data.decision) {
+        setJevTestResult(
+          `Jev OK (${data.decision.latency_ms}ms): "${data.decision.intent}" (${Math.round((data.decision.confidence || 0) * 100)}% conf)`
+        );
+      } else {
+        setJevTestResult(data.error || "Jev test returned no decision.");
+      }
+    } catch {
+      setJevTestResult("Network error reaching /api/llm/jev/test.");
+    } finally {
+      setJevTesting(false);
+    }
   };
 
   const handleOpenRouterOAuth = async () => {
@@ -689,6 +733,104 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
                         )}
                       </div>
                     )}
+
+                    {/* Parallel OpenRouter JEV Co-Processor (runs simultaneously WITH Player2!) */}
+                    <div
+                      style={{
+                        marginTop: 10,
+                        padding: "8px 10px",
+                        borderRadius: 9,
+                        background: "rgba(5, 22, 28, 0.72)",
+                        border: "1px solid rgba(56, 189, 248, 0.28)",
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <label style={{ display: "flex", alignItems: "center", gap: 7, margin: 0, cursor: "pointer", fontSize: 11, color: "#e0f2fe" }}>
+                          <input
+                            type="checkbox"
+                            checked={jevEnabled}
+                            onChange={(e) => {
+                              const next = e.target.checked;
+                              setJevEnabled(next);
+                              void onSaveConfig({ jev_enabled: next });
+                            }}
+                          />
+                          <strong>Parallel JEV Router (OpenRouter)</strong>
+                        </label>
+                        <span
+                          className={`launcher-badge ${
+                            jevEnabled && (config?.openrouter_api_key_set || preflight?.ai_provider?.openrouter_key_set)
+                              ? "ok"
+                              : jevEnabled
+                                ? "warn"
+                                : ""
+                          }`}
+                        >
+                          {provider === "player2" && jevEnabled
+                            ? config?.openrouter_api_key_set || preflight?.ai_provider?.openrouter_key_set
+                              ? "PLAYER2 + JEV ACTIVE"
+                              : "NEED OR KEY FOR JEV"
+                            : jevEnabled
+                              ? "JEV ON"
+                              : "JEV OFF"}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.35 }}>
+                        Runs <code>typesafe/jev-1.14</code> in parallel alongside Player2 to classify buddy/ship/map intents without replacing Player2 as your spoken co-pilot.
+                      </div>
+                      {jevEnabled && provider !== "openrouter" && (
+                        <div style={{ display: "flex", gap: 5, marginTop: 6, flexWrap: "wrap" }}>
+                          <input
+                            className="text-input"
+                            style={{ flex: 1, minWidth: 140 }}
+                            type="password"
+                            placeholder={
+                              config?.openrouter_api_key_set || preflight?.ai_provider?.openrouter_key_set
+                                ? "OpenRouter key saved (DPAPI) for JEV"
+                                : "sk-or-v1-... (keeps Player2 active)"
+                            }
+                            value={openRouterKeyInput}
+                            onChange={(e) => setOpenRouterKeyInput(e.target.value)}
+                          />
+                          {openRouterKeyInput.trim() && (
+                            <button
+                              type="button"
+                              className="avatar-btn"
+                              onClick={() => void handleSaveOpenRouterKey(true)}
+                              style={{ padding: "5px 9px", fontSize: 10 }}
+                            >
+                              Save for JEV
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="avatar-btn"
+                            onClick={() => void handleOpenRouterOAuth()}
+                            style={{ padding: "5px 9px", fontSize: 10 }}
+                          >
+                            OR OAuth
+                          </button>
+                        </div>
+                      )}
+                      {jevEnabled && (
+                        <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="avatar-btn"
+                            disabled={jevTesting}
+                            onClick={() => void handleTestJev()}
+                            style={{ padding: "4px 10px", fontSize: 9.5 }}
+                          >
+                            {jevTesting ? "Testing JEV..." : "Test JEV Decisions"}
+                          </button>
+                          {jevTestResult && (
+                            <span style={{ fontSize: 10, color: jevTestResult.startsWith("Jev OK") ? "#6ee7b7" : "#fca5a5" }}>
+                              {jevTestResult}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   {/* Voice Synthesizer & Live Voice Test Card */}

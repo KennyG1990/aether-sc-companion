@@ -281,11 +281,35 @@ pub struct AllyShipState {
     pub hull_pct: f64,
     pub fuel_pct: f64,
     #[serde(default = "default_100")]
+    pub quantum_fuel_pct: f64,
+    #[serde(default = "default_100")]
+    pub shield_front_pct: f64,
+    #[serde(default = "default_100")]
+    pub shield_back_pct: f64,
+    #[serde(default = "default_100")]
+    pub shield_left_pct: f64,
+    #[serde(default = "default_100")]
+    pub shield_right_pct: f64,
+    #[serde(default = "default_100")]
     pub ammo_pct: f64,
     #[serde(default = "default_100")]
     pub health_pct: f64,
     #[serde(default = "default_100")]
     pub oxygen_pct: f64,
+    #[serde(default)]
+    pub missiles_remaining: u16,
+    #[serde(default)]
+    pub missiles_max: u16,
+    #[serde(default)]
+    pub weapons_summary: String,
+    #[serde(default)]
+    pub missiles_summary: String,
+    #[serde(default)]
+    pub shields_summary: String,
+    #[serde(default)]
+    pub power_summary: String,
+    #[serde(default)]
+    pub telemetry_authority: String,
     pub status: String,
     pub under_fire: bool,
     #[serde(default)]
@@ -295,6 +319,48 @@ pub struct AllyShipState {
     pub shard_id: String,
     pub last_seen: f64,
     pub relay_source: String,
+}
+
+impl Default for AllyShipState {
+    fn default() -> Self {
+        Self {
+            callsign: String::new(),
+            pilot_name: "Pilot".into(),
+            ship_name: "Unknown Vessel".into(),
+            ship_class: "Co-Pilot".into(),
+            squad: "Party Wing".into(),
+            role: "PILOT".into(),
+            planet: "Crusader".into(),
+            zone: "Stanton".into(),
+            orbit_angle_rad: 0.4,
+            orbit_radius: 1.9,
+            shields_pct: 100.0,
+            hull_pct: 100.0,
+            fuel_pct: 100.0,
+            quantum_fuel_pct: 100.0,
+            shield_front_pct: 100.0,
+            shield_back_pct: 100.0,
+            shield_left_pct: 100.0,
+            shield_right_pct: 100.0,
+            ammo_pct: 100.0,
+            health_pct: 100.0,
+            oxygen_pct: 100.0,
+            missiles_remaining: 0,
+            missiles_max: 0,
+            weapons_summary: String::new(),
+            missiles_summary: String::new(),
+            shields_summary: String::new(),
+            power_summary: String::new(),
+            telemetry_authority: "simulated".into(),
+            status: "PATROL".into(),
+            under_fire: false,
+            incoming_missile: false,
+            incapacitated: false,
+            shard_id: String::new(),
+            last_seen: now_epoch(),
+            relay_source: "simulated".into(),
+        }
+    }
 }
 
 fn default_100() -> f64 {
@@ -327,9 +393,21 @@ impl Default for TelemetrySimulator {
                     shields_pct: 94.0,
                     hull_pct: 100.0,
                     fuel_pct: 82.0,
+                    quantum_fuel_pct: 88.0,
+                    shield_front_pct: 90.0,
+                    shield_back_pct: 98.0,
+                    shield_left_pct: 94.0,
+                    shield_right_pct: 94.0,
                     ammo_pct: 100.0,
                     health_pct: 100.0,
                     oxygen_pct: 100.0,
+                    missiles_remaining: 4,
+                    missiles_max: 4,
+                    weapons_summary: "4x CF-337 Panther Laser Repeater (S3)".into(),
+                    missiles_summary: "4/4Dominator II (S2 EM)".into(),
+                    shields_summary: "2x FR-66 (S1 Military)".into(),
+                    power_summary: "BALANCED W33/T34/S33".into(),
+                    telemetry_authority: "simulator".into(),
                     status: "PATROL".into(),
                     under_fire: false,
                     incoming_missile: false,
@@ -352,9 +430,21 @@ impl Default for TelemetrySimulator {
                     shields_pct: 100.0,
                     hull_pct: 100.0,
                     fuel_pct: 71.0,
+                    quantum_fuel_pct: 91.0,
+                    shield_front_pct: 100.0,
+                    shield_back_pct: 100.0,
+                    shield_left_pct: 100.0,
+                    shield_right_pct: 100.0,
                     ammo_pct: 100.0,
                     health_pct: 100.0,
                     oxygen_pct: 100.0,
+                    missiles_remaining: 0,
+                    missiles_max: 0,
+                    weapons_summary: "2x AD5B + 2x Dual Rhino Turrets".into(),
+                    missiles_summary: "None (Cargo Transport)".into(),
+                    shields_summary: "2x FR-86 (S3 Military)".into(),
+                    power_summary: "BALANCED W33/T34/S33".into(),
+                    telemetry_authority: "simulator".into(),
                     status: "DOCKED".into(),
                     under_fire: false,
                     incoming_missile: false,

@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub const MAX_WIRE_BYTES: usize = 4096;
-pub const MAX_PEERS_PER_ROOM: usize = 24;
+pub const MAX_PEERS_PER_ROOM: usize = 36;
 pub const MAX_LOBBY_ROOMS: usize = 64;
 pub const MAX_PENDING_INVITES: usize = 8;
 pub const DEFAULT_FREE_MQTT_BROKERS: &[&str] = &[
@@ -92,11 +92,35 @@ pub struct SquadStatePacket {
     #[serde(default = "def_100")]
     pub fuel_pct: f64,
     #[serde(default = "def_100")]
+    pub quantum_fuel_pct: f64,
+    #[serde(default = "def_100")]
+    pub shield_front_pct: f64,
+    #[serde(default = "def_100")]
+    pub shield_back_pct: f64,
+    #[serde(default = "def_100")]
+    pub shield_left_pct: f64,
+    #[serde(default = "def_100")]
+    pub shield_right_pct: f64,
+    #[serde(default = "def_100")]
     pub ammo_pct: f64,
     #[serde(default = "def_100")]
     pub health_pct: f64,
     #[serde(default = "def_100")]
     pub oxygen_pct: f64,
+    #[serde(default)]
+    pub missiles_remaining: u16,
+    #[serde(default)]
+    pub missiles_max: u16,
+    #[serde(default)]
+    pub weapons_summary: String,
+    #[serde(default)]
+    pub missiles_summary: String,
+    #[serde(default)]
+    pub shields_summary: String,
+    #[serde(default)]
+    pub power_summary: String,
+    #[serde(default)]
+    pub telemetry_authority: String,
     #[serde(default = "def_scm")]
     pub master_mode: String,
     #[serde(default = "def_patrol")]
@@ -115,6 +139,51 @@ pub struct SquadStatePacket {
     pub kos_alert_handle: String,
     #[serde(default = "now_epoch")]
     pub timestamp: f64,
+}
+
+impl Default for SquadStatePacket {
+    fn default() -> Self {
+        Self {
+            peer_id: String::new(),
+            callsign: String::new(),
+            pilot_name: def_pilot(),
+            ship_name: def_ship(),
+            ship_class: def_class(),
+            squad: def_squad(),
+            role: def_role(),
+            planet: def_planet(),
+            zone: def_zone(),
+            orbit_angle_rad: 0.0,
+            orbit_radius: def_orbit_r(),
+            shields_pct: 100.0,
+            hull_pct: 100.0,
+            fuel_pct: 100.0,
+            quantum_fuel_pct: 100.0,
+            shield_front_pct: 100.0,
+            shield_back_pct: 100.0,
+            shield_left_pct: 100.0,
+            shield_right_pct: 100.0,
+            ammo_pct: 100.0,
+            health_pct: 100.0,
+            oxygen_pct: 100.0,
+            missiles_remaining: 0,
+            missiles_max: 0,
+            weapons_summary: String::new(),
+            missiles_summary: String::new(),
+            shields_summary: String::new(),
+            power_summary: String::new(),
+            telemetry_authority: String::new(),
+            master_mode: def_scm(),
+            status: def_patrol(),
+            under_fire: false,
+            radar_locked: false,
+            incoming_missile: false,
+            incapacitated: false,
+            shard_id: String::new(),
+            kos_alert_handle: String::new(),
+            timestamp: now_epoch(),
+        }
+    }
 }
 
 fn def_pilot() -> String { "Pilot".into() }
@@ -147,7 +216,26 @@ impl SquadStatePacket {
         self.status = sanitize_squad_token(&self.status, 24);
         self.shard_id = sanitize_squad_token(&self.shard_id, 48);
         self.kos_alert_handle = sanitize_squad_token(&self.kos_alert_handle, 32);
-        for v in [self.shields_pct, self.hull_pct, self.fuel_pct, self.ammo_pct, self.health_pct, self.oxygen_pct] {
+        self.weapons_summary = sanitize_squad_token(&self.weapons_summary, 140);
+        self.missiles_summary = sanitize_squad_token(&self.missiles_summary, 120);
+        self.shields_summary = sanitize_squad_token(&self.shields_summary, 80);
+        self.power_summary = sanitize_squad_token(&self.power_summary, 48);
+        self.telemetry_authority = sanitize_squad_token(&self.telemetry_authority, 32);
+        self.missiles_remaining = self.missiles_remaining.min(512);
+        self.missiles_max = self.missiles_max.min(512);
+        for v in [
+            self.shields_pct,
+            self.hull_pct,
+            self.fuel_pct,
+            self.quantum_fuel_pct,
+            self.shield_front_pct,
+            self.shield_back_pct,
+            self.shield_left_pct,
+            self.shield_right_pct,
+            self.ammo_pct,
+            self.health_pct,
+            self.oxygen_pct,
+        ] {
             if !(0.0..=100.0).contains(&v) {
                 return Err("Telemetry percentage out of [0, 100] bounds.".into());
             }
@@ -718,9 +806,21 @@ fn ingest_encrypted_wire_bytes(client: &EncryptedLobbyClient, norm_code: &str, r
                 shields_pct: pkt.shields_pct,
                 hull_pct: pkt.hull_pct,
                 fuel_pct: pkt.fuel_pct,
+                quantum_fuel_pct: pkt.quantum_fuel_pct,
+                shield_front_pct: pkt.shield_front_pct,
+                shield_back_pct: pkt.shield_back_pct,
+                shield_left_pct: pkt.shield_left_pct,
+                shield_right_pct: pkt.shield_right_pct,
                 ammo_pct: pkt.ammo_pct,
                 health_pct: pkt.health_pct,
                 oxygen_pct: pkt.oxygen_pct,
+                missiles_remaining: pkt.missiles_remaining,
+                missiles_max: pkt.missiles_max,
+                weapons_summary: pkt.weapons_summary.clone(),
+                missiles_summary: pkt.missiles_summary.clone(),
+                shields_summary: pkt.shields_summary.clone(),
+                power_summary: pkt.power_summary.clone(),
+                telemetry_authority: pkt.telemetry_authority.clone(),
                 status: pkt.status.clone(),
                 under_fire: pkt.under_fire,
                 incoming_missile: pkt.incoming_missile,
@@ -738,7 +838,9 @@ fn ingest_encrypted_wire_bytes(client: &EncryptedLobbyClient, norm_code: &str, r
     }
 }
 
-fn packet_sync_sig(p: &SquadStatePacket) -> (String, String, String, String, bool, bool, String) {
+fn packet_sync_sig(
+    p: &SquadStatePacket,
+) -> (String, String, String, String, bool, bool, String, i32, i32, u16, String) {
     (
         p.planet.clone(),
         p.zone.clone(),
@@ -747,6 +849,10 @@ fn packet_sync_sig(p: &SquadStatePacket) -> (String, String, String, String, boo
         p.under_fire,
         p.incapacitated,
         p.shard_id.clone(),
+        (p.shields_pct as i32) / 3,
+        (p.hull_pct as i32) / 3,
+        p.missiles_remaining,
+        p.weapons_summary.clone(),
     )
 }
 
@@ -803,15 +909,34 @@ impl EncryptedLobbyClient {
                     "callsign": p.callsign,
                     "pilot_name": p.pilot_name,
                     "ship_name": p.ship_name,
+                    "ship_class": p.ship_class,
+                    "squad": p.squad,
+                    "role": p.role,
                     "planet": p.planet,
                     "zone": p.zone,
                     "shard_id": p.shard_id,
                     "status": p.status,
                     "shields_pct": p.shields_pct,
+                    "shield_front_pct": p.shield_front_pct,
+                    "shield_back_pct": p.shield_back_pct,
+                    "shield_left_pct": p.shield_left_pct,
+                    "shield_right_pct": p.shield_right_pct,
                     "hull_pct": p.hull_pct,
                     "fuel_pct": p.fuel_pct,
+                    "quantum_fuel_pct": p.quantum_fuel_pct,
                     "ammo_pct": p.ammo_pct,
                     "health_pct": p.health_pct,
+                    "oxygen_pct": p.oxygen_pct,
+                    "missiles_remaining": p.missiles_remaining,
+                    "missiles_max": p.missiles_max,
+                    "weapons_summary": p.weapons_summary,
+                    "missiles_summary": p.missiles_summary,
+                    "shields_summary": p.shields_summary,
+                    "power_summary": p.power_summary,
+                    "telemetry_authority": p.telemetry_authority,
+                    "under_fire": p.under_fire,
+                    "incoming_missile": p.incoming_missile,
+                    "incapacitated": p.incapacitated,
                     "last_seen": p.timestamp,
                 })
             })
@@ -826,6 +951,7 @@ impl EncryptedLobbyClient {
         json!({
             "active": active,
             "connected": connected,
+            "simulated": guard.role == "sim_host",
             "role": guard.role,
             "invite_code": code_out,
             "invite_code_masked": if active { Self::mask_code(&guard.invite_code) } else { String::new() },
@@ -951,7 +1077,7 @@ impl EncryptedLobbyClient {
                                 g.active_broker = broker_url.clone();
                             }
                             let (mut write, mut read) = ws_stream.split();
-                            let mut last_sig: Option<(String, String, String, String, bool, bool, String)> = None;
+                            let mut last_sig = None;
                             let mut last_send_ts = 0.0f64;
                             let mut last_ping = tokio::time::Instant::now();
                             let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
@@ -1065,6 +1191,282 @@ impl EncryptedLobbyClient {
         });
 
         Ok(self.status_json(role == "host"))
+    }
+
+    /// Simulates an active encrypted wingman party ("duo", "trio", "org_24") over
+    /// real loopback AES-256-GCM packets so pilots can test squad HUD scaling, buddy ship views,
+    /// and LLM tactical queries end-to-end without waiting on friends online.
+    pub fn start_simulated_party(self: &Arc<Self>, preset: &str, shard_hint: &str) -> Result<Value, String> {
+        let mode = preset.trim().to_lowercase();
+        if matches!(mode.as_str(), "clear" | "off" | "stop" | "leave") {
+            return Ok(self.leave());
+        }
+        self.leave();
+
+        let code = generate_invite_code();
+        let norm = normalize_invite_code(&code);
+        let (room_token, _) = derive_lobby_keys(&norm)?;
+        let eff_shard = if shard_hint.trim().is_empty() {
+            "pub_us_sim_1".to_string()
+        } else {
+            shard_hint.trim().to_string()
+        };
+
+        let mut base_peers = vec![
+            SquadStatePacket {
+                peer_id: "sim_peer_maverick".into(),
+                callsign: "MAVERICK".into(),
+                pilot_name: "Alex".into(),
+                ship_name: "Aegis Gladius".into(),
+                ship_class: "Light Fighter".into(),
+                squad: "Alpha Wing".into(),
+                role: "WINGMAN".into(),
+                planet: "Crusader".into(),
+                zone: "Grim HEX Asteroid Belt (Yela)".into(),
+                orbit_angle_rad: 0.55,
+                orbit_radius: 1.45,
+                shields_pct: 68.0,
+                shield_front_pct: 52.0,
+                shield_back_pct: 84.0,
+                shield_left_pct: 68.0,
+                shield_right_pct: 68.0,
+                hull_pct: 89.0,
+                fuel_pct: 76.0,
+                quantum_fuel_pct: 81.0,
+                ammo_pct: 74.0,
+                health_pct: 96.0,
+                oxygen_pct: 100.0,
+                missiles_remaining: 6,
+                missiles_max: 10,
+                weapons_summary: "3x CF-337 Panther Laser Repeater (S3)".into(),
+                missiles_summary: "4/8 Ignite II (S2 IR) + 2/2 TaskForce I (S1 EM)".into(),
+                shields_summary: "2x FR-66 (S1 Military)".into(),
+                power_summary: "COMBAT W50/T25/S25".into(),
+                telemetry_authority: "party_sim".into(),
+                master_mode: "SCM".into(),
+                status: "UNDER FIRE".into(),
+                under_fire: true,
+                radar_locked: true,
+                incoming_missile: false,
+                incapacitated: false,
+                shard_id: eff_shard.clone(),
+                ..SquadStatePacket::default()
+            },
+            SquadStatePacket {
+                peer_id: "sim_peer_valkyrie2".into(),
+                callsign: "VALKYRIE-2".into(),
+                pilot_name: "Jordan".into(),
+                ship_name: "Anvil Carrack".into(),
+                ship_class: "Expedition Sub-Cap".into(),
+                squad: "Alpha Wing".into(),
+                role: "SUPPORT".into(),
+                planet: "Hurston".into(),
+                zone: "Everus Harbor".into(),
+                orbit_angle_rad: 2.35,
+                orbit_radius: 1.75,
+                shields_pct: 100.0,
+                shield_front_pct: 100.0,
+                shield_back_pct: 100.0,
+                shield_left_pct: 100.0,
+                shield_right_pct: 100.0,
+                hull_pct: 100.0,
+                fuel_pct: 91.0,
+                quantum_fuel_pct: 94.0,
+                ammo_pct: 100.0,
+                health_pct: 100.0,
+                oxygen_pct: 100.0,
+                missiles_remaining: 0,
+                missiles_max: 0,
+                weapons_summary: "4x Dual M6A Laser Cannon Turrets (S4)".into(),
+                missiles_summary: "None (C8X Pisces & Ursa Medivac embarked)".into(),
+                shields_summary: "2x Rampart (S3 Industrial)".into(),
+                power_summary: "BALANCED W33/T34/S33".into(),
+                telemetry_authority: "party_sim".into(),
+                master_mode: "SCM".into(),
+                status: "PATROL".into(),
+                under_fire: false,
+                shard_id: eff_shard.clone(),
+                ..SquadStatePacket::default()
+            },
+        ];
+
+        if matches!(mode.as_str(), "trio" | "org_24" | "org" | "24" | "org_30") {
+            base_peers.push(SquadStatePacket {
+                peer_id: "sim_peer_viper3".into(),
+                callsign: "VIPER-3".into(),
+                pilot_name: "Sam".into(),
+                ship_name: "Drake Cutlass Black".into(),
+                ship_class: "Medium Fighter".into(),
+                squad: "Alpha Wing".into(),
+                role: "GUNSHIP".into(),
+                planet: "Bloom".into(),
+                zone: "Orbituary (Pyro III)".into(),
+                orbit_angle_rad: 4.1,
+                orbit_radius: 1.65,
+                shields_pct: 41.0,
+                shield_front_pct: 28.0,
+                shield_back_pct: 52.0,
+                shield_left_pct: 42.0,
+                shield_right_pct: 42.0,
+                hull_pct: 74.0,
+                fuel_pct: 64.0,
+                quantum_fuel_pct: 58.0,
+                ammo_pct: 50.0,
+                health_pct: 82.0,
+                oxygen_pct: 98.0,
+                missiles_remaining: 8,
+                missiles_max: 16,
+                weapons_summary: "4x Attrition-3 Repeater + 2x CF-227 Badger Turret".into(),
+                missiles_summary: "8/16 Arrestor III (S3 Cross-Section)".into(),
+                shields_summary: "1x Umbra (S2 Stealth)".into(),
+                power_summary: "SHIELD_MAX W25/T25/S50".into(),
+                telemetry_authority: "party_sim".into(),
+                master_mode: "SCM".into(),
+                status: "UNDER FIRE".into(),
+                under_fire: true,
+                incoming_missile: true,
+                shard_id: eff_shard.clone(),
+                ..SquadStatePacket::default()
+            });
+        }
+
+        if matches!(mode.as_str(), "org_24" | "org" | "24" | "org_30") {
+            let target_count: usize = if mode == "org_30" { 30 } else { 24 };
+            let roster = [
+                ("APOLLO", "Drake Corsair", "Gunship", "Bravo Wing", "ESCORT", "Crusader", "Seraphim Station", "4x M7A + 2x M6A Laser Cannon", "8/8 Strikeforce II (S2)", "1x FR-76 (S2)"),
+                ("NOVA", "RSI Scorpius", "Heavy Fighter", "Bravo Wing", "INTERCEPT", "Crusader", "Daymar Orbit", "8x CF-337 Panther (S3)", "16/16 Marksman I (S1)", "1x FR-76 (S2)"),
+                ("REAPER", "Aegis Vanguard Warden", "Heavy Fighter", "Bravo Wing", "INTERCEPT", "Hurston", "Lorville Airspace", "1x AD5B + 4x GVSR Repeaters", "12/16 Ignite II (S2)", "2x FR-76 (S2)"),
+                ("TALON", "Anvil F7A Hornet Mk II", "Medium Fighter", "Heavy Escort", "STRIKER", "Crusader", "Yela Belt", "2x C-788 + 4x CF-337 Panther", "4/8 Thunderbolts (S3)", "2x Palisade (S1)"),
+                ("GHOST", "Aegis Eclipse", "Stealth Bomber", "Heavy Escort", "TORP", "Yela", "Grim HEX Vicinity", "2x CF-227 Badger (S2)", "3/3 Argos IX Torpedo (S9)", "2x Mirage (S1)"),
+                ("ATLAS-9", "Crusader C2 Hercules", "Heavy Freight", "Logi Wing", "CARGO", "Hurston", "Everus Harbor", "2x M7A Laser Cannon", "None (696 SCU Cargo)", "2x FR-86 (S3)"),
+                ("MERLIN-1", "RSI Zeus ES", "Expedition", "Logi Wing", "RECON", "MicroTech", "Port Tressler", "2x M6A Laser Cannon (S4)", "4/4 Viper III (S3)", "3x Trenta (S2)"),
+                ("HYDRA-4", "Aegis Redeemer", "Gunship", "Heavy Escort", "GUNSHIP", "ArcCorp", "Baijini Point", "4x M7A Gatling Turrets (S5)", "16/16 Pioneer I (S1)", "2x FR-86 (S3)"),
+                ("ORION-2", "ARGO MOLE", "Mining", "Logi Wing", "MINING", "Hurston", "HUR-L1 Halo Belt", "3x Helix II Mining Lasers", "None (96 SCU Ore)", "2x Banu Sukoran (S2)"),
+                ("AEGIS-7", "RSI Polaris", "Capital", "Heavy Escort", "FLAGSHIP", "Crusader", "Orison Low Orbit", "1x Dual S6 + 4x Quad S4 Turrets", "24/28 S10 Torpedoes + 32x S3", "4x Capital Citadel"),
+                ("KESTREL", "Anvil Arrow", "Light Fighter", "Bravo Wing", "SCOUT", "MicroTech", "New Babbage", "3x CF-337 Panther (S3)", "2/4 Arrow I (S1)", "1x FR-66 (S1)"),
+                ("ZEPHYR", "Origin 400i", "Touring", "Logi Wing", "LOGISTICS", "ArcCorp", "Area18 Approach", "2x CF-447 Rhino (S4)", "16/16 Dominator II (S2)", "1x Rampart (S3)"),
+                ("RANGER-5", "Anvil Terrapin", "Scanner", "Logi Wing", "DROPSHIP", "Hurston", "Aberdeen Orbit", "2x M4A Laser Cannon", "None", "2x Palisade (S2)"),
+                ("SOLARIS", "Aegis Retaliator", "Heavy Bomber", "Heavy Escort", "TORP", "Bloom", "Orbituary Station", "5x Dual CF-337 Turrets", "6/6 Typhoons (S9 Torp)", "2x FR-76 (S2)"),
+                ("FROST", "Crusader Ares Ion", "Heavy Fighter", "Bravo Wing", "ANTI-CAP", "Terminus", "Ruin Station", "1x SF7E Laser Cannon (S7)", "12/12 Viper III (S3)", "2x Rampart (S2)"),
+                ("WARDEN-6", "Drake Vulture", "Salvage", "Logi Wing", "SALVAGE", "Yela", "Crusader Debris Field", "2x Abrade + 2x Cinch Scrapers", "None", "2x Palisade (S1)"),
+                ("ECHO-8", "Aegis Avenger Titan", "Light Freight", "Alpha Wing", "ESCORT", "Hurston", "LOR-L2 Corridor", "1x AD4B + 2x CF-337 Panther", "4/4 TaskForce I (S1)", "2x FR-66 (S1)"),
+                ("SPECTRE", "Esperia Talon", "Light Fighter", "Bravo Wing", "SCOUT", "MicroTech", "Calliope Ring", "2x C-788 Ballistic Cannon", "4/4 Pioneer I (S1)", "2x Veils (S1)"),
+                ("TITAN-1", "Anvil Liberator", "Carrier", "Logi Wing", "CARRIER", "Hurston", "Everus Orbit", "2x Dual S4 Turret + PDC", "Light Defensive Racks", "3x 7SA Concord (S3)"),
+                ("PHOENIX", "RSI Constellation Andromeda", "Gunship", "Heavy Escort", "ESCORT", "Crusader", "Cellin Approach", "4x M7A Laser Cannon (S5)", "24/24 Marksman I + 28/28 Rattler", "1x Citadel (S3)"),
+                ("DRIFT-11", "Mirai Guardian", "Heavy Fighter", "Bravo Wing", "INTERCEPT", "Crusader", "Seraphim Holding", "2x M7A Laser Cannon (S5)", "16/16 TaskForce I (S1)", "1x FR-76 (S2)"),
+                ("COMET-12", "Misc Prospector", "Mining", "Logi Wing", "MINING", "Yela", "Aaron Halo Sector 4", "1x Helix I Mining Laser", "None", "2x Veils (S1)"),
+                ("SIREN-14", "Cutlass Red", "Medical", "Logi Wing", "MEDEVAC", "Crusader", "Yela Asteroid Belt", "2x CF-337 Panther (S3)", "Tier 3 MedBeds Active", "1x FR-76 (S2)"),
+                ("BASTION", "Aegis Hammerhead", "Corvette", "Heavy Escort", "AA-SCREEN", "Crusader", "Grim HEX Blockade", "24x CF-447 Rhino (S4 Quad)", "32/32 Thunderbolt III (S3)", "2x Parapet (S3)"),
+                ("RAVEN-15", "Crusader Spirit C1", "Cargo", "Logi Wing", "LOGISTICS", "Hurston", "Dupree Industrial", "4x CF-337 Panther (S3)", "8/8 Ignite II (S2)", "1x Palisade (S2)"),
+                ("VULCAN-2", "Anvil Carrack Expedition", "Expedition", "Logi Wing", "MEDEVAC", "Pyro", "Stanton-Pyro Jump Gate", "4x Dual M6A Turrets (S4)", "Tier 2 MedBed Active", "2x Rampart (S3)"),
+                ("LYNX-19", "Crusader Ares Inferno", "Heavy Fighter", "Heavy Escort", "STRIKER", "Crusader", "Yela Belt", "1x SF7B Ballistic Gatling (S7)", "10/12 Marksman I (S1)", "2x FR-76 (S2)"),
+            ];
+            for (idx, (cs, ship, cls, sq, rl, pl, zn, wpn, msl, shd)) in roster.into_iter().enumerate() {
+                if base_peers.len() >= target_count {
+                    break;
+                }
+                let is_distress = idx == 4;
+                let is_incap = idx == 13;
+                let sh_pct = if is_distress { 22.0 } else if is_incap { 0.0 } else { 88.0 + ((idx * 3) % 12) as f64 };
+                let hl_pct = if is_distress { 61.0 } else if is_incap { 18.0 } else { 94.0 + (idx % 6) as f64 };
+                let hp_pct = if is_incap { 0.0 } else if is_distress { 75.0 } else { 100.0 };
+                base_peers.push(SquadStatePacket {
+                    peer_id: format!("sim_org_{idx:02}"),
+                    callsign: cs.into(),
+                    pilot_name: format!("Pilot-{:02}", idx + 4),
+                    ship_name: ship.into(),
+                    ship_class: cls.into(),
+                    squad: sq.into(),
+                    role: rl.into(),
+                    planet: pl.into(),
+                    zone: zn.into(),
+                    orbit_angle_rad: ((idx as f64) * 0.65) % std::f64::consts::TAU,
+                    orbit_radius: 1.45 + ((idx % 4) as f64) * 0.28,
+                    shields_pct: sh_pct,
+                    shield_front_pct: sh_pct,
+                    shield_back_pct: sh_pct,
+                    shield_left_pct: sh_pct,
+                    shield_right_pct: sh_pct,
+                    hull_pct: hl_pct,
+                    fuel_pct: 74.0 + ((idx * 5) % 24) as f64,
+                    quantum_fuel_pct: 79.0 + ((idx * 7) % 20) as f64,
+                    ammo_pct: 82.0,
+                    health_pct: hp_pct,
+                    oxygen_pct: if is_incap { 44.0 } else { 100.0 },
+                    missiles_remaining: if msl.starts_with("None") || msl.starts_with("Tier") { 0 } else { 12 },
+                    missiles_max: if msl.starts_with("None") || msl.starts_with("Tier") { 0 } else { 16 },
+                    weapons_summary: wpn.into(),
+                    missiles_summary: msl.into(),
+                    shields_summary: shd.into(),
+                    power_summary: "BALANCED W33/T34/S33".into(),
+                    telemetry_authority: "party_sim".into(),
+                    master_mode: "SCM".into(),
+                    status: if is_incap { "INCAPACITATED" } else if is_distress { "DISTRESS" } else { "PATROL" }.into(),
+                    under_fire: is_distress || is_incap,
+                    incapacitated: is_incap,
+                    shard_id: eff_shard.clone(),
+                    ..SquadStatePacket::default()
+                });
+            }
+        }
+
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        *self.stop_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop_tx);
+        self.packets_sent.store(base_peers.len() as u64, Ordering::Relaxed);
+        self.packets_received.store(0, Ordering::Relaxed);
+        self.packets_rejected.store(0, Ordering::Relaxed);
+        self.connected.store(true, Ordering::Relaxed);
+        self.active.store(true, Ordering::Relaxed);
+
+        {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.role = "sim_host".into();
+            g.invite_code = norm.clone();
+            g.room_token = room_token;
+            g.relay_url = "internet_free".into();
+            g.active_broker = "loopback_aes256gcm_sim".into();
+            g.last_error = None;
+        }
+
+        // Initial synchronous AES-256-GCM loopback ingestion so HTTP response returns immediately populated
+        let now_ts = now_epoch();
+        for p in &mut base_peers {
+            p.timestamp = now_ts;
+            if let Ok(wire) = encrypt_state_packet(p, &norm) {
+                let raw = wire.to_string().into_bytes();
+                ingest_encrypted_wire_bytes(self, &norm, &raw);
+            }
+        }
+
+        // Keep simulated encrypted packets refreshing every 4s until stopped
+        let client_arc = Arc::clone(self);
+        let room_code = norm.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(std::time::Duration::from_secs(4));
+            iv.tick().await;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = iv.tick() => {
+                        if !client_arc.active.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let ts = now_epoch();
+                        for (idx, p) in base_peers.iter_mut().enumerate() {
+                            p.timestamp = ts;
+                            p.orbit_angle_rad = (p.orbit_angle_rad + 0.035 + (idx as f64) * 0.002) % std::f64::consts::TAU;
+                            if let Ok(wire) = encrypt_state_packet(p, &room_code) {
+                                let raw = wire.to_string().into_bytes();
+                                ingest_encrypted_wire_bytes(&client_arc, &room_code, &raw);
+                            }
+                        }
+                        client_arc.packets_sent.fetch_add(base_peers.len() as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+
+        Ok(self.status_json(true))
     }
 }
 

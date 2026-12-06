@@ -1968,6 +1968,63 @@ impl ShipyardCatalog {
             cart_txt
         )
     }
+
+    /// Concise combat & defense loadout digest used to synchronize equipped guns,
+    /// missile racks, shields, and chassis class over E2E party telemetry packets.
+    pub fn summarize_ship_combat_loadout(
+        &self,
+        store: &MemoryStore,
+        ship_name: &str,
+        planet: &str,
+    ) -> (String, String, String, String, u16) {
+        let trimmed = ship_name.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("On Foot / Unknown") {
+            return (String::new(), String::new(), String::new(), String::new(), 0);
+        }
+        let Some(spec) = self.resolve_ship_if_known_offline(store, trimmed, planet) else {
+            return (String::new(), String::new(), String::new(), String::new(), 0);
+        };
+
+        let mut guns = Vec::new();
+        let mut missiles = Vec::new();
+        let mut shields = Vec::new();
+        let mut total_missiles: u16 = 0;
+
+        for slot in &spec.slot_groups {
+            let cat = slot.category.to_lowercase();
+            let comp_name = slot
+                .equipped_item
+                .as_ref()
+                .map(|c| c.name.as_str())
+                .unwrap_or("Empty");
+            if cat.contains("weapon") || cat.contains("turret") {
+                guns.push(format!("{}x {} (S{})", slot.count, comp_name, slot.max_size));
+            } else if cat.contains("missile") {
+                let qty = slot.count.max(1) as u16;
+                total_missiles = total_missiles.saturating_add(qty);
+                missiles.push(format!("{}x {} (S{})", slot.count, comp_name, slot.max_size));
+            } else if cat.contains("shield") {
+                shields.push(format!("{}x {} (S{})", slot.count, comp_name, slot.max_size));
+            }
+        }
+
+        let clip = |v: Vec<String>, fallback: &str, max_len: usize| -> String {
+            let joined = if v.is_empty() {
+                fallback.to_string()
+            } else {
+                v.join(" + ")
+            };
+            joined.chars().take(max_len).collect()
+        };
+
+        (
+            spec.class_name,
+            clip(guns, "Unarmed / Utility", 136),
+            clip(missiles, "No missile racks", 116),
+            clip(shields, "Standard shield", 76),
+            total_missiles.min(512),
+        )
+    }
 }
 
 pub fn clean_component_query(raw: &str) -> String {
