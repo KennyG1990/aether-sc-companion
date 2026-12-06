@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { Crosshair, Minus, Navigation, Plus, RotateCcw, Skull, X } from "lucide-react";
+import { Crosshair, Minus, Navigation, Plus, RotateCcw, Skull, Users, X } from "lucide-react";
 import { AllyShipState, DeathMarker, HoloRouteDescriptor, ShipTelemetry } from "../types";
 import {
   attachWebGLContextGuards,
@@ -41,6 +41,8 @@ interface HoloDeck3DProps {
   holoCommand?: HologramCommand | null;
   lastDeath?: DeathMarker | null;
   localShard?: string;
+  onOpenParty?: () => void;
+  onRequestRouteToAlly?: (ally: AllyShipState) => void;
 }
 
 interface MoonDef {
@@ -294,8 +296,8 @@ const STAR_SYSTEMS: Record<StarSystemKey, StarSystemDef> = {
 function inferSystemForPlanet(rawName: string): StarSystemKey | null {
   const low = (rawName || "").trim().toLowerCase();
   if (!low) return null;
-  if (low === "stanton") return "Stanton";
-  if (low === "pyro" || low.includes("checkmate") || low.includes("orbituary") || low.includes("ruin")) return "Pyro";
+  if (low === "stanton" || low.includes("lorville") || low.includes("orison") || low.includes("area18") || low.includes("area 18") || low.includes("new babbage") || low.includes("grim hex") || low.includes("grimhex") || low.includes("seraphim") || low.includes("everus") || low.includes("baijini") || low.includes("tressler") || low.includes("hur-l") || low.includes("cru-l") || low.includes("arc-l") || low.includes("mic-l")) return "Stanton";
+  if (low === "pyro" || low.includes("checkmate") || low.includes("orbituary") || low.includes("ruin") || low.includes("patch city")) return "Pyro";
   if (low === "nyx" || low.includes("levski") || low.includes("delamar") || low.includes("glaciem")) return "Nyx";
   for (const sysKey of ["Stanton", "Pyro", "Nyx"] as StarSystemKey[]) {
     for (const b of STAR_SYSTEMS[sysKey].bodies) {
@@ -308,6 +310,66 @@ function inferSystemForPlanet(rawName: string): StarSystemKey | null {
     }
   }
   return null;
+}
+
+function resolveBodyAnchor(
+  planet: string,
+  zone: string,
+  planetPositions: Record<string, THREE.Vector3>,
+  moonPositions: Record<string, THREE.Vector3>
+): { pos: THREE.Vector3; isMoon: boolean } {
+  const hay = `${zone || ""} ${planet || ""}`.toLowerCase();
+  const moonAliases: Array<[string, string]> = [
+    ["grim hex", "Yela"],
+    ["grimhex", "Yela"],
+    ["brio", "Daymar"],
+    ["kudre", "Daymar"],
+    ["scd-1", "Daymar"],
+    ["smo-18", "MicroTech"],
+    ["norgaard", "Aberdeen"],
+    ["klescher", "Aberdeen"],
+    ["bezdek", "Arial"],
+  ];
+  for (const [alias, moonName] of moonAliases) {
+    if (hay.includes(alias) && moonPositions[moonName]) {
+      return { pos: moonPositions[moonName], isMoon: true };
+    }
+  }
+  for (const mName of Object.keys(moonPositions)) {
+    if (hay.includes(mName.toLowerCase())) {
+      return { pos: moonPositions[mName], isMoon: true };
+    }
+  }
+  const planetAliases: Array<[string, string]> = [
+    ["everus", "Hurston"],
+    ["lorville", "Hurston"],
+    ["hur-l", "Hurston"],
+    ["seraphim", "Crusader"],
+    ["orison", "Crusader"],
+    ["cru-l", "Crusader"],
+    ["baijini", "ArcCorp"],
+    ["area18", "ArcCorp"],
+    ["area 18", "ArcCorp"],
+    ["arc-l", "ArcCorp"],
+    ["tressler", "MicroTech"],
+    ["babbage", "MicroTech"],
+    ["mic-l", "MicroTech"],
+    ["checkmate", "Monox"],
+    ["orbituary", "Bloom"],
+    ["ruin", "Terminus"],
+    ["patch city", "Pyro V"],
+    ["levski", "Delamar"],
+    ["glaciem", "Glaciem Ring"],
+  ];
+  for (const [alias, pName] of planetAliases) {
+    if (hay.includes(alias) && planetPositions[pName]) {
+      return { pos: planetPositions[pName], isMoon: false };
+    }
+  }
+  if (planetPositions[planet]) {
+    return { pos: planetPositions[planet], isMoon: false };
+  }
+  return { pos: Object.values(planetPositions)[1] ?? new THREE.Vector3(0, 0, 0), isMoon: false };
 }
 
 const HOLO_PLANET_VERT = /* glsl */ `
@@ -414,6 +476,8 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   holoCommand,
   lastDeath,
   localShard,
+  onOpenParty,
+  onRequestRouteToAlly,
 }) => {
   const [viewMode, setViewMode] = useState<"fleet" | "ship">("fleet");
   const [activeSystem, setActiveSystem] = useState<StarSystemKey>(() => inferSystemForPlanet(ship.planet) || "Stanton");
@@ -1286,15 +1350,16 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         }
 
         // Own ship position (only shown in the system where the pilot actually is!)
-        const ownSys = inferSystemForPlanet(s.planet) || "Stanton";
+        const ownSys = inferSystemForPlanet(s.zone) || inferSystemForPlanet(s.planet) || "Stanton";
         ownGroup.visible = ownSys === curSys;
         if (ownGroup.visible) {
-          const ownCenter = planetPositions[s.planet] ?? Object.values(planetPositions)[1] ?? new THREE.Vector3(0, 0, 0);
+          const ownAnchor = resolveBodyAnchor(s.planet, s.zone, planetPositions, moonPositions);
+          const ownOrbitR = ownAnchor.isMoon ? 0.46 : 1.48;
           const ownAngle = t * 0.18 + 0.9;
           ownGroup.position.set(
-            ownCenter.x + Math.cos(ownAngle) * 1.48,
+            ownAnchor.pos.x + Math.cos(ownAngle) * ownOrbitR,
             0.18 + Math.sin(t * 2.0) * 0.05,
-            ownCenter.z + Math.sin(ownAngle) * 1.48
+            ownAnchor.pos.z + Math.sin(ownAngle) * ownOrbitR
           );
           ownBeacon.rotation.z = -ownAngle;
           ownGridRing1.rotation.y += 0.008;
@@ -1341,14 +1406,16 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             allyNodes.set(ally.callsign, entry);
           }
 
-          const allySys = inferSystemForPlanet(ally.planet) || "Stanton";
+          const allySys = inferSystemForPlanet(ally.zone) || inferSystemForPlanet(ally.planet) || "Stanton";
           entry.group.visible = allySys === curSys;
           if (!entry.group.visible) return;
 
-          const center = planetPositions[ally.planet] ?? Object.values(planetPositions)[1];
-          const rDist = Math.min(2.65, Math.max(1.3, ally.orbit_radius * 0.88));
-          const ax = center.x + Math.cos(ally.orbit_angle_rad) * rDist;
-          const az = center.z + Math.sin(ally.orbit_angle_rad) * rDist;
+          const anchor = resolveBodyAnchor(ally.planet, ally.zone, planetPositions, moonPositions);
+          const rDist = anchor.isMoon
+            ? 0.48
+            : Math.min(2.65, Math.max(1.3, ally.orbit_radius * 0.88));
+          const ax = anchor.pos.x + Math.cos(ally.orbit_angle_rad) * rDist;
+          const az = anchor.pos.z + Math.sin(ally.orbit_angle_rad) * rDist;
           entry.group.position.set(ax, 0.22, az);
           entry.core.rotation.y += 0.02;
           entry.outerRing.rotation.y -= 0.01;
@@ -1480,7 +1547,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
                 ap,
                 ally.callsign.toUpperCase(),
                 isAlert ? "alert" : "ally",
-                ally.ship_name,
+                ally.ship_name ? `${ally.ship_name} · ${ally.zone || ally.planet}` : (ally.zone || ally.planet),
                 0.56
               );
             }
@@ -1601,6 +1668,11 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         <button className={`btn ${viewMode === "ship" ? "active" : ""}`} onClick={() => setViewMode("ship")}>
           Own Ship
         </button>
+        {onOpenParty && (
+          <button className="btn active" onClick={onOpenParty} title="Open Party & Friend Codes">
+            <Users size={12} /> Party{fleet.length > 0 ? ` (${fleet.length})` : ""}
+          </button>
+        )}
         {lastDeath && (
           <button
             className="btn danger"
@@ -1713,6 +1785,17 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
               {selectedAlly.zone} · SHD {Number(selectedAlly.shields_pct ?? 0).toFixed(0)}% · HULL {Number(selectedAlly.hull_pct ?? 0).toFixed(0)}%
             </div>
+            {onRequestRouteToAlly && (
+              <div style={{ marginTop: 6 }}>
+                <button
+                  className="btn active"
+                  style={{ fontSize: 10.5, padding: "4px 8px" }}
+                  onClick={() => onRequestRouteToAlly(selectedAlly)}
+                >
+                  <Navigation size={11} /> Plot Route to {selectedAlly.callsign}
+                </button>
+              </div>
+            )}
           </div>
         )}
 

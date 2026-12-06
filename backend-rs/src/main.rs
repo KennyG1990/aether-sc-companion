@@ -47,7 +47,10 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::cors::CorsLayer;
 
-use crate::config::{resolve_data_dir, resolve_resource_path, AetherConfig, PersonaProfile, VALID_ORB_STYLES};
+use crate::config::{
+    generate_friend_code, resolve_data_dir, resolve_resource_path, AetherConfig, PersonaProfile,
+    VALID_ORB_STYLES,
+};
 use crate::desktop::{DesktopCommand, DesktopUiState};
 use crate::installer::{
     enable_grpc_env_hkcu, get_desktop_shortcut_path, get_install_status,
@@ -64,14 +67,15 @@ use crate::llm::router::{
     process_chat_turn, run_calibration_sequence, ToolContext,
 };
 use crate::network::lobby::{
-    generate_invite_code, EncryptedLobbyClient, EncryptedLobbyRelayHub, SquadStatePacket,
+    derive_friend_inbox_keys, generate_invite_code, normalize_invite_code, EncryptedLobbyClient,
+    EncryptedLobbyRelayHub, FriendInboxService, FriendPartyInvite, SquadStatePacket,
 };
 use crate::network::p2p_mesh::P2pSquadMesh;
 use crate::rag::compiler::compile_turn_prompt;
 use crate::rag::store::{parse_markdown_api_sections, MemoryStore, TradePlanRecord};
 use crate::security::{
     allowed_local_origins_for_port, escape_html, is_allowed_browser_origin_for_port,
-    is_allowed_host_header, is_loopback_endpoint, SlidingWindowRateLimiter,
+    is_allowed_host_header, is_loopback_endpoint, is_valid_relay_url, SlidingWindowRateLimiter,
     MAX_AUDIO_UPLOAD_BYTES,
 };
 use crate::telemetry::actions::ActionExecutor;
@@ -82,7 +86,7 @@ use crate::telemetry::grpc_stream::{apply_cig_delta_to_ship, stream_once_over_h2
 use crate::telemetry::hosas::HosasManager;
 use crate::telemetry::keybinds::ActionMapsProfile;
 use crate::telemetry::sandbox_ops::{execute_cockpit_macro, FixerSandboxManager, QuantumBridgeRadio, COCKPIT_VOICE_MACROS};
-use crate::telemetry::simulator::TelemetrySimulator;
+use crate::telemetry::simulator::{AllyShipState, TelemetrySimulator};
 use crate::telemetry::tactical::{
     analyze_combat_threat, analyze_mining_rock, calculate_crew_payout_split,
     calculate_klescher_parole, plan_quantum_route, QuantaniumTimer,
@@ -120,6 +124,7 @@ struct AppState {
     radio: Mutex<QuantumBridgeRadio>,
     lobby_hub: EncryptedLobbyRelayHub,
     lobby: Arc<EncryptedLobbyClient>,
+    friend_inbox: Arc<FriendInboxService>,
     uex: UexTradeAdvisor,
     shipyard: Arc<ShipyardCatalog>,
     spotify: SpotifyController,
@@ -159,7 +164,8 @@ impl AppState {
         let grpc = GrpcBridge::new_lazy(cfg.grpc_target.clone(), cfg.star_citizen_exe_path.clone());
         let hosas = HosasManager::new(cfg.hosas_ptt_device.clone(), cfg.hosas_ptt_button);
         let executor = Arc::new(ActionExecutor::new(Arc::clone(&store)));
-        let lobby = EncryptedLobbyClient::new(format!("ws://127.0.0.1:{port}"));
+        let lobby = EncryptedLobbyClient::new("internet_free".to_string());
+        let friend_inbox = FriendInboxService::new();
         let voice = VoiceEngine::new(&cfg.player2_game_key);
         let shipyard = Arc::new(ShipyardCatalog::new());
         shipyard.load_from_sqlite(&store);
@@ -185,6 +191,7 @@ impl AppState {
             radio: Mutex::new(QuantumBridgeRadio::default()),
             lobby_hub: EncryptedLobbyRelayHub::default(),
             lobby,
+            friend_inbox,
             uex: UexTradeAdvisor::default(),
             shipyard,
             spotify: SpotifyController::default(),
@@ -250,6 +257,74 @@ impl AppState {
             }
         }
         self.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.planet.clone()
+    }
+
+    fn effective_fleet(&self) -> Vec<AllyShipState> {
+        let lobby_on = self.lobby.is_active();
+        let p2p_on = self.p2p_mesh.is_active();
+        if lobby_on || p2p_on {
+            let mut merged: Vec<AllyShipState> = Vec::new();
+            for a in self
+                .lobby
+                .live_peer_allies()
+                .into_iter()
+                .chain(self.p2p_mesh.live_peer_allies().into_iter())
+            {
+                if !merged.iter().any(|m| m.callsign.eq_ignore_ascii_case(&a.callsign)) {
+                    merged.push(a);
+                }
+            }
+            merged
+        } else {
+            self.simulator.lock().unwrap_or_else(|e| e.into_inner()).allies.clone()
+        }
+    }
+
+    fn effective_local_location(&self) -> Value {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut ship = self.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.clone();
+        {
+            let gs = self.grpc_stream.lock().unwrap_or_else(|e| e.into_inner());
+            if gs.is_live_recent(3.0) {
+                if let Some(ref delta) = gs.last_delta {
+                    let _ = apply_cig_delta_to_ship(&mut ship, delta);
+                }
+            }
+        }
+        let gl = self.gamelog.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = cfg.telemetry_mode.trim().to_lowercase();
+        let use_live = mode != "sandbox" && mode != "simulator_only";
+        let planet = if use_live
+            && !gl.detected_planet.trim().is_empty()
+            && !gl.detected_planet.eq_ignore_ascii_case("Stanton")
+            && !gl.detected_planet.eq_ignore_ascii_case("Unknown")
+        {
+            gl.detected_planet.clone()
+        } else {
+            ship.planet.clone()
+        };
+        let zone = if use_live && !gl.detected_zone.trim().is_empty() {
+            gl.detected_zone.clone()
+        } else {
+            ship.zone.clone()
+        };
+        let ship_nm = {
+            let explicit = cfg.ship_name.trim();
+            if !explicit.is_empty() && !explicit.eq_ignore_ascii_case("Unknown") {
+                explicit.to_string()
+            } else if use_live && !gl.detected_ship.trim().is_empty() {
+                gl.detected_ship.clone()
+            } else {
+                String::new()
+            }
+        };
+        json!({
+            "planet": planet,
+            "zone": zone,
+            "ship_name": ship_nm,
+            "shard_id": gl.detected_shard,
+            "in_quantum": gl.in_quantum,
+        })
     }
 
     fn tool_ctx(&self) -> ToolContext<'_> {
@@ -353,7 +428,7 @@ async fn request_security_guard(State(st): State<Arc<AppState>>, req: Request, n
 async fn api_health(State(st): State<Arc<AppState>>) -> Json<Value> {
     let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let grpc = st.effective_game_link();
-    let fleet_count = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).allies.len() + st.lobby.live_peer_allies().len();
+    let fleet_count = st.effective_fleet().len();
     let hosas_count = st.hosas.status_json()["device_count"].as_u64().unwrap_or(0);
     Json(json!({
         "name": "AETHER",
@@ -454,6 +529,16 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
                     .into_response();
             }
         }
+        if let Some(cu) = obj.get("custom_relay_url").and_then(Value::as_str) {
+            let trimmed = cu.trim();
+            if !trimmed.is_empty() && !is_valid_relay_url(trimmed) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"detail": "Invalid custom_relay_url (must use wss:// or local ws://)."})),
+                )
+                    .into_response();
+            }
+        }
 
         let mut sc_path_changed = false;
         let mut new_sc_path = String::new();
@@ -533,6 +618,15 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             }
             if let Some(s) = obj.get("local_whisper_model_path").and_then(Value::as_str) {
                 cfg.local_whisper_model_path = s.trim().to_string();
+            }
+            if let Some(s) = obj.get("party_relay_mode").and_then(Value::as_str) {
+                let m = s.trim().to_lowercase();
+                if matches!(m.as_str(), "internet_free" | "custom_ws" | "p2p_udp") {
+                    cfg.party_relay_mode = m;
+                }
+            }
+            if let Some(s) = obj.get("custom_relay_url").and_then(Value::as_str) {
+                cfg.custom_relay_url = s.trim().to_string();
             }
             st.hosas.set_ptt_binding(cfg.hosas_ptt_device.clone(), cfg.hosas_ptt_button);
             cfg.save_to_disk();
@@ -1573,8 +1667,7 @@ fn compile_for_turn(st: &AppState, msg: &str) -> crate::rag::compiler::CompiledP
     if !active_planet.is_empty() && ship.source == "simulator" {
         ship.planet = active_planet.clone();
     }
-    let mut fleet = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).allies.clone();
-    fleet.extend(st.lobby.live_peer_allies());
+    let fleet = st.effective_fleet();
     let hist = st.chat_history.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let gstatus = st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).status_json();
     let clk = cfg.current_clock_info();
@@ -2467,26 +2560,80 @@ async fn api_lobby_leave(State(st): State<Arc<AppState>>) -> Json<Value> {
 
 fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option<&str>) -> SquadStatePacket {
     let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let ship = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.clone();
-    let shard = st.gamelog.lock().unwrap_or_else(|e| e.into_inner()).detected_shard.clone();
+    let mut ship = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.clone();
+    {
+        let gs = st.grpc_stream.lock().unwrap_or_else(|e| e.into_inner());
+        if gs.is_live_recent(3.0) {
+            if let Some(ref delta) = gs.last_delta {
+                let _ = apply_cig_delta_to_ship(&mut ship, delta);
+            }
+        }
+    }
+    let (gl_planet, gl_zone, gl_ship, shard, in_qt) = {
+        let gl = st.gamelog.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            gl.detected_planet.clone(),
+            gl.detected_zone.clone(),
+            gl.detected_ship.clone(),
+            gl.detected_shard.clone(),
+            gl.in_quantum,
+        )
+    };
+    let mode = cfg.telemetry_mode.trim().to_lowercase();
+    let use_live = mode != "sandbox" && mode != "simulator_only";
+    let planet = if use_live
+        && !gl_planet.trim().is_empty()
+        && !gl_planet.eq_ignore_ascii_case("Stanton")
+        && !gl_planet.eq_ignore_ascii_case("Unknown")
+    {
+        gl_planet
+    } else {
+        ship.planet.clone()
+    };
+    let zone = if use_live && !gl_zone.trim().is_empty() {
+        gl_zone
+    } else {
+        ship.zone.clone()
+    };
+    let active_ship = {
+        let explicit = cfg.ship_name.trim();
+        if !explicit.is_empty() && !explicit.eq_ignore_ascii_case("Unknown") {
+            explicit.to_string()
+        } else if use_live && !gl_ship.trim().is_empty() && !gl_ship.eq_ignore_ascii_case("Unknown") {
+            gl_ship
+        } else {
+            "On Foot / Unknown".to_string()
+        }
+    };
+    let angle_seed: u64 = peer_id
+        .bytes()
+        .fold(1337u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+    let orbit_angle_rad = ((angle_seed % 628) as f64) / 100.0;
     let avg_s = (ship.shields.front + ship.shields.back + ship.shields.left + ship.shields.right) / 4.0;
     let chosen_cs = callsign_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or(cfg.pilot_callsign);
+    let status = if in_qt {
+        "QUANTUM"
+    } else if ship.under_fire {
+        "DISTRESS"
+    } else {
+        "PATROL"
+    };
     let raw = SquadStatePacket {
         peer_id: peer_id.into(),
         callsign: chosen_cs,
         pilot_name: cfg.persona.pilot_name,
-        ship_name: cfg.ship_name,
+        ship_name: active_ship,
         ship_class: "Co-Pilot".into(),
-        squad: "Alpha Wing".into(),
+        squad: "Party Wing".into(),
         role: "PILOT".into(),
-        planet: ship.planet,
-        zone: ship.zone,
-        orbit_angle_rad: 0.4,
-        orbit_radius: 2.2,
+        planet,
+        zone,
+        orbit_angle_rad,
+        orbit_radius: 1.9,
         shields_pct: avg_s,
         hull_pct: ship.hull_pct,
         fuel_pct: ship.hydrogen_fuel_pct,
@@ -2494,7 +2641,7 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
         health_pct: ship.vitals.health_pct,
         oxygen_pct: ship.vitals.oxygen_pct,
         master_mode: ship.master_mode,
-        status: if ship.under_fire { "DISTRESS".into() } else { "PATROL".into() },
+        status: status.into(),
         under_fire: ship.under_fire,
         radar_locked: !ship.radar_locks.is_empty(),
         incoming_missile: !ship.incoming_missiles.is_empty(),
@@ -2504,6 +2651,233 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
         timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0),
     };
     raw.clone().sanitized().unwrap_or(raw)
+}
+
+fn resolve_party_relay_target(st: &AppState, override_relay: Option<&str>) -> String {
+    if let Some(r) = override_relay.map(str::trim).filter(|s| !s.is_empty()) {
+        return r.to_string();
+    }
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if cfg.party_relay_mode == "custom_ws" && !cfg.custom_relay_url.trim().is_empty() {
+        cfg.custom_relay_url.trim().to_string()
+    } else {
+        "internet_free".to_string()
+    }
+}
+
+fn party_status_payload(st: &AppState, reveal: bool) -> Value {
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    json!({
+        "ok": true,
+        "my_friend_code": cfg.friend_code,
+        "pilot_callsign": cfg.pilot_callsign,
+        "party_relay_mode": cfg.party_relay_mode,
+        "custom_relay_url": cfg.custom_relay_url,
+        "inbox": st.friend_inbox.status_json(),
+        "inbox_connected": st.friend_inbox.is_connected(),
+        "lobby": st.lobby.status_json(reveal),
+        "p2p": st.p2p_mesh.status_json(reveal),
+        "friends": st.store.list_party_friends(),
+        "pending_invites": st.friend_inbox.list_invites(),
+        "local_location": st.effective_local_location(),
+    })
+}
+
+async fn api_party_status(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> Json<Value> {
+    let reveal = p.get("reveal").map(String::as_str) != Some("false");
+    Json(party_status_payload(&st, reveal))
+}
+
+#[derive(Deserialize, Default)]
+struct PartyCreateReq {
+    relay_url: Option<String>,
+    relay_mode: Option<String>,
+}
+
+async fn api_party_create(State(st): State<Arc<AppState>>, body: Option<Json<PartyCreateReq>>) -> impl IntoResponse {
+    let (relay_url, relay_mode) = match body {
+        Some(Json(req)) => (req.relay_url, req.relay_mode),
+        None => (None, None),
+    };
+    if let Some(ref m) = relay_mode {
+        let ml = m.trim().to_lowercase();
+        if matches!(ml.as_str(), "internet_free" | "custom_ws" | "p2p_udp") {
+            let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+            c.party_relay_mode = ml;
+            c.save_to_disk();
+        }
+    }
+    let code = generate_invite_code();
+    let target = resolve_party_relay_target(&st, relay_url.as_deref());
+    let st_cap = Arc::clone(&st);
+    match st.lobby.start_session(&code, Some(&target), "host", move |peer_id| build_local_squad_pkt(&st_cap, peer_id, None)) {
+        Ok(_) => Json(party_status_payload(&st, true)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PartyJoinReq {
+    invite_code: String,
+    relay_url: Option<String>,
+}
+
+async fn api_party_join(State(st): State<Arc<AppState>>, Json(req): Json<PartyJoinReq>) -> impl IntoResponse {
+    let trimmed = req.invite_code.trim();
+    if trimmed.starts_with("AETHER-P2P:") {
+        let (callsign, use_stun) = {
+            let c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+            (c.pilot_callsign.clone(), c.p2p_auto_stun)
+        };
+        let st_cap = Arc::clone(&st);
+        let res = P2pSquadMesh::start_mesh(
+            Arc::clone(&st.p2p_mesh),
+            Some(trimmed),
+            None,
+            None,
+            &callsign,
+            use_stun,
+            None,
+            move |pid, cs| build_local_squad_pkt(&st_cap, pid, Some(cs)),
+        )
+        .await;
+        if res["ok"].as_bool() == Some(true) {
+            return Json(party_status_payload(&st, true)).into_response();
+        }
+        return (StatusCode::BAD_REQUEST, Json(res)).into_response();
+    }
+    let target = resolve_party_relay_target(&st, req.relay_url.as_deref());
+    let st_cap = Arc::clone(&st);
+    match st.lobby.start_session(trimmed, Some(&target), "member", move |peer_id| build_local_squad_pkt(&st_cap, peer_id, None)) {
+        Ok(_) => Json(party_status_payload(&st, true)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+async fn api_party_leave(State(st): State<Arc<AppState>>) -> Json<Value> {
+    st.lobby.leave();
+    st.p2p_mesh.stop();
+    Json(party_status_payload(&st, true))
+}
+
+async fn api_party_friend_code_regen(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let new_code = generate_friend_code();
+    {
+        let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+        c.friend_code = new_code.clone();
+        c.save_to_disk();
+    }
+    st.friend_inbox.start(&new_code, None, st.ws_tx.clone());
+    Json(party_status_payload(&st, true))
+}
+
+#[derive(Deserialize)]
+struct PartyFriendUpsertReq {
+    friend_code: String,
+    nickname: Option<String>,
+}
+
+async fn api_party_friends_add(State(st): State<Arc<AppState>>, Json(req): Json<PartyFriendUpsertReq>) -> impl IntoResponse {
+    let nick = req.nickname.as_deref().unwrap_or("Wingman");
+    match st.store.upsert_party_friend(&req.friend_code, nick) {
+        Ok(f) => Json(json!({"ok": true, "friend": f, "friends": st.store.list_party_friends()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PartyFriendRemoveReq {
+    friend_code: String,
+}
+
+async fn api_party_friends_remove(State(st): State<Arc<AppState>>, Json(req): Json<PartyFriendRemoveReq>) -> Json<Value> {
+    let removed = st.store.remove_party_friend(&req.friend_code);
+    Json(json!({"ok": true, "removed": removed, "friends": st.store.list_party_friends()}))
+}
+
+#[derive(Deserialize)]
+struct PartySendInviteReq {
+    friend_code: String,
+    relay_url: Option<String>,
+}
+
+async fn api_party_invite(State(st): State<Arc<AppState>>, Json(req): Json<PartySendInviteReq>) -> impl IntoResponse {
+    if !st.rate_limiter.allow("party_invite") {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "error": "Invite rate limit exceeded."}))).into_response();
+    }
+    let target_code = normalize_invite_code(&req.friend_code);
+    if let Err(e) = derive_friend_inbox_keys(&target_code) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response();
+    }
+    let (my_fc, my_cs, my_pilot) = {
+        let c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+        (c.friend_code.clone(), c.pilot_callsign.clone(), c.persona.pilot_name.clone())
+    };
+    if target_code == normalize_invite_code(&my_fc) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "Cannot invite your own friend code."}))).into_response();
+    }
+
+    if !st.lobby.is_active() {
+        let code = generate_invite_code();
+        let target = resolve_party_relay_target(&st, req.relay_url.as_deref());
+        let st_cap = Arc::clone(&st);
+        if let Err(e) = st.lobby.start_session(&code, Some(&target), "host", move |peer_id| build_local_squad_pkt(&st_cap, peer_id, None)) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response();
+        }
+    }
+
+    let lstat = st.lobby.status_json(true);
+    let party_code = lstat["invite_code"].as_str().unwrap_or("").to_string();
+    let party_relay = lstat["relay_url"].as_str().unwrap_or("internet_free").to_string();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let inv = FriendPartyInvite {
+        invite_id: format!("inv_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+        sender_callsign: my_cs,
+        sender_pilot_name: my_pilot,
+        sender_friend_code: my_fc,
+        party_invite_code: party_code.clone(),
+        relay_url: party_relay.clone(),
+        timestamp: now,
+    };
+    match FriendInboxService::send_invite(&target_code, &inv, None).await {
+        Ok(broker) => Json(json!({
+            "ok": true,
+            "invite_code": party_code,
+            "sent_to": target_code,
+            "broker": broker,
+            "status": party_status_payload(&st, true),
+        })).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"ok": false, "error": format!("Could not deliver internet invite: {e}")}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PartyInviteRespondReq {
+    invite_id: String,
+    accept: bool,
+}
+
+async fn api_party_invites_respond(State(st): State<Arc<AppState>>, Json(req): Json<PartyInviteRespondReq>) -> impl IntoResponse {
+    let Some(inv) = st.friend_inbox.pop_invite(&req.invite_id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "Invite expired or already handled."}))).into_response();
+    };
+    if !req.accept {
+        return Json(json!({"ok": true, "accepted": false, "status": party_status_payload(&st, true)})).into_response();
+    }
+    if !inv.sender_friend_code.trim().is_empty() {
+        let _ = st.store.upsert_party_friend(&inv.sender_friend_code, &inv.sender_callsign);
+    }
+    let st_cap = Arc::clone(&st);
+    let relay = if inv.relay_url.trim().is_empty() { "internet_free" } else { inv.relay_url.as_str() };
+    match st.lobby.start_session(&inv.party_invite_code, Some(relay), "member", move |peer_id| build_local_squad_pkt(&st_cap, peer_id, None)) {
+        Ok(_) => Json(json!({
+            "ok": true,
+            "accepted": true,
+            "joined_from": inv.sender_callsign,
+            "status": party_status_payload(&st, true),
+        })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
 }
 
 async fn ws_lobby(Path(room_token): Path<String>, ws: WebSocketUpgrade, State(st): State<Arc<AppState>>) -> impl IntoResponse {
@@ -3433,6 +3807,15 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/lobby/create", post(api_lobby_create))
         .route("/api/lobby/join", post(api_lobby_join))
         .route("/api/lobby/leave", post(api_lobby_leave))
+        .route("/api/party/status", get(api_party_status))
+        .route("/api/party/create", post(api_party_create))
+        .route("/api/party/join", post(api_party_join))
+        .route("/api/party/leave", post(api_party_leave))
+        .route("/api/party/friend-code/regenerate", post(api_party_friend_code_regen))
+        .route("/api/party/friends", post(api_party_friends_add))
+        .route("/api/party/friends/remove", post(api_party_friends_remove))
+        .route("/api/party/invite", post(api_party_invite))
+        .route("/api/party/invites/respond", post(api_party_invites_respond))
         .route("/api/shipyard/state", get(api_shipyard_state))
         .route("/api/shipyard/hangar", get(api_shipyard_hangar).post(api_shipyard_hangar_post))
         .route("/api/shipyard/components", get(api_shipyard_components))
@@ -3451,6 +3834,12 @@ fn build_router(state: Arc<AppState>) -> Router {
 }
 
 fn spawn_background_loops(st: &Arc<AppState>) {
+    // Start persistent Friend-Code Invite Inbox listener (AES-256-GCM over zero-signup MQTT-WS)
+    {
+        let fc = st.config.lock().unwrap_or_else(|e| e.into_inner()).friend_code.clone();
+        st.friend_inbox.start(&fc, None, st.ws_tx.clone());
+    }
+
     // Non-blocking startup warm-up (indexes API docs & probes StarCitizen.exe off the boot path!)
     {
         let st_warm = Arc::clone(st);
@@ -3593,10 +3982,10 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                 tokio::select! {
                     _ = interval.tick() => {
                         tick_count += 1;
-                        let (mut ship, mut fleet) = {
+                        let mut ship = {
                             let mut sim = st_loop.simulator.lock().unwrap_or_else(|e| e.into_inner());
                             sim.step();
-                            (sim.ship.clone(), sim.allies.clone())
+                            sim.ship.clone()
                         };
                         let grpc_events = {
                             let mut gs = st_loop.grpc_stream.lock().unwrap_or_else(|e| e.into_inner());
@@ -3613,8 +4002,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                                 Vec::new()
                             }
                         };
-                        fleet.extend(st_loop.lobby.live_peer_allies());
-                        fleet.extend(st_loop.p2p_mesh.live_peer_allies());
+                        let fleet = st_loop.effective_fleet();
 
                         let mut events: Vec<Value> = Vec::new();
                         events.extend(grpc_events);
@@ -4351,6 +4739,7 @@ mod tests {
             radio: Mutex::new(QuantumBridgeRadio::default()),
             lobby_hub: EncryptedLobbyRelayHub::default(),
             lobby: EncryptedLobbyClient::new("ws://127.0.0.1:0".into()),
+            friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
             spotify: SpotifyController::default(),
@@ -5638,6 +6027,7 @@ mod tests {
             radio: Mutex::new(QuantumBridgeRadio::default()),
             lobby_hub: EncryptedLobbyRelayHub::default(),
             lobby: EncryptedLobbyClient::new("ws://127.0.0.1:0".into()),
+            friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
             spotify: SpotifyController::default(),
@@ -5778,6 +6168,7 @@ mod tests {
             radio: Mutex::new(QuantumBridgeRadio::default()),
             lobby_hub: EncryptedLobbyRelayHub::default(),
             lobby: EncryptedLobbyClient::new("ws://127.0.0.1:0".into()),
+            friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
             spotify: SpotifyController::default(),
@@ -5947,6 +6338,7 @@ mod tests {
             radio: Mutex::new(QuantumBridgeRadio::default()),
             lobby_hub: EncryptedLobbyRelayHub::default(),
             lobby: EncryptedLobbyClient::new("ws://127.0.0.1:0".into()),
+            friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
             spotify: SpotifyController::default(),
@@ -6064,6 +6456,7 @@ mod tests {
             radio: Mutex::new(QuantumBridgeRadio::default()),
             lobby_hub: EncryptedLobbyRelayHub::default(),
             lobby: EncryptedLobbyClient::new("ws://127.0.0.1:0".into()),
+            friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
             spotify: SpotifyController::default(),
@@ -6195,6 +6588,7 @@ mod tests {
             radio: Mutex::new(QuantumBridgeRadio::default()),
             lobby_hub: EncryptedLobbyRelayHub::default(),
             lobby: EncryptedLobbyClient::new("ws://127.0.0.1:0".into()),
+            friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
             spotify: SpotifyController::default(),
@@ -6252,6 +6646,7 @@ mod tests {
             radio: Mutex::new(QuantumBridgeRadio::default()),
             lobby_hub: EncryptedLobbyRelayHub::default(),
             lobby: EncryptedLobbyClient::new("ws://127.0.0.1:0".into()),
+            friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
             spotify: SpotifyController::default(),
@@ -7942,5 +8337,239 @@ mod tests {
             assert!(r4["ui_commands"].as_array().unwrap().iter().any(|u| u["type"] == "config_updated"));
             assert!(r4["reply"].as_str().unwrap().contains("Yela"));
         });
+    }
+
+    #[tokio::test]
+    async fn test_zero_signup_mqtt_ws_party_sync_friend_invites_and_gamelog_location() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            accept_hdr_async,
+            tungstenite::{
+                handshake::server::{Request, Response},
+                http::HeaderValue,
+                Message as WsMessage,
+            },
+        };
+        use crate::network::lobby::{
+            decrypt_friend_invite, encrypt_friend_invite, mqtt_decode_packets,
+            mqtt_encode_publish,
+        };
+
+        // 1. Bind an in-process MQTT v3.1.1 over WebSocket mock broker checking Sec-WebSocket-Protocol: mqtt
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (broker_tx, _) = tokio::sync::broadcast::channel::<(String, Vec<u8>)>(64);
+        let broker_tx_srv = broker_tx.clone();
+
+        let server_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let tx = broker_tx_srv.clone();
+                let mut rx = tx.subscribe();
+                tokio::spawn(async move {
+                    let callback = |req: &Request, mut resp: Response| {
+                        let proto = req
+                            .headers()
+                            .get("sec-websocket-protocol")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        assert!(
+                            proto.split(',').any(|p| p.trim().eq_ignore_ascii_case("mqtt")),
+                            "Expected Sec-WebSocket-Protocol: mqtt, got '{proto}'"
+                        );
+                        resp.headers_mut()
+                            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("mqtt"));
+                        Ok(resp)
+                    };
+                    let Ok(ws) = accept_hdr_async(stream, callback).await else {
+                        return;
+                    };
+                    let (mut write, mut read) = ws.split();
+                    let mut subs: Vec<String> = Vec::new();
+                    loop {
+                        tokio::select! {
+                            msg = read.next() => {
+                                match msg {
+                                    Some(Ok(WsMessage::Binary(b))) => {
+                                        for (pt, topic, body) in mqtt_decode_packets(&b) {
+                                            match pt {
+                                                0x10 => {
+                                                    let _ = write.send(WsMessage::Binary(vec![0x20, 0x02, 0x00, 0x00].into())).await;
+                                                }
+                                                0x80 => {
+                                                    if body.len() >= 4 {
+                                                        let pid_hi = body[0];
+                                                        let pid_lo = body[1];
+                                                        let tlen = u16::from_be_bytes([body[2], body[3]]) as usize;
+                                                        if 4 + tlen <= body.len() {
+                                                            let t = String::from_utf8_lossy(&body[4..4 + tlen]).to_string();
+                                                            subs.push(t);
+                                                        }
+                                                        let _ = write.send(WsMessage::Binary(vec![0x90, 0x03, pid_hi, pid_lo, 0x00].into())).await;
+                                                    }
+                                                }
+                                                0xC0 => {
+                                                    let _ = write.send(WsMessage::Binary(vec![0xD0, 0x00].into())).await;
+                                                }
+                                                0x30 => {
+                                                    let _ = tx.send((topic, body));
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                                    _ => {}
+                                }
+                            }
+                            Ok((pub_topic, pub_payload)) = rx.recv() => {
+                                if subs.iter().any(|s| s == &pub_topic) {
+                                    let frame = mqtt_encode_publish(&pub_topic, &pub_payload);
+                                    if write.send(WsMessage::Binary(frame.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let broker_url = format!("mqtt+ws://{addr}/mqtt");
+        let fc_a = generate_friend_code();
+        let fc_b = generate_friend_code();
+        assert!(fc_a.starts_with("FRIEND-"));
+        assert_ne!(fc_a, fc_b);
+
+        // 2. Verify E2E FriendPartyInvite crypto rejects wrong friend code
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let sample_inv = FriendPartyInvite {
+            invite_id: "inv_test001".to_string(),
+            sender_callsign: "NOVA-WING".to_string(),
+            sender_pilot_name: "Wingman".to_string(),
+            sender_friend_code: fc_b.clone(),
+            party_invite_code: "AETHER-1111-2222-3333".to_string(),
+            relay_url: broker_url.clone(),
+            timestamp: now,
+        };
+        let (_tok, wire) = encrypt_friend_invite(&sample_inv, &fc_a).unwrap();
+        assert!(decrypt_friend_invite(&wire, &fc_b, 60.0, None).is_err());
+        let decrypted = decrypt_friend_invite(&wire, &fc_a, 60.0, None).unwrap();
+        assert_eq!(decrypted.sender_callsign, "NOVA-WING");
+
+        // 3. Spin up two AETHER AppStates pointing at mock MQTT-WS broker (live GameLog mode on B)
+        let st_a = test_app_state(8786);
+        let st_b = test_app_state(8787);
+        {
+            let mut c = st_a.config.lock().unwrap();
+            c.friend_code = fc_a.clone();
+            c.pilot_callsign = "ALPHA-LEAD".to_string();
+        }
+        {
+            let mut c = st_b.config.lock().unwrap();
+            c.friend_code = fc_b.clone();
+            c.pilot_callsign = "NOVA-WING".to_string();
+            c.ship_name = "Drake Cutlass Black".to_string();
+            c.telemetry_mode = "auto".to_string();
+        }
+        {
+            let mut gl = st_b.gamelog.lock().unwrap();
+            gl.detected_planet = "Crusader".to_string();
+            gl.detected_zone = "Grim HEX (Yela)".to_string();
+            gl.detected_ship = "Drake Cutlass Black".to_string();
+            gl.detected_shard = "pub_us_042".to_string();
+        }
+
+        // Before party starts, simulator allies are visible; once active, fake allies hide until live peer syncs
+        assert!(!st_a.effective_fleet().is_empty());
+
+        st_a.friend_inbox.start(&fc_a, Some(&broker_url), st_a.ws_tx.clone());
+        let mut ws_rx_a = st_a.ws_tx.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !st_a.friend_inbox.is_connected() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("FriendInbox A must connect to mock MQTT-WS broker");
+
+        let party_code = crate::network::lobby::generate_invite_code();
+        st_b.lobby
+            .start_session(&party_code, Some(&broker_url), "host", {
+                let b = Arc::clone(&st_b);
+                move |pid| build_local_squad_pkt(&b, pid, None)
+            })
+            .unwrap();
+
+        let tx_inv = FriendPartyInvite {
+            invite_id: "inv_live002".to_string(),
+            sender_callsign: "NOVA-WING".to_string(),
+            sender_pilot_name: "Wingman".to_string(),
+            sender_friend_code: fc_b.clone(),
+            party_invite_code: party_code.clone(),
+            relay_url: broker_url.clone(),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0),
+        };
+        FriendInboxService::send_invite(&fc_a, &tx_inv, Some(&broker_url))
+            .await
+            .expect("Sending encrypted FriendPartyInvite over MQTT-WS must succeed");
+
+        // Wait for WS broadcast of party_invite_received on A
+        let recv_ws = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(raw) = ws_rx_a.recv().await {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if v["type"] == "party_invite_received" {
+                            return v;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Pilot A must receive WS party_invite_received");
+        assert_eq!(recv_ws["invite"]["sender_callsign"], "NOVA-WING");
+
+        let popped = st_a
+            .friend_inbox
+            .pop_invite("inv_live002")
+            .expect("Pending invite must be queued on A");
+        st_a.lobby
+            .start_session(&popped.party_invite_code, Some(&popped.relay_url), "member", {
+                let a = Arc::clone(&st_a);
+                move |pid| build_local_squad_pkt(&a, pid, None)
+            })
+            .unwrap();
+
+        // While party is active and syncing over MQTT-WS, effective_fleet hides fake simulator allies and surfaces NOVA-WING at Grim HEX (Yela)
+        let synced_ally = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            loop {
+                let fleet = st_a.effective_fleet();
+                if fleet.iter().all(|a| !a.callsign.eq_ignore_ascii_case("VANGUARD-2")) {
+                    if let Some(nova) = fleet.iter().find(|a| a.callsign == "NOVA-WING") {
+                        return nova.clone();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("Pilot A must receive live Game.log location for NOVA-WING over encrypted MQTT-WS");
+
+        assert_eq!(synced_ally.planet, "Crusader");
+        assert_eq!(synced_ally.zone, "Grim HEX (Yela)");
+        assert_eq!(synced_ally.ship_name, "Drake Cutlass Black");
+        assert_eq!(synced_ally.shard_id, "pub_us_042");
+
+        st_a.friend_inbox.stop();
+        st_a.lobby.leave();
+        st_b.lobby.leave();
+        server_handle.abort();
     }
 }

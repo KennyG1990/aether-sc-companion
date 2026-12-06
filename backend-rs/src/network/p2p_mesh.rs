@@ -401,6 +401,10 @@ impl P2pSquadMesh {
         Arc::new(Self::default())
     }
 
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+
     pub fn live_peer_allies(&self) -> Vec<AllyShipState> {
         let now = now_epoch();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
