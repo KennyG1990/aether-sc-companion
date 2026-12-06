@@ -1653,17 +1653,26 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             }
           });
 
-          for (let i = 0; i < nextLabels.length; i++) {
-            for (let j = i + 1; j < nextLabels.length; j++) {
-              const a = nextLabels[i];
-              const b = nextLabels[j];
-              if (Math.abs(a.x - b.x) < 110 && Math.abs(a.y - b.y) < 38) {
-                b.y -= 38;
+          const estLabelW = (lb: ProjectedLabel) =>
+            Math.max(lb.text.length * 7.6, lb.sub ? lb.sub.length * 5.2 : 0, 56);
+          for (let pass = 0; pass < 3; pass++) {
+            for (let i = 0; i < nextLabels.length; i++) {
+              for (let j = i + 1; j < nextLabels.length; j++) {
+                const a = nextLabels[i];
+                const b = nextLabels[j];
+                const minDx = (estLabelW(a) + estLabelW(b)) * 0.5 + 10;
+                const minDy = a.sub || b.sub ? 27 : 18;
+                if (Math.abs(a.x - b.x) < minDx && Math.abs(a.y - b.y) < minDy) {
+                  b.y = Math.min(b.y, a.y - minDy);
+                }
               }
             }
           }
-
-          setLabels(nextLabels);
+          nextLabels.forEach((lb) => {
+            if (lb.y < 56) lb.visible = false;
+          });
+          const visibleLabels = nextLabels.filter((lb) => lb.visible);
+          setLabels(visibleLabels);
           const band =
             ctrl.currentDist < 5.8
               ? "LOCAL GRID"

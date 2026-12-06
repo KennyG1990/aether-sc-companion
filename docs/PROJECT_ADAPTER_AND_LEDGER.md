@@ -63,6 +63,26 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: Remove Backgrounds & Borders From 3D Planet/Star/Orbital Labels (.holo-tag) & Upgrade Multi-Pass De-Overlapper
+Lane: FULL | Timestamp: 2026-12-06 15:13 America/Toronto | Status: SPECIFIED -> VERIFIED
+
+BASELINE: branch dev @ 76571bf (origin/dev = origin/main = 76571bf) | live :8785 & user settings untouched; user screenshot showed .holo-tag::before plasma clouds stacking into colored halos behind planet/ship labels and GHOST colliding into CRUSADER via single-pass 110px check.
+RECONCILE: searched frontend/src/styles.css (.holo-tag*) & frontend/src/components/HoloDeck3D.tsx (projection + collision loop + label JSX); confirmed zero Three.js Sprite/CanvasTexture labels exist and .holo-tag handles all 3D star/planet/moon/gate/ship tags; no capability-map delta; 3-strike & hazard sweep: clean (CSS/label projection only).
+PLAN: strip 100% of backgrounds, ::before/::after pseudo-elements, borders, box-shadows, padding & backdrop-filter from all .holo-tag variants while preserving tight per-glyph text-shadow for legibility; upgrade collision loop in HoloDeck3D.tsx to 3-pass width-aware vertical stacking (keeping planets anchored and stacking ships upward); verify npm run build, 78 offline Rust tests, build-exe.ps1 + PE CRT_DLL_IMPORTS=0, and isolated :8786 1280x800 Chromium QA; push dev/main (no Release) & sync Issue #1 + Project #8.
+IMPLEMENT:
+- frontend/src/styles.css: removed padding/border/border-radius/background/box-shadow/backdrop-filter on .holo-tag, set .holo-tag::before, .holo-tag::after { content: none; display: none; }, kept per-glyph dark outline + subtle color --tag-glow text-shadow across star/moon/self/ally/alert/gate/corpse variants.
+- frontend/src/components/HoloDeck3D.tsx: upgraded 2D label collision loop to 3-pass width-aware estLabelW + vertical separation (minDy 27/18px) culling labels above y < 56px.
+VALIDATE:
+- Frontend (`npm run build`): exit 0, 0 TS errors (chunks < 500 kB).
+- Offline Rust suite (`cargo test --offline` with NO_PROXY=127.0.0.1,localhost): 78 passed, 0 failed (6.03s).
+- Packaging (`build-exe.ps1` + `--headless-smoke` + `pefile`): exit 0, dist/AETHER.exe (19.66 MB), CRT_DLL_IMPORTS=0, smoke ok:true.
+- Isolated :8786 Chromium 1280x800 QA (Simulated 24-Pilot Org Wing): 0 console/uncaught errors, 0 HTTP >=400, 11 visible .holo-tag labels inspected (star, planet, self, ally, alert) with background: none / border: none / box-shadow: none / ::before,::after content: none display: none; tagOverlapCount=0 across all 11 labels; hudOverlapCount=0 across all outer HUD panels; visual inspection confirmed clean floating typography over Stanton/Hurston/Crusader/ArcCorp. Teardown verified LISTEN_8786=0, TEMP_QA_EXISTS=False, live settings hash unchanged.
+REVIEW: all requirements done (evidenced); noted visual tradeoff: completely naked label typography means bright 3D wireframe planet/marker dots passing directly behind thin subtitle characters can still lower local contrast where geometries intersect.
+CLOSE: privacy scan clean; pushing dev & fast-forwarding main (no GitHub Release); updating GitHub Issue #1 & Project #8. Suggested commit title: style(holodeck): remove all backgrounds and borders from 3D planet/ship labels and prevent text collisions
+AAR: CLEAN (zero triggers fired; all build/test/packaging/visual gates passed on first run; noted width-aware 3-pass label separator lesson for crowded 3D orbital projections).
+```
+
+```text
 Task: Bidirectional Full Party Ship-State Sync, 24-36 Pilot Org Scaling, Live Loopback Simulator, Secondary Wingman Ship View & Parallel OpenRouter JEV Dispatcher
 Lane: FULL | Timestamp: 2026-12-06 06:33 America/Toronto | Status: SPECIFIED -> VERIFIED (for code, 78/78 offline unit+mock integration checks, dist\AETHER.exe build/smoke/PE, and 1280x800 Chromium simulated 2-buddy + 24-pilot UI flows; live WAN peer relay, real OpenRouter JEV cloud credits, and live CIG gRPC combat frame telemetry remain hardware/network-dependent outside sandbox)
 

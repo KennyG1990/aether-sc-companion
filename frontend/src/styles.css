@@ -759,38 +759,26 @@ body,
   position: absolute;
   top: 0;
   left: 0;
-  isolation: isolate;
   display: inline-flex;
   flex-direction: column;
   align-items: center;
-  padding: 3px 10px;
-  border-radius: 999px;
+  padding: 0;
+  margin: 0;
   border: none;
-  background: transparent;
+  border-radius: 0;
+  background: none;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   box-shadow: none;
   white-space: nowrap;
   will-change: transform;
-  --tag-core: rgba(3, 14, 19, 0.84);
-  --tag-plasma: rgba(45, 212, 191, 0.22);
-  --tag-glow: rgba(45, 212, 191, 0.30);
+  --tag-glow: rgba(45, 212, 191, 0.28);
 }
 
-.holo-tag::before {
-  content: "";
-  position: absolute;
-  inset: -7px -14px;
-  border-radius: 999px;
-  z-index: -1;
-  pointer-events: none;
-  background: radial-gradient(
-    ellipse at 50% 50%,
-    var(--tag-core) 0%,
-    var(--tag-plasma) 62%,
-    transparent 100%
-  );
-  filter: blur(8px);
+.holo-tag::before,
+.holo-tag::after {
+  content: none;
+  display: none;
 }
 
 .holo-tag-title {
@@ -799,30 +787,30 @@ body,
   letter-spacing: 0.16em;
   color: var(--teal-bright);
   font-family: "Consolas", "Cascadia Code", monospace;
-  text-shadow: 0 1px 8px rgba(1, 6, 9, 0.96), 0 0 10px var(--tag-glow);
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.98),
+    0 0 5px rgba(1, 6, 9, 0.92),
+    0 0 8px var(--tag-glow);
 }
 
 .holo-tag-sub {
   font-size: 8px;
   letter-spacing: 0.08em;
-  color: rgba(186, 248, 240, 0.78);
-  text-shadow: 0 1px 6px rgba(1, 6, 9, 0.94);
+  color: rgba(186, 248, 240, 0.82);
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.98),
+    0 0 4px rgba(1, 6, 9, 0.92);
 }
 
 .holo-tag-star {
-  --tag-core: rgba(24, 16, 4, 0.84);
-  --tag-plasma: rgba(251, 191, 36, 0.24);
-  --tag-glow: rgba(253, 224, 71, 0.36);
+  --tag-glow: rgba(253, 224, 71, 0.32);
 }
 .holo-tag-star .holo-tag-title {
   color: #fde68a;
 }
 
 .holo-tag-moon {
-  padding: 2px 8px;
-  --tag-core: rgba(3, 13, 18, 0.72);
-  --tag-plasma: rgba(56, 189, 248, 0.16);
-  --tag-glow: rgba(125, 211, 252, 0.26);
+  --tag-glow: rgba(125, 211, 252, 0.24);
 }
 .holo-tag-moon .holo-tag-title {
   font-size: 8px;
@@ -830,42 +818,32 @@ body,
 }
 
 .holo-tag-self {
-  --tag-core: rgba(4, 22, 26, 0.88);
-  --tag-plasma: rgba(45, 212, 191, 0.34);
-  --tag-glow: rgba(94, 234, 212, 0.48);
+  --tag-glow: rgba(94, 234, 212, 0.40);
 }
 
 .holo-tag-ally {
-  --tag-core: rgba(4, 22, 18, 0.84);
-  --tag-plasma: rgba(52, 211, 153, 0.28);
-  --tag-glow: rgba(110, 231, 183, 0.38);
+  --tag-glow: rgba(110, 231, 183, 0.30);
 }
 .holo-tag-ally .holo-tag-title {
   color: #6ee7b7;
 }
 
 .holo-tag-alert {
-  --tag-core: rgba(38, 8, 12, 0.88);
-  --tag-plasma: rgba(239, 68, 68, 0.34);
-  --tag-glow: rgba(248, 113, 113, 0.45);
+  --tag-glow: rgba(248, 113, 113, 0.36);
 }
 .holo-tag-alert .holo-tag-title {
   color: #fca5a5;
 }
 
 .holo-tag-gate {
-  --tag-core: rgba(16, 10, 36, 0.86);
-  --tag-plasma: rgba(168, 85, 247, 0.30);
-  --tag-glow: rgba(192, 132, 252, 0.42);
+  --tag-glow: rgba(192, 132, 252, 0.34);
 }
 .holo-tag-gate .holo-tag-title {
   color: #e9d5ff;
 }
 
 .holo-tag-corpse {
-  --tag-core: rgba(44, 6, 12, 0.90);
-  --tag-plasma: rgba(239, 68, 68, 0.38);
-  --tag-glow: rgba(254, 202, 202, 0.45);
+  --tag-glow: rgba(254, 202, 202, 0.38);
 }
 .holo-tag-corpse .holo-tag-title {
   color: #fecaca;
