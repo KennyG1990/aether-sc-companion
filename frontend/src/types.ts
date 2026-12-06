@@ -15,6 +15,25 @@ export interface PlayerVitals {
   locomotion: string;
 }
 
+export type IffCategory = "party" | "friendly" | "hostile" | "unknown";
+
+export interface RadarContact {
+  contact_id: string;
+  callsign?: string;
+  ship_name: string;
+  hostile: boolean;
+  iff?: IffCategory | string;
+  bearing_clock: string;
+  distance_m: number;
+  speed_mps: number;
+  planet?: string;
+  zone?: string;
+  orbit_angle_rad?: number;
+  orbit_radius?: number;
+  locked?: boolean;
+  telemetry_authority?: string;
+}
+
 export interface ShipTelemetry {
   timestamp: number;
   source: string;
@@ -49,6 +68,7 @@ export interface ShipTelemetry {
   under_fire: boolean;
   alert_level: "NOMINAL" | "CAUTION" | "COMBAT" | string;
   vitals: PlayerVitals;
+  radar_contacts?: RadarContact[];
 }
 
 export interface PowerAnnunciatorStatus {

@@ -63,6 +63,27 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: F-16 HSD / FCR 4-Color IFF Blip System (Party Green, Friendly Blue, Hostile Red, Unknown Yellow) & Target Acquisition Box
+Lane: FULL | Timestamp: 2026-12-06 17:00 America/Toronto | Status: SPECIFIED -> VERIFIED (for code, 79/79 Rust tests, dist\AETHER.exe packaging, and 1280x800 Chromium simulated 4-IFF verification; live CIG gRPC radar tracks remain hardware/session-dependent)
+
+BASELINE: branch dev @ 54e3de1 (origin/dev = origin/main = 54e3de1) | live :8785 & user settings untouched; pre-existing HoloDeck3D rendered allies as oversized octahedrons+rings turning distressed party allies Red (#ef4444), while ShipTelemetry.radar_contacts had no 4-state IFF, sector coordinates, locked TD flag, or 3D/SVG rendering.
+RECONCILE: audited backend-rs/src/{telemetry/simulator.rs,telemetry/triggers.rs,main.rs} & frontend/src/{types.ts,styles.css,components/HoloDeck3D.tsx}; no capability-map delta; 3-strike & hazard sweep: clean (read-only Game.log KOS projection + deterministic F-16 scenario endpoints).
+PLAN: extend RadarContact with callsign/iff/planet/zone/orbit/locked/telemetry_authority; add seed_f16_tactical_contacts, f16_iff_demo/clear_contacts scenarios, gamelog_kos attacker injection, and test_v103_f16_iff_radar_contacts_shapes_party_sim_and_clear; shrink 3D pips and keep party allies strictly Green (#22c55e) even when under fire (amber ring); add SVG .f16-blip-layer shapes (Party green circle, Friendly blue dome+circle, Hostile red diamond + TD acquisition box, Unknown yellow open U-box + brick) and F-16 FCR Track Readout card + IFF legend; verify builds, 79 Rust tests, EXE, and :8786 1280x800 QA; push dev/main (no Release) & sync Issue #1 + Project #8.
+IMPLEMENT:
+- backend-rs/src/telemetry/simulator.rs: extended RadarContact + impl Default, step() orbit advancement, seed_f16_tactical_contacts, combat_ambush/radar_lock/enemy_radar/f16_iff_demo/clear_contacts scenarios.
+- backend-rs/src/telemetry/triggers.rs & backend-rs/src/main.rs: mark_radar_seen helper, api_scenario / api_party_simulate contact seeding/cleanup, gamelog_kos killer track projection in telemetry loop, test_v103_f16_iff_radar_contacts_shapes_party_sim_and_clear.
+- frontend/src/{types.ts,styles.css,components/HoloDeck3D.tsx}: IffCategory/RadarContact types, .f16-blip-* SVG symbols + velocity vector + .f16-td-box 4-corner lock brackets + compact 0.06-0.072 3D world pips, F-16 IFF key + IFF toggle button, and interactive FCR Track Readout card.
+VALIDATE:
+- Frontend (`npm run build`): exit 0, 0 TS errors (3.95s, chunks < 500 kB).
+- Offline Rust suite (`cargo test --offline` with NO_PROXY=127.0.0.1,localhost): 79 passed, 0 failed (6.12s).
+- Packaging (`build-exe.ps1` + `--headless-smoke` + `pefile`): exit 0, dist/AETHER.exe (19.7 MB), CRT_DLL_IMPORTS=0, smoke ok:true.
+- Isolated :8786 Chromium 1280x800 QA (Simulated 2-Buddy Squad): 0 console/uncaught errors, 0 HTTP >=400; confirmed 9 blips across all 4 IFF classes (.f16-blip-party MAVERICK/VALKYRIE-2 strictly #22c55e green even under fire, .f16-blip-friendly #38bdf8 blue UEE-NAVY-4/CRUS-SEC-2, .f16-blip-hostile #ef4444 red BANDIT-1/BANDIT-2 with .f16-td-box lock brackets, .f16-blip-unknown #facc15 yellow BOGEY-7/TRACK-19), clicked BANDIT-1 opening F-16 FCR · HOSTILE · TD LOCKED readout, planet labels remained naked (background: none; border: none; tagOverlapCount=0), hudOverlapCount=0 across all 3 .holo-bottom-hud cards & outer HUD panels. Teardown verified LISTEN_8786=0, TEMP_QA_EXISTS=False, live settings hash unchanged.
+REVIEW: all requirements done (evidenced); honest avionics & EAC note: 4-color scheme follows F-16C Block 50/52 Color MFD HSD/FCR Link-16 HAFU symbology; live radar blips rely on Party sync (green), Game.log/KOS killers (red), and future/configured CIG gRPC radar streams without process memory reads.
+CLOSE: privacy scan clean; pushing dev & fast-forwarding main (no GitHub Release); updating GitHub Issue #1 & Project #8. Suggested commit title: feat(holodeck,telemetry): add F-16 HSD/FCR 4-color IFF blips and target acquisition lock symbology
+AAR: CLEAN (zero triggers fired; all builds, tests, packaging, and 1280x800 visual QA passed cleanly on first run).
+```
+
+```text
 Task: Remove Backgrounds & Borders From 3D Planet/Star/Orbital Labels (.holo-tag) & Upgrade Multi-Pass De-Overlapper
 Lane: FULL | Timestamp: 2026-12-06 15:13 America/Toronto | Status: SPECIFIED -> VERIFIED
 

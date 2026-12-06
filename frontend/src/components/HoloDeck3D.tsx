@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { Crosshair, MapPin, Minus, Navigation, Plus, RotateCcw, Skull, Users, X } from "lucide-react";
-import { AllyShipState, DeathMarker, HoloLocationDossier, HoloRouteDescriptor, ShipTelemetry } from "../types";
+import { AllyShipState, DeathMarker, HoloLocationDossier, HoloRouteDescriptor, RadarContact, ShipTelemetry } from "../types";
 import {
   attachWebGLContextGuards,
   createSafeWebGLRenderer,
@@ -462,14 +462,43 @@ function createOrbitLine(radius: number, colorHex: number, opacity: number, segm
   return new THREE.LineLoop(geo, mat);
 }
 
+const resolveContactIff = (rc: RadarContact): "hostile" | "friendly" | "unknown" => {
+  if (rc.hostile || rc.iff?.toLowerCase() === "hostile") return "hostile";
+  if (rc.iff?.toLowerCase() === "friendly") return "friendly";
+  return "unknown";
+};
+
+const F16_IFF_HEX: Record<"self" | "party" | "friendly" | "hostile" | "unknown", number> = {
+  self: 0xe2e8f0,
+  party: 0x22c55e,
+  friendly: 0x38bdf8,
+  hostile: 0xef4444,
+  unknown: 0xfacc15,
+};
+
 interface ProjectedLabel {
   id: string;
   text: string;
   sub?: string;
-  kind: "star" | "planet" | "moon" | "self" | "ally" | "alert" | "gate" | "corpse";
+  kind: "star" | "planet" | "moon" | "self" | "party" | "friendly" | "hostile" | "unknown" | "ally" | "alert" | "gate" | "corpse";
   x: number;
   y: number;
   visible: boolean;
+}
+
+interface ProjectedBlip {
+  id: string;
+  iff: "self" | "party" | "friendly" | "hostile" | "unknown";
+  callsign: string;
+  sub: string;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  locked: boolean;
+  distressed: boolean;
+  ally?: AllyShipState;
+  contact?: RadarContact;
 }
 
 export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
@@ -493,15 +522,18 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   const [focusLabel, setFocusLabel] = useState<string>("STANTON SYSTEM OVERVIEW");
   const [zoomBand, setZoomBand] = useState<string>("SYSTEM");
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
+  const [blips, setBlips] = useState<ProjectedBlip[]>([]);
+  const [selectedContact, setSelectedContact] = useState<RadarContact | null>(null);
+  const [iffDemoBusy, setIffDemoBusy] = useState<boolean>(false);
   const [rosterOpen, setRosterOpen] = useState<boolean>(false);
   const [rosterSearch, setRosterSearch] = useState<string>("");
 
   const mountRef = useRef<HTMLDivElement | null>(null);
   const hudRef = useRef<HTMLDivElement | null>(null);
-  const dataRef = useRef({ ship, fleet, viewMode, selectedAlly, shipName, activeSystem, activeRoute, lastDeath });
+  const dataRef = useRef({ ship, fleet, viewMode, selectedAlly, selectedContact, shipName, activeSystem, activeRoute, lastDeath });
 
   const camCtrlRef = useRef({
-    focusMode: "system" as "system" | "self" | "ally" | "planet" | "moon" | "corpse",
+    focusMode: "system" as "system" | "self" | "ally" | "contact" | "planet" | "moon" | "corpse",
     focusKey: "Stanton",
     desiredDist: 25.0,
     currentDist: 25.0,
@@ -516,8 +548,18 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   });
 
   useEffect(() => {
-    dataRef.current = { ship, fleet, viewMode, selectedAlly, shipName, activeSystem, activeRoute, lastDeath };
-  }, [ship, fleet, viewMode, selectedAlly, shipName, activeSystem, activeRoute, lastDeath]);
+    dataRef.current = { ship, fleet, viewMode, selectedAlly, selectedContact, shipName, activeSystem, activeRoute, lastDeath };
+  }, [ship, fleet, viewMode, selectedAlly, selectedContact, shipName, activeSystem, activeRoute, lastDeath]);
+
+  useEffect(() => {
+    if (!selectedContact) return;
+    const match = (ship.radar_contacts || []).find((c) => c.contact_id === selectedContact.contact_id);
+    if (!match) {
+      setSelectedContact(null);
+    } else if (match !== selectedContact) {
+      setSelectedContact(match);
+    }
+  }, [ship.radar_contacts, selectedContact]);
 
   // Execute voice/LLM & UI Hologram Director commands smoothly across Stanton, Pyro, and Nyx
   useEffect(() => {
@@ -557,11 +599,13 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         all.find((a) => a.under_fire || a.incapacitated || a.status === "DISTRESS") ||
         all[0];
       if (found) {
+        setSelectedContact(null);
         onSelectAlly(found);
         setViewMode("ally_ship");
         setRosterOpen(false);
         setFocusLabel(`WINGMAN HULL · ${found.callsign.toUpperCase()} (${found.ship_name.toUpperCase()})`);
       } else {
+        setSelectedContact(null);
         setViewMode("ally_ship");
         setRosterOpen(false);
         setFocusLabel("WINGMAN HULL // NO BUDDY SYNCED");
@@ -785,6 +829,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
 
   const quickFocusSelf = () => {
     const ownSys = inferSystemForPlanet(ship.planet) || "Stanton";
+    setSelectedContact(null);
     setViewMode("fleet");
     setActiveSystem(ownSys);
     const ctrl = camCtrlRef.current;
@@ -797,6 +842,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
 
   const quickFocusAlly = (ally: AllyShipState) => {
     const allySys = inferSystemForPlanet(ally.planet) || "Stanton";
+    setSelectedContact(null);
     onSelectAlly(ally);
     setViewMode("fleet");
     setActiveSystem(allySys);
@@ -805,10 +851,44 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     ctrl.focusKey = ally.callsign;
     ctrl.desiredDist = 4.5;
     ctrl.desiredPitch = 0.58;
-    setFocusLabel(`ALLY LOCK · ${ally.callsign.toUpperCase()} (${ally.planet.toUpperCase()})`);
+    setFocusLabel(`PARTY LOCK · ${ally.callsign.toUpperCase()} (${ally.planet.toUpperCase()})`);
+  };
+
+  const quickFocusContact = (rc: RadarContact) => {
+    const iff = resolveContactIff(rc);
+    const rcSys = inferSystemForPlanet(rc.zone || rc.planet || "") || inferSystemForPlanet(rc.planet || "") || activeSystem;
+    setSelectedContact(rc);
+    setRosterOpen(false);
+    setViewMode("fleet");
+    setActiveSystem(rcSys);
+    const ctrl = camCtrlRef.current;
+    ctrl.focusMode = "contact";
+    ctrl.focusKey = rc.contact_id;
+    ctrl.desiredDist = 4.6;
+    ctrl.desiredPitch = 0.58;
+    const tag = rc.callsign || rc.ship_name || rc.contact_id;
+    setFocusLabel(`${iff.toUpperCase()} TRACK · ${tag.toUpperCase()}`);
+  };
+
+  const triggerIffDemo = async (enable: boolean) => {
+    if (iffDemoBusy) return;
+    setIffDemoBusy(true);
+    try {
+      await fetch("/api/simulator/scenario", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenario: enable ? "f16_iff_demo" : "clear_contacts" }),
+      });
+      if (!enable) setSelectedContact(null);
+    } catch {
+      // ignore sandbox offline errors
+    } finally {
+      setIffDemoBusy(false);
+    }
   };
 
   const quickReset = () => {
+    setSelectedContact(null);
     setViewMode("fleet");
     const ctrl = camCtrlRef.current;
     ctrl.focusMode = "system";
@@ -1187,29 +1267,29 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
     corpseGroup.add(corpseCore, corpseRing);
     fleetGroup.add(corpseGroup);
 
-    // === 5. OWN-SHIP LIVE HOLOGRAPHIC BEACON ===
+    // === 5. OWN-SHIP LIVE HOLOGRAPHIC BEACON (COMPACT F-16 HSD OWNSHIP) ===
     const ownGroup = new THREE.Group();
     fleetGroup.add(ownGroup);
 
     const ownBeacon = new THREE.Mesh(
-      new THREE.ConeGeometry(0.18, 0.56, 4),
+      new THREE.ConeGeometry(0.08, 0.24, 4),
       new THREE.MeshBasicMaterial({
-        color: 0x5eead4,
+        color: 0xe2e8f0,
         transparent: true,
-        opacity: 0.92,
+        opacity: 0.9,
         blending: THREE.AdditiveBlending,
       })
     );
     ownBeacon.rotation.x = Math.PI / 2;
     ownGroup.add(ownBeacon);
 
-    const ownGridRing1 = createOrbitLine(0.58, 0x5eead4, 0.55, 64);
-    const ownGridRing2 = createOrbitLine(1.15, 0x2dd4bf, 0.26, 64);
+    const ownGridRing1 = createOrbitLine(0.24, 0x94a3b8, 0.45, 48);
+    const ownGridRing2 = createOrbitLine(0.45, 0x2dd4bf, 0.2, 48);
     const ownCrossGeo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(-1.3, 0, 0),
-      new THREE.Vector3(1.3, 0, 0),
-      new THREE.Vector3(0, 0, -1.3),
-      new THREE.Vector3(0, 0, 1.3),
+      new THREE.Vector3(-0.55, 0, 0),
+      new THREE.Vector3(0.55, 0, 0),
+      new THREE.Vector3(0, 0, -0.55),
+      new THREE.Vector3(0, 0, 0.55),
     ]);
     ownGroup.add(
       ownGridRing1,
@@ -1219,7 +1299,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         new THREE.LineBasicMaterial({
           color: 0x2dd4bf,
           transparent: true,
-          opacity: 0.28,
+          opacity: 0.22,
           depthWrite: false,
           blending: THREE.AdditiveBlending,
         })
@@ -1227,26 +1307,48 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       new THREE.Line(
         new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, floorY, 0)]),
         new THREE.LineBasicMaterial({
-          color: 0x5eead4,
+          color: 0x94a3b8,
           transparent: true,
-          opacity: 0.36,
+          opacity: 0.28,
           depthWrite: false,
           blending: THREE.AdditiveBlending,
         })
       )
     );
 
-    // === 6. TARGET LOCK RETICLE & ALLIED SHIPS ===
+    // === 6. F-16 3D TARGET ACQUISITION BRACKETS, PARTY PIPS & RADAR CONTACTS ===
     const lockReticle = new THREE.Group();
-    const lockOuter = createOrbitLine(0.75, 0x5eead4, 0.8, 64);
-    const lockInner = createOrbitLine(0.46, 0x99f6e4, 0.65, 48);
-    lockReticle.add(lockOuter, lockInner);
+    const lbR = 0.24;
+    const lbA = 0.1;
+    const lockBracketGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(-lbR, 0, -lbR), new THREE.Vector3(-lbR + lbA, 0, -lbR),
+      new THREE.Vector3(-lbR, 0, -lbR), new THREE.Vector3(-lbR, 0, -lbR + lbA),
+      new THREE.Vector3(lbR, 0, -lbR), new THREE.Vector3(lbR - lbA, 0, -lbR),
+      new THREE.Vector3(lbR, 0, -lbR), new THREE.Vector3(lbR, 0, -lbR + lbA),
+      new THREE.Vector3(-lbR, 0, lbR), new THREE.Vector3(-lbR + lbA, 0, lbR),
+      new THREE.Vector3(-lbR, 0, lbR), new THREE.Vector3(-lbR, 0, lbR - lbA),
+      new THREE.Vector3(lbR, 0, lbR), new THREE.Vector3(lbR - lbA, 0, lbR),
+      new THREE.Vector3(lbR, 0, lbR), new THREE.Vector3(lbR, 0, lbR - lbA),
+    ]);
+    const lockBracketMat = new THREE.LineBasicMaterial({
+      color: 0x22c55e,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const lockBrackets = new THREE.LineSegments(lockBracketGeo, lockBracketMat);
+    lockReticle.add(lockBrackets);
     lockReticle.visible = false;
     fleetGroup.add(lockReticle);
 
     const allyNodes = new Map<
       string,
-      { group: THREE.Group; core: THREE.Mesh; ring: THREE.LineLoop; outerRing: THREE.LineLoop }
+      { group: THREE.Group; core: THREE.Mesh; ring: THREE.LineLoop }
+    >();
+    const contactNodes = new Map<
+      string,
+      { group: THREE.Group; core: THREE.Mesh; ring: THREE.LineLoop; stem: THREE.Line }
     >();
 
     // === 7. OWN-SHIP 3D TACTICAL WIREFRAME VIEW ===
@@ -1339,6 +1441,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         fleet: f,
         viewMode: mode,
         selectedAlly: curSelAlly,
+        selectedContact: curSelContact,
         shipName: sName,
         activeSystem: curSys,
         activeRoute: rt,
@@ -1428,20 +1531,20 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         // Own ship position (only shown in the system where the pilot actually is!)
         const ownSys = inferSystemForPlanet(s.zone) || inferSystemForPlanet(s.planet) || "Stanton";
         ownGroup.visible = ownSys === curSys;
+        let ownAngle = t * 0.18 + 0.9;
         if (ownGroup.visible) {
           const ownAnchor = resolveBodyAnchor(s.planet, s.zone, planetPositions, moonPositions);
           const ownOrbitR = ownAnchor.isMoon ? 0.46 : 1.48;
-          const ownAngle = t * 0.18 + 0.9;
           ownGroup.position.set(
             ownAnchor.pos.x + Math.cos(ownAngle) * ownOrbitR,
-            0.18 + Math.sin(t * 2.0) * 0.05,
+            0.18 + Math.sin(t * 2.0) * 0.04,
             ownAnchor.pos.z + Math.sin(ownAngle) * ownOrbitR
           );
           ownBeacon.rotation.z = -ownAngle;
           ownGridRing1.rotation.y += 0.008;
         }
 
-        // Connected friends / allies in current system
+        // Connected party members in current system (strictly Green #22c55e per F-16 HSD IFF)
         const activeCallsigns = new Set(f.map((a) => a.callsign));
         for (const [cs, obj] of allyNodes.entries()) {
           if (!activeCallsigns.has(cs)) {
@@ -1451,35 +1554,35 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         }
 
         const allyWorldPos: Record<string, THREE.Vector3> = {};
+        const allyHeadingAngle: Record<string, number> = {};
         const planetAllyCounter = new Map<string, number>();
         f.forEach((ally) => {
           let entry = allyNodes.get(ally.callsign);
           if (!entry) {
             const g = new THREE.Group();
             const core = new THREE.Mesh(
-              new THREE.OctahedronGeometry(ally.ship_class === "Capital" ? 0.34 : 0.22, 0),
+              new THREE.SphereGeometry(ally.ship_class === "Capital" ? 0.085 : 0.06, 10, 10),
               new THREE.MeshBasicMaterial({
-                color: 0x5eead4,
+                color: F16_IFF_HEX.party,
                 transparent: true,
-                opacity: 0.92,
+                opacity: 0.94,
                 blending: THREE.AdditiveBlending,
               })
             );
-            const ring = createOrbitLine(0.42, 0x5eead4, 0.65, 40);
-            const outerRing = createOrbitLine(0.64, 0x2dd4bf, 0.28, 48);
+            const ring = createOrbitLine(0.16, 0xf59e0b, 0.72, 24);
             const stem = new THREE.Line(
               new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, floorY, 0)]),
               new THREE.LineBasicMaterial({
-                color: 0x2dd4bf,
+                color: F16_IFF_HEX.party,
                 transparent: true,
-                opacity: 0.24,
+                opacity: 0.2,
                 depthWrite: false,
                 blending: THREE.AdditiveBlending,
               })
             );
-            g.add(core, ring, outerRing, stem);
+            g.add(core, ring, stem);
             fleetGroup.add(g);
-            entry = { group: g, core, ring, outerRing };
+            entry = { group: g, core, ring };
             allyNodes.set(ally.callsign, entry);
           }
 
@@ -1494,58 +1597,135 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           const formationAngleOffset = f.length > 3 ? Math.floor(localSlot / 3) * 0.42 : 0;
           const rDist =
             (anchor.isMoon ? 0.48 : Math.min(2.65, Math.max(1.3, ally.orbit_radius * 0.88))) + formationScale;
-          const ax = anchor.pos.x + Math.cos(ally.orbit_angle_rad + formationAngleOffset) * rDist;
-          const az = anchor.pos.z + Math.sin(ally.orbit_angle_rad + formationAngleOffset) * rDist;
+          const effAngle = ally.orbit_angle_rad + formationAngleOffset;
+          const ax = anchor.pos.x + Math.cos(effAngle) * rDist;
+          const az = anchor.pos.z + Math.sin(effAngle) * rDist;
           entry.group.position.set(ax, 0.22, az);
-          entry.core.rotation.y += 0.02;
-          entry.outerRing.rotation.y -= 0.01;
           allyWorldPos[ally.callsign] = new THREE.Vector3(ax, 0.22, az);
+          allyHeadingAngle[ally.callsign] = effAngle;
 
-          const col =
-            ally.under_fire || ally.status === "DISTRESS"
-              ? 0xef4444
-              : ally.status === "QUANTUM"
-                ? 0xc084fc
-                : 0x5eead4;
-          (entry.core.material as THREE.MeshBasicMaterial).color.setHex(col);
-          (entry.ring.material as THREE.LineBasicMaterial).color.setHex(col);
-          (entry.outerRing.material as THREE.LineBasicMaterial).color.setHex(col);
-          const pulse = ally.under_fire || ally.status === "DISTRESS" ? 1.0 + Math.abs(Math.sin(t * 7)) * 0.6 : 1.0;
-          entry.ring.scale.setScalar(pulse);
+          // Party tracks stay F-16 Green (#22c55e) even when under fire; amber ring indicates distress.
+          (entry.core.material as THREE.MeshBasicMaterial).color.setHex(F16_IFF_HEX.party);
+          const distressed = Boolean(ally.under_fire || ally.incapacitated || ally.status === "DISTRESS");
+          entry.ring.visible = distressed;
+          if (distressed) {
+            entry.ring.scale.setScalar(1.0 + Math.abs(Math.sin(t * 7)) * 0.42);
+          }
         });
 
-        // Smooth camera fly-to target
+        // Hostile (Red), Friendly (Blue), Unknown (Yellow) FCR / Link-16 radar contacts
+        const rcs = s.radar_contacts || [];
+        const activeContactIds = new Set(rcs.map((c) => c.contact_id));
+        for (const [cid, obj] of contactNodes.entries()) {
+          if (!activeContactIds.has(cid)) {
+            fleetGroup.remove(obj.group);
+            contactNodes.delete(cid);
+          }
+        }
+
+        const contactWorldPos: Record<string, THREE.Vector3> = {};
+        const contactHeadingAngle: Record<string, number> = {};
+        rcs.forEach((rc, idx) => {
+          const iff = resolveContactIff(rc);
+          const hexCol = F16_IFF_HEX[iff];
+          let entry = contactNodes.get(rc.contact_id);
+          if (!entry) {
+            const g = new THREE.Group();
+            const core = new THREE.Mesh(
+              new THREE.OctahedronGeometry(0.072, 0),
+              new THREE.MeshBasicMaterial({
+                color: hexCol,
+                transparent: true,
+                opacity: 0.95,
+                blending: THREE.AdditiveBlending,
+              })
+            );
+            const ring = createOrbitLine(0.16, hexCol, 0.85, 24);
+            const stem = new THREE.Line(
+              new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, floorY, 0)]),
+              new THREE.LineBasicMaterial({
+                color: hexCol,
+                transparent: true,
+                opacity: 0.24,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending,
+              })
+            );
+            g.add(core, ring, stem);
+            fleetGroup.add(g);
+            entry = { group: g, core, ring, stem };
+            contactNodes.set(rc.contact_id, entry);
+          }
+
+          const rcPlanet = rc.planet || s.planet || "Crusader";
+          const rcZone = rc.zone || s.zone || rcPlanet;
+          const rcSys = inferSystemForPlanet(rcZone) || inferSystemForPlanet(rcPlanet) || "Stanton";
+          entry.group.visible = rcSys === curSys;
+          if (!entry.group.visible) return;
+
+          const anchor = resolveBodyAnchor(rcPlanet, rcZone, planetPositions, moonPositions);
+          const baseAng = typeof rc.orbit_angle_rad === "number" ? rc.orbit_angle_rad : (idx * 1.15) % Math.PI;
+          const rDist = anchor.isMoon ? 0.54 : Math.min(2.55, Math.max(1.25, rc.orbit_radius || 1.68));
+          const cx = anchor.pos.x + Math.cos(baseAng) * rDist;
+          const cz = anchor.pos.z + Math.sin(baseAng) * rDist;
+          entry.group.position.set(cx, 0.24, cz);
+          contactWorldPos[rc.contact_id] = new THREE.Vector3(cx, 0.24, cz);
+          contactHeadingAngle[rc.contact_id] = baseAng;
+
+          (entry.core.material as THREE.MeshBasicMaterial).color.setHex(hexCol);
+          (entry.ring.material as THREE.LineBasicMaterial).color.setHex(hexCol);
+          (entry.stem.material as THREE.LineBasicMaterial).color.setHex(hexCol);
+          const isLocked = Boolean(rc.locked || curSelContact?.contact_id === rc.contact_id);
+          entry.ring.visible = isLocked;
+          if (isLocked) {
+            entry.ring.scale.setScalar(1.0 + Math.abs(Math.sin(t * 5.2)) * 0.35);
+          }
+        });
+
+        // Smooth camera fly-to target + IFF-matched F-16 3D bracket reticle
         const desiredTarget = new THREE.Vector3(0, 0, 0);
         if (ctrl.focusMode === "self" && ownGroup.visible) {
           desiredTarget.copy(ownGroup.position);
+          lockBracketMat.color.setHex(F16_IFF_HEX.self);
           lockReticle.visible = true;
           lockReticle.position.copy(ownGroup.position);
           lockReticle.scale.setScalar(1.0 + Math.sin(t * 3.2) * 0.08);
         } else if (ctrl.focusMode === "corpse" && corpseGroup.visible) {
           desiredTarget.copy(corpseGroup.position);
+          lockBracketMat.color.setHex(F16_IFF_HEX.hostile);
           lockReticle.visible = true;
           lockReticle.position.copy(corpseGroup.position);
           lockReticle.scale.setScalar(1.1 + Math.sin(t * 4.0) * 0.12);
         } else if (ctrl.focusMode === "ally" && allyWorldPos[ctrl.focusKey]) {
           desiredTarget.copy(allyWorldPos[ctrl.focusKey]);
+          lockBracketMat.color.setHex(F16_IFF_HEX.party);
           lockReticle.visible = true;
           lockReticle.position.copy(desiredTarget);
-          lockReticle.scale.setScalar(1.05 + Math.sin(t * 3.8) * 0.1);
+          lockReticle.scale.setScalar(1.0 + Math.sin(t * 3.8) * 0.08);
+        } else if (ctrl.focusMode === "contact" && contactWorldPos[ctrl.focusKey]) {
+          desiredTarget.copy(contactWorldPos[ctrl.focusKey]);
+          const foundRc = rcs.find((r) => r.contact_id === ctrl.focusKey);
+          const rcIff = foundRc ? resolveContactIff(foundRc) : "unknown";
+          lockBracketMat.color.setHex(F16_IFF_HEX[rcIff]);
+          lockReticle.visible = true;
+          lockReticle.position.copy(desiredTarget);
+          lockReticle.scale.setScalar(1.05 + Math.sin(t * 4.4) * 0.09);
         } else if (ctrl.focusMode === "planet" && planetPositions[ctrl.focusKey]) {
           desiredTarget.copy(planetPositions[ctrl.focusKey]);
+          lockBracketMat.color.setHex(0x2dd4bf);
           lockReticle.visible = true;
           lockReticle.position.copy(desiredTarget);
-          lockReticle.scale.setScalar(1.85 + Math.sin(t * 2.4) * 0.06);
+          lockReticle.scale.setScalar(2.2 + Math.sin(t * 2.4) * 0.06);
         } else if (ctrl.focusMode === "moon" && moonPositions[ctrl.focusKey]) {
           desiredTarget.copy(moonPositions[ctrl.focusKey]);
+          lockBracketMat.color.setHex(0x38bdf8);
           lockReticle.visible = true;
           lockReticle.position.copy(desiredTarget);
-          lockReticle.scale.setScalar(0.62 + Math.sin(t * 3.0) * 0.06);
+          lockReticle.scale.setScalar(0.95 + Math.sin(t * 3.0) * 0.06);
         } else {
           lockReticle.visible = false;
         }
-        lockOuter.rotation.y += 0.012;
-        lockInner.rotation.y -= 0.018;
+        lockReticle.rotation.y += 0.008;
 
         if (!ctrl.dragging && ctrl.focusMode === "system") {
           ctrl.desiredYaw += 0.00055;
@@ -1564,7 +1744,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         );
         camera.lookAt(ctrl.currentTarget);
 
-        // Project crisp holographic 3D labels
+        // Project crisp naked labels + F-16 HSD / FCR SVG blips
         if (frameCount % 3 === 0) {
           const w = container.clientWidth || window.innerWidth;
           const h = container.clientHeight || window.innerHeight;
@@ -1573,6 +1753,24 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           const hudLeft = hRect ? hRect.left - cRect.left - 32 : w;
           const hudTop = hRect ? hRect.top - cRect.top - 16 : h;
           const nextLabels: ProjectedLabel[] = [];
+          const nextBlips: ProjectedBlip[] = [];
+          const projScreen = (pos: THREE.Vector3, yOff: number) => {
+            projVec.set(pos.x, pos.y + yOff, pos.z).project(camera);
+            const visible = projVec.z >= -1 && projVec.z <= 1;
+            const sx = (projVec.x * 0.5 + 0.5) * w;
+            const sy = (-projVec.y * 0.5 + 0.5) * h;
+            const inHudZone = hRect !== null && sx > hudLeft && sy > hudTop;
+            return { visible, sx, sy, inHudZone };
+          };
+          const vecDirForAngle = (pos: THREE.Vector3, ang: number) => {
+            const p0 = projScreen(pos, 0);
+            const ahead = new THREE.Vector3(pos.x - Math.sin(ang) * 0.45, pos.y, pos.z + Math.cos(ang) * 0.45);
+            const p1 = projScreen(ahead, 0);
+            const dx = p1.sx - p0.sx;
+            const dy = p1.sy - p0.sy;
+            const len = Math.hypot(dx, dy);
+            return len > 0.01 ? { vx: dx / len, vy: dy / len } : { vx: 0, vy: -1 };
+          };
           const pushLabel = (
             id: string,
             pos: THREE.Vector3,
@@ -1581,11 +1779,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             sub?: string,
             yOff = 0.55
           ) => {
-            projVec.set(pos.x, pos.y + yOff, pos.z).project(camera);
-            const visible = projVec.z >= -1 && projVec.z <= 1;
-            const sx = (projVec.x * 0.5 + 0.5) * w;
-            const sy = (-projVec.y * 0.5 + 0.5) * h;
-            const inHudZone = hRect !== null && sx > hudLeft && sy > hudTop;
+            const { visible, sx, sy, inHudZone } = projScreen(pos, yOff);
             if (visible && !inHudZone && sx > 24 && sx < w - 24 && sy > 54 && sy < h - 78) {
               nextLabels.push({ id, text, sub, kind, x: sx, y: sy, visible: true });
             }
@@ -1614,41 +1808,97 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             }
           });
 
-          if (ownGroup.visible) {
-            const shortShip = (sName || s.zone).replace(/\s*\([^)]*\)/g, "").trim();
-            pushLabel("own-ship", ownGroup.position, "YOU", "self", shortShip, 0.56);
-          }
-
           if (corpseGroup.visible && deathMk) {
             pushLabel("corpse-mk", corpseGroup.position, "CORPSE BEACON", "corpse", deathMk.zone, 0.48);
+          }
+
+          const totalTracks = f.length + rcs.length;
+
+          if (ownGroup.visible) {
+            const { visible, sx, sy, inHudZone } = projScreen(ownGroup.position, 0);
+            if (visible && !inHudZone && sx > 24 && sx < w - 24 && sy > 54 && sy < h - 78) {
+              const { vx, vy } = vecDirForAngle(ownGroup.position, ownAngle);
+              nextBlips.push({
+                id: "own-ship",
+                iff: "self",
+                callsign: "YOU",
+                sub: (sName || s.zone || "Ownship").replace(/\s*\([^)]*\)/g, "").trim(),
+                x: sx,
+                y: sy,
+                vx,
+                vy,
+                locked: ctrl.focusMode === "self",
+                distressed: false,
+              });
+            }
+            pushLabel("own-ship", ownGroup.position, "YOU", "self", undefined, 0.28);
           }
 
           const crowdedFleet = f.length > 4 && ctrl.currentDist >= 8.5;
           let projectedAllyTags = 0;
           f.forEach((ally) => {
             const ap = allyWorldPos[ally.callsign];
-            if (ap) {
-              const isAlert = ally.incapacitated || ally.under_fire || ally.status === "DISTRESS";
-              const isFocused = curSelAlly?.callsign === ally.callsign;
-              const isClose = ap.distanceTo(ctrl.currentTarget) < 5.5;
-              if (crowdedFleet && !isAlert && !isFocused && !isClose) {
-                return;
-              }
-              if (f.length > 6 && projectedAllyTags >= 10 && !isAlert && !isFocused) {
-                return;
-              }
-              projectedAllyTags += 1;
+            if (!ap) return;
+            const distressed = Boolean(ally.incapacitated || ally.under_fire || ally.status === "DISTRESS");
+            const isFocused = curSelAlly?.callsign === ally.callsign && !curSelContact;
+            const isClose = ap.distanceTo(ctrl.currentTarget) < 5.5;
+            if (crowdedFleet && !distressed && !isFocused && !isClose) return;
+            if (f.length > 6 && projectedAllyTags >= 10 && !distressed && !isFocused) return;
+            projectedAllyTags += 1;
+
+            const { visible, sx, sy, inHudZone } = projScreen(ap, 0);
+            if (visible && !inHudZone && sx > 24 && sx < w - 24 && sy > 54 && sy < h - 78) {
+              const { vx, vy } = vecDirForAngle(ap, allyHeadingAngle[ally.callsign] ?? ally.orbit_angle_rad);
+              nextBlips.push({
+                id: `ally-${ally.callsign}`,
+                iff: "party",
+                callsign: ally.callsign.toUpperCase(),
+                sub: `${ally.ship_name} · ${ally.zone || ally.planet}`,
+                x: sx,
+                y: sy,
+                vx,
+                vy,
+                locked: isFocused && ctrl.focusMode === "ally",
+                distressed,
+                ally,
+              });
+            }
+            if (totalTracks <= 8 || isFocused || distressed) {
+              pushLabel(`ally-${ally.callsign}`, ap, ally.callsign.toUpperCase(), "party", undefined, 0.28);
+            }
+          });
+
+          rcs.forEach((rc, idx) => {
+            const cp = contactWorldPos[rc.contact_id];
+            if (!cp) return;
+            const iff = resolveContactIff(rc);
+            const isSelected = curSelContact?.contact_id === rc.contact_id;
+            const isLocked = Boolean(rc.locked || isSelected);
+            const { visible, sx, sy, inHudZone } = projScreen(cp, 0);
+            if (visible && !inHudZone && sx > 24 && sx < w - 24 && sy > 54 && sy < h - 78) {
+              const { vx, vy } = vecDirForAngle(cp, contactHeadingAngle[rc.contact_id] ?? idx * 1.15);
+              nextBlips.push({
+                id: `rc-${rc.contact_id}`,
+                iff,
+                callsign: (rc.callsign || rc.ship_name).toUpperCase(),
+                sub: `${rc.ship_name} · ${rc.bearing_clock} · ${Math.round(rc.distance_m)}m`,
+                x: sx,
+                y: sy,
+                vx,
+                vy,
+                locked: isLocked,
+                distressed: iff === "hostile",
+                contact: rc,
+              });
+            }
+            if (totalTracks <= 8 || isLocked || iff === "hostile") {
               pushLabel(
-                `ally-${ally.callsign}`,
-                ap,
-                ally.callsign.toUpperCase(),
-                isAlert ? "alert" : "ally",
-                f.length > 6 && !isFocused && !isAlert
-                  ? ally.planet
-                  : ally.ship_name
-                    ? `${ally.ship_name} · ${ally.zone || ally.planet}`
-                    : (ally.zone || ally.planet),
-                0.56
+                `rc-${rc.contact_id}`,
+                cp,
+                (rc.callsign || rc.ship_name).toUpperCase(),
+                iff,
+                undefined,
+                0.28
               );
             }
           });
@@ -1673,6 +1923,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           });
           const visibleLabels = nextLabels.filter((lb) => lb.visible);
           setLabels(visibleLabels);
+          setBlips(nextBlips);
           const band =
             ctrl.currentDist < 5.8
               ? "LOCAL GRID"
@@ -1686,7 +1937,10 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       } else {
         camera.position.lerp(new THREE.Vector3(0, 7.0, 10.6), 0.06);
         camera.lookAt(0, 0, 0);
-        if (frameCount % 6 === 0) setLabels([]);
+        if (frameCount % 6 === 0) {
+          setLabels([]);
+          setBlips([]);
+        }
 
         const updateArc = (arc: THREE.Mesh, pct: number) => {
           const mat = arc.material as THREE.MeshBasicMaterial;
@@ -1780,6 +2034,67 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
               <span className="holo-tag-title">{lb.text}</span>
               {lb.sub && <span className="holo-tag-sub">{lb.sub}</span>}
             </div>
+          ))}
+        </div>
+      )}
+
+      {/* Authentic F-16 HSD / FCR Color IFF Target Acquisition Blips */}
+      {viewMode === "fleet" && (
+        <div className="f16-blip-layer">
+          {blips.map((bp) => (
+            <button
+              key={bp.id}
+              type="button"
+              className={`f16-blip f16-blip-${bp.iff}${bp.locked ? " locked" : ""}`}
+              style={{ transform: `translate(${bp.x}px, ${bp.y}px) translate(-50%, -50%)` }}
+              title={`${bp.callsign}${bp.sub ? ` — ${bp.sub}` : ""}`}
+              onClick={() => {
+                if (bp.ally) quickFocusAlly(bp.ally);
+                else if (bp.contact) quickFocusContact(bp.contact);
+                else if (bp.iff === "self") quickFocusSelf();
+              }}
+            >
+              <svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="square" strokeLinejoin="miter" aria-hidden="true">
+                {bp.iff !== "self" && (
+                  <line x1="11" y1="11" x2={11 + bp.vx * 6.5} y2={11 + bp.vy * 6.5} strokeWidth="1.2" opacity="0.88" />
+                )}
+                {bp.iff === "self" && (
+                  <path d="M11 5.5V16M7 11.5H15M8.8 15.5H13.2" strokeWidth="1.5" />
+                )}
+                {bp.iff === "party" && (
+                  <>
+                    <circle cx="11" cy="11" r="4.2" />
+                    <circle cx="11" cy="11" r="1.3" fill="currentColor" stroke="none" />
+                    {bp.distressed && (
+                      <circle cx="11" cy="11" r="7.4" stroke="#f59e0b" strokeWidth="1.2" strokeDasharray="2.2 2" />
+                    )}
+                  </>
+                )}
+                {bp.iff === "friendly" && (
+                  <>
+                    <circle cx="11" cy="11" r="4.2" />
+                    <path d="M6.8 11 A4.2 4.2 0 0 1 15.2 11" fill="currentColor" fillOpacity="0.22" stroke="none" />
+                    <circle cx="11" cy="11" r="1.2" fill="currentColor" stroke="none" />
+                  </>
+                )}
+                {bp.iff === "hostile" && (
+                  <polygon points="11,5.2 16.8,11 11,16.8 5.2,11" fill="currentColor" fillOpacity="0.16" />
+                )}
+                {bp.iff === "unknown" && (
+                  <>
+                    <path d="M6.5 16V6.5H15.5V16" />
+                    <rect x="9.6" y="9.6" width="2.8" height="2.8" fill="currentColor" stroke="none" />
+                  </>
+                )}
+                {bp.locked && (
+                  <path
+                    className="f16-td-box"
+                    d="M2.2 7V2.2H7M15 2.2H19.8V7M19.8 15V19.8H15M7 19.8H2.2V15"
+                    strokeWidth="1.4"
+                  />
+                )}
+              </svg>
+            </button>
           ))}
         </div>
       )}
@@ -1990,46 +2305,67 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
 
       {/* Minimalist plasma tactical telemetry + focus, Quantum Route & zoom controls */}
       <div className="holo-bottom-hud" ref={hudRef}>
-        <div className="hud-glass-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <div>
-            <div style={{ fontSize: 9, color: "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
-              {viewMode === "ship"
-                ? "OWN VESSEL · HULL TELEMETRY"
-                : viewMode === "ally_ship"
-                  ? "WINGMAN HULL · TACTICAL VIEW"
-                  : `SCALE · ${zoomBand}`}
+        <div className="hud-glass-card">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <div>
+              <div style={{ fontSize: 9, color: "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
+                {viewMode === "ship"
+                  ? "OWN VESSEL · HULL TELEMETRY"
+                  : viewMode === "ally_ship"
+                    ? "WINGMAN HULL · TACTICAL VIEW"
+                    : `SCALE · ${zoomBand}`}
+              </div>
+              <div style={{ fontSize: 11, fontWeight: 600, color: "var(--teal-bright)", marginTop: 2 }}>
+                {viewMode === "ship"
+                  ? `${(shipName || "No Active Vessel").toUpperCase()} · ${(ship.zone || ship.planet || "Space").toUpperCase()}`
+                  : viewMode === "ally_ship"
+                    ? `${(selectedAlly?.callsign || "WINGMAN").toUpperCase()} · ${(selectedAlly?.ship_name || "No Buddy Selected").toUpperCase()}`
+                    : focusLabel}
+              </div>
             </div>
-            <div style={{ fontSize: 11, fontWeight: 600, color: "var(--teal-bright)", marginTop: 2 }}>
-              {viewMode === "ship"
-                ? `${(shipName || "No Active Vessel").toUpperCase()} · ${(ship.zone || ship.planet || "Space").toUpperCase()}`
-                : viewMode === "ally_ship"
-                  ? `${(selectedAlly?.callsign || "WINGMAN").toUpperCase()} · ${(selectedAlly?.ship_name || "No Buddy Selected").toUpperCase()}`
-                  : focusLabel}
-            </div>
+            {viewMode === "fleet" ? (
+              <div style={{ display: "flex", gap: 4 }}>
+                <button className="btn icon-only" onClick={() => quickZoom(0.62)} title="Zoom In">
+                  <Plus size={12} />
+                </button>
+                <button className="btn icon-only" onClick={() => quickZoom(1.58)} title="Zoom Out">
+                  <Minus size={12} />
+                </button>
+                <button className="btn icon-only" onClick={quickReset} title="Reset System Overview">
+                  <RotateCcw size={12} />
+                </button>
+              </div>
+            ) : (
+              <button
+                className="btn"
+                style={{ fontSize: 10, padding: "4px 8px" }}
+                onClick={() => {
+                  setViewMode("fleet");
+                  setFocusLabel(`${activeSystem.toUpperCase()} SYSTEM OVERVIEW`);
+                }}
+              >
+                StarMap
+              </button>
+            )}
           </div>
-          {viewMode === "fleet" ? (
-            <div style={{ display: "flex", gap: 4 }}>
-              <button className="btn icon-only" onClick={() => quickZoom(0.62)} title="Zoom In">
-                <Plus size={12} />
-              </button>
-              <button className="btn icon-only" onClick={() => quickZoom(1.58)} title="Zoom Out">
-                <Minus size={12} />
-              </button>
-              <button className="btn icon-only" onClick={quickReset} title="Reset System Overview">
-                <RotateCcw size={12} />
+          {viewMode === "fleet" && (
+            <div className="f16-iff-legend">
+              <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                <span style={{ color: "#22c55e" }}>○ PTY</span>
+                <span style={{ color: "#38bdf8" }}>◠ FRD</span>
+                <span style={{ color: "#ef4444" }}>◇ HST</span>
+                <span style={{ color: "#facc15" }}>⊓ UNK</span>
+              </div>
+              <button
+                className={`btn ${(ship.radar_contacts?.length ?? 0) > 0 ? "active" : ""}`}
+                style={{ fontSize: 8.5, padding: "2px 6px" }}
+                disabled={iffDemoBusy}
+                onClick={() => triggerIffDemo((ship.radar_contacts?.length ?? 0) === 0)}
+                title="Toggle simulated F-16 HSD / FCR contacts (Hostile, Friendly, Unknown)"
+              >
+                {(ship.radar_contacts?.length ?? 0) > 0 ? `IFF (${ship.radar_contacts?.length})` : "IFF Sim"}
               </button>
             </div>
-          ) : (
-            <button
-              className="btn"
-              style={{ fontSize: 10, padding: "4px 8px" }}
-              onClick={() => {
-                setViewMode("fleet");
-                setFocusLabel(`${activeSystem.toUpperCase()} SYSTEM OVERVIEW`);
-              }}
-            >
-              StarMap
-            </button>
           )}
         </div>
 
@@ -2175,58 +2511,91 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           </div>
         )}
 
-        {selectedAlly && viewMode === "fleet" && (
-          <div className="hud-glass-card">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 9.5, color: selectedAlly.under_fire || selectedAlly.incapacitated ? "#fca5a5" : "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
-                {selectedAlly.squad} · {selectedAlly.status}
-              </span>
-              {sameShard && (
-                <span style={{ fontSize: 8.5, fontWeight: 700, color: "#6ee7b7", letterSpacing: "0.08em" }}>
-                  ● SAME SHARD
-                </span>
-              )}
-              {diffShard && (
-                <span style={{ fontSize: 8.5, fontWeight: 700, color: "#fbbf24", letterSpacing: "0.08em" }}>
-                  ▲ SHARD MISMATCH
-                </span>
-              )}
-            </div>
-            <div style={{ fontWeight: 600, color: "var(--teal-bright)", marginTop: 3 }}>
-              {selectedAlly.callsign} — {selectedAlly.ship_name}
-            </div>
-            <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 3 }}>
-              {selectedAlly.zone} · SHD {Number(selectedAlly.shields_pct ?? 0).toFixed(0)}% · HULL {Number(selectedAlly.hull_pct ?? 0).toFixed(0)}% · HP {Number(selectedAlly.health_pct ?? 100).toFixed(0)}%
-            </div>
-            {fleet.length <= 4 && (selectedAlly.weapons_summary || (selectedAlly.missiles_max ?? 0) > 0) && (
-              <div style={{ fontSize: 10, color: "#ccfbf1", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                {selectedAlly.weapons_summary || ""}
-                {(selectedAlly.missiles_max ?? 0) > 0 ? ` · Msl ${selectedAlly.missiles_remaining ?? 0}/${selectedAlly.missiles_max}` : ""}
+        {selectedContact && viewMode === "fleet" ? (
+          (() => {
+            const iff = resolveContactIff(selectedContact);
+            const colHex = iff === "hostile" ? "#ef4444" : iff === "friendly" ? "#38bdf8" : "#facc15";
+            return (
+              <div className="hud-glass-card">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 9.5, color: colHex, letterSpacing: "0.14em", textTransform: "uppercase", fontWeight: 700 }}>
+                    F-16 FCR · {iff.toUpperCase()}
+                    {selectedContact.locked ? " · TD LOCKED" : ""}
+                  </span>
+                  <button className="btn icon-only" onClick={() => setSelectedContact(null)} title="Unlock FCR Track">
+                    <X size={11} />
+                  </button>
+                </div>
+                <div style={{ fontWeight: 700, color: colHex, marginTop: 3 }}>
+                  {(selectedContact.callsign || selectedContact.contact_id).toUpperCase()} — {selectedContact.ship_name}
+                </div>
+                <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 3 }}>
+                  {selectedContact.zone || selectedContact.planet || "Deep Space"} · {selectedContact.bearing_clock} ·{" "}
+                  {selectedContact.distance_m > 0 ? `${(selectedContact.distance_m / 1000).toFixed(1)} km` : "Last Known"} ·{" "}
+                  {Number(selectedContact.speed_mps ?? 0).toFixed(0)} m/s
+                </div>
+                <div style={{ fontSize: 9.5, color: "#94a3b8", marginTop: 4 }}>
+                  Authority: <strong style={{ color: "#cbd5e1" }}>{(selectedContact.telemetry_authority || "simulator").toUpperCase()}</strong>
+                </div>
               </div>
-            )}
-            <div style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <button
-                className="btn active"
-                style={{ fontSize: 10, padding: "4px 8px" }}
-                onClick={() => {
-                  setViewMode("ally_ship");
-                  setRosterOpen(false);
-                  setFocusLabel(`WINGMAN HULL · ${selectedAlly.callsign.toUpperCase()} (${selectedAlly.ship_name.toUpperCase()})`);
-                }}
-              >
-                Inspect Ship
-              </button>
-              {onRequestRouteToAlly && (
-                <button
-                  className="btn"
-                  style={{ fontSize: 10, padding: "4px 8px" }}
-                  onClick={() => onRequestRouteToAlly(selectedAlly)}
-                >
-                  <Navigation size={11} /> Route to {selectedAlly.callsign}
-                </button>
+            );
+          })()
+        ) : (
+          selectedAlly &&
+          viewMode === "fleet" && (
+            <div className="hud-glass-card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 9.5, color: selectedAlly.under_fire || selectedAlly.incapacitated ? "#fbbf24" : "#22c55e", letterSpacing: "0.14em", textTransform: "uppercase" }}>
+                  PARTY · {selectedAlly.squad} · {selectedAlly.status}
+                </span>
+                {sameShard && (
+                  <span style={{ fontSize: 8.5, fontWeight: 700, color: "#6ee7b7", letterSpacing: "0.08em" }}>
+                    ● SAME SHARD
+                  </span>
+                )}
+                {diffShard && (
+                  <span style={{ fontSize: 8.5, fontWeight: 700, color: "#fbbf24", letterSpacing: "0.08em" }}>
+                    ▲ SHARD MISMATCH
+                  </span>
+                )}
+              </div>
+              <div style={{ fontWeight: 600, color: "#4ade80", marginTop: 3 }}>
+                {selectedAlly.callsign} — {selectedAlly.ship_name}
+              </div>
+              <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 3 }}>
+                {selectedAlly.zone} · SHD {Number(selectedAlly.shields_pct ?? 0).toFixed(0)}% · HULL {Number(selectedAlly.hull_pct ?? 0).toFixed(0)}% · HP {Number(selectedAlly.health_pct ?? 100).toFixed(0)}%
+              </div>
+              {fleet.length <= 4 && (selectedAlly.weapons_summary || (selectedAlly.missiles_max ?? 0) > 0) && (
+                <div style={{ fontSize: 10, color: "#ccfbf1", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {selectedAlly.weapons_summary || ""}
+                  {(selectedAlly.missiles_max ?? 0) > 0 ? ` · Msl ${selectedAlly.missiles_remaining ?? 0}/${selectedAlly.missiles_max}` : ""}
+                </div>
               )}
+              <div style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  className="btn active"
+                  style={{ fontSize: 10, padding: "4px 8px" }}
+                  onClick={() => {
+                    setSelectedContact(null);
+                    setViewMode("ally_ship");
+                    setRosterOpen(false);
+                    setFocusLabel(`WINGMAN HULL · ${selectedAlly.callsign.toUpperCase()} (${selectedAlly.ship_name.toUpperCase()})`);
+                  }}
+                >
+                  Inspect Ship
+                </button>
+                {onRequestRouteToAlly && (
+                  <button
+                    className="btn"
+                    style={{ fontSize: 10, padding: "4px 8px" }}
+                    onClick={() => onRequestRouteToAlly(selectedAlly)}
+                  >
+                    <Navigation size={11} /> Route to {selectedAlly.callsign}
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
+          )
         )}
 
         <div

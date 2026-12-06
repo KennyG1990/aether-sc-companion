@@ -91,7 +91,7 @@ use crate::telemetry::grpc_stream::{apply_cig_delta_to_ship, stream_once_over_h2
 use crate::telemetry::hosas::HosasManager;
 use crate::telemetry::keybinds::ActionMapsProfile;
 use crate::telemetry::sandbox_ops::{execute_cockpit_macro, FixerSandboxManager, QuantumBridgeRadio, COCKPIT_VOICE_MACROS};
-use crate::telemetry::simulator::{AllyShipState, PowerControlCommand, TelemetrySimulator};
+use crate::telemetry::simulator::{AllyShipState, PowerControlCommand, RadarContact, TelemetrySimulator};
 use crate::telemetry::tactical::{
     analyze_combat_threat, analyze_mining_rock, calculate_crew_payout_split,
     calculate_klescher_parole, plan_quantum_route, QuantaniumTimer,
@@ -739,7 +739,20 @@ struct ScenarioReq {
 }
 
 async fn api_scenario(State(st): State<Arc<AppState>>, Json(req): Json<ScenarioReq>) -> Json<Value> {
+    let sc = req.scenario.trim().to_lowercase();
     let detail = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).trigger_scenario(&req.scenario);
+    if matches!(sc.as_str(), "f16_iff_demo" | "tactical_contacts") {
+        let ids: Vec<String> = st
+            .simulator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ship
+            .radar_contacts
+            .iter()
+            .map(|c| c.contact_id.clone())
+            .collect();
+        st.triggers.lock().unwrap_or_else(|e| e.into_inner()).mark_radar_seen(&ids);
+    }
     Json(json!({"ok": true, "scenario": req.scenario, "detail": detail}))
 }
 
@@ -2922,7 +2935,28 @@ async fn api_party_simulate(
         .detected_shard
         .clone();
     match st.lobby.start_simulated_party(&preset, &shard) {
-        Ok(_) => Json(party_status_payload(&st, true)).into_response(),
+        Ok(_) => {
+            let mode = preset.trim().to_lowercase();
+            if matches!(mode.as_str(), "clear" | "off" | "stop" | "leave") {
+                st.simulator
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ship
+                    .radar_contacts
+                    .retain(|c| c.telemetry_authority != "party_sim");
+            } else {
+                let ids = st
+                    .simulator
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .seed_f16_tactical_contacts("party_sim");
+                st.triggers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mark_radar_seen(&ids);
+            }
+            Json(party_status_payload(&st, true)).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
     }
 }
@@ -4491,6 +4525,43 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                         if st_loop.ws_tx.receiver_count() > 0 || !events.is_empty() {
                             let pending: Vec<Value> = st_loop.executor.list_pending().into_iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
                             let gl_status = st_loop.gamelog.lock().unwrap_or_else(|e| e.into_inner()).status_json();
+                            if let Some(killer) = gl_status["last_death"]["killer"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|k| {
+                                    !k.is_empty()
+                                        && !k.eq_ignore_ascii_case("Unknown")
+                                        && !k.eq_ignore_ascii_case("Environment")
+                                        && !k.eq_ignore_ascii_case(&pilot_name)
+                                })
+                            {
+                                if !ship.radar_contacts.iter().any(|c| c.callsign.eq_ignore_ascii_case(killer)) {
+                                    let d_planet = gl_status["last_death"]["planet"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(&ship.planet);
+                                    let d_zone = gl_status["last_death"]["zone"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(&ship.zone);
+                                    ship.radar_contacts.push(RadarContact {
+                                        contact_id: format!("kos_{}", killer.to_lowercase().replace(' ', "_")),
+                                        callsign: killer.to_string(),
+                                        ship_name: "Hostile Attacker".to_string(),
+                                        hostile: true,
+                                        iff: "hostile".to_string(),
+                                        bearing_clock: "Last Known".to_string(),
+                                        distance_m: 0.0,
+                                        speed_mps: 0.0,
+                                        planet: d_planet.to_string(),
+                                        zone: d_zone.to_string(),
+                                        orbit_angle_rad: 2.8,
+                                        orbit_radius: 1.42,
+                                        locked: false,
+                                        telemetry_authority: "gamelog_kos".to_string(),
+                                    });
+                                }
+                            }
                             let pkt = json!({
                                 "type": "telemetry_frame",
                                 "ship": ship,
@@ -9296,5 +9367,76 @@ mod tests {
         assert_eq!(crate::llm::jev::jev_diagnostics_json()["circuit_open"], true);
         crate::llm::jev::reset_jev_circuit();
         let _ = api_party_simulate(State(Arc::clone(&st)), Some(Json(PartySimulateReq { preset: Some("clear".into()) }))).await;
+    }
+
+    #[tokio::test]
+    async fn test_v103_f16_iff_radar_contacts_shapes_party_sim_and_clear() {
+        let st = test_app_state(8786);
+        // Negative check: clean simulator starts with zero synthetic radar contacts
+        assert!(
+            st.simulator.lock().unwrap().ship.radar_contacts.is_empty(),
+            "baseline simulator must have zero synthetic radar contacts"
+        );
+
+        // 1. Trigger f16_iff_demo scenario -> seeds hostile, friendly, and unknown contacts
+        let sc_resp = api_scenario(
+            State(Arc::clone(&st)),
+            Json(ScenarioReq {
+                scenario: "f16_iff_demo".into(),
+            }),
+        )
+        .await;
+        assert_eq!(sc_resp.0["ok"], true);
+        {
+            let sim = st.simulator.lock().unwrap();
+            let contacts = &sim.ship.radar_contacts;
+            assert!(contacts.iter().any(|c| c.iff == "hostile" && c.hostile && c.locked && c.callsign == "BANDIT-1"));
+            assert!(contacts.iter().any(|c| c.iff == "friendly" && !c.hostile && c.callsign == "UEE-NAVY-4"));
+            assert!(contacts.iter().any(|c| c.iff == "unknown" && !c.hostile && c.callsign == "BOGEY-7"));
+        }
+
+        // 2. Clear contacts cleanly removes seeded tracks
+        let _ = api_scenario(
+            State(Arc::clone(&st)),
+            Json(ScenarioReq {
+                scenario: "clear_contacts".into(),
+            }),
+        )
+        .await;
+        assert!(st.simulator.lock().unwrap().ship.radar_contacts.is_empty());
+
+        // 3. Party simulation duo -> seeds party_sim tactical tracks; clear removes them
+        let sim_resp = api_party_simulate(
+            State(Arc::clone(&st)),
+            Some(Json(PartySimulateReq {
+                preset: Some("duo".into()),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(sim_resp.status(), StatusCode::OK);
+        {
+            let sim = st.simulator.lock().unwrap();
+            let contacts = &sim.ship.radar_contacts;
+            assert!(contacts.iter().any(|c| c.telemetry_authority == "party_sim" && c.iff == "hostile" && c.locked));
+            assert!(contacts.iter().any(|c| c.telemetry_authority == "party_sim" && c.iff == "friendly"));
+            assert!(contacts.iter().any(|c| c.telemetry_authority == "party_sim" && c.iff == "unknown"));
+        }
+
+        let _ = api_party_simulate(
+            State(Arc::clone(&st)),
+            Some(Json(PartySimulateReq {
+                preset: Some("clear".into()),
+            })),
+        )
+        .await;
+        assert!(st
+            .simulator
+            .lock()
+            .unwrap()
+            .ship
+            .radar_contacts
+            .iter()
+            .all(|c| c.telemetry_authority != "party_sim"));
     }
 }
