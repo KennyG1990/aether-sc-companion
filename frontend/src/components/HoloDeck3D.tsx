@@ -43,6 +43,7 @@ interface HoloDeck3DProps {
   localShard?: string;
   onOpenParty?: () => void;
   onRequestRouteToAlly?: (ally: AllyShipState) => void;
+  onOpenPower?: () => void;
 }
 
 interface MoonDef {
@@ -478,6 +479,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   localShard,
   onOpenParty,
   onRequestRouteToAlly,
+  onOpenPower,
 }) => {
   const [viewMode, setViewMode] = useState<"fleet" | "ship">("fleet");
   const [activeSystem, setActiveSystem] = useState<StarSystemKey>(() => inferSystemForPlanet(ship.planet) || "Stanton");
@@ -1799,12 +1801,22 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           </div>
         )}
 
-        <div className="hud-glass-card">
+        <div
+          className="hud-glass-card"
+          onClick={() => onOpenPower?.()}
+          style={{ cursor: onOpenPower ? "pointer" : "default" }}
+          title={onOpenPower ? "Click to open Ship Power & Engineering MFD" : undefined}
+        >
           <div className="metric-row">
             <div className="metric">
               <span className="metric-label">Mode / Pwr</span>
               <span className="metric-val">
-                {ship.master_mode} · {(ship.power_allocation || "BAL").slice(0, 3)}
+                {ship.master_mode} ·{" "}
+                {ship.power_state
+                  ? ship.power_state.master_on
+                    ? `W${ship.power_state.weapons_pct}/T${ship.power_state.thrusters_pct}/S${ship.power_state.shields_pct}`
+                    : "OFFLINE"
+                  : (ship.power_allocation || "BAL").slice(0, 3)}
               </span>
             </div>
             <div className="metric">

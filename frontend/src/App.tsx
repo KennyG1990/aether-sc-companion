@@ -21,6 +21,7 @@ import {
   Wrench,
   Activity,
   Users,
+  Zap,
   X,
 } from "lucide-react";
 import { JarvisCore3D } from "./components/JarvisCore3D";
@@ -45,6 +46,9 @@ const ApiUpdatesModal = lazy(() =>
 );
 const PartyModal = lazy(() =>
   import("./components/PartyModal").then((m) => ({ default: m.PartyModal }))
+);
+const PowerModal = lazy(() =>
+  import("./components/PowerModal").then((m) => ({ default: m.PowerModal }))
 );
 import { InputSource, parseWakeWord } from "./utils/wakeWord";
 import { AetherMicController } from "./utils/voiceCapture";
@@ -151,6 +155,7 @@ export default function App() {
   const [apiUpdatesOpen, setApiUpdatesOpen] = useState(false);
   const [apiWatchStatus, setApiWatchStatus] = useState<CigApiWatchStatus | null>(null);
   const [partyOpen, setPartyOpen] = useState(false);
+  const [powerOpen, setPowerOpen] = useState(false);
   const [partyStatus, setPartyStatus] = useState<PartyStatusData | null>(null);
   const [pendingPartyInvites, setPendingPartyInvites] = useState<PendingPartyInvite[]>([]);
   const [holoCommand, setHoloCommand] = useState<HologramCommand | null>(null);
@@ -616,6 +621,7 @@ export default function App() {
       const cfgRes = await fetch("/api/config");
       if (cfgRes.ok) {
         const data: AetherConfigData = await cfgRes.json();
+        configRef.current = data;
         setConfig(data);
         setTtsEnabled(isOverlayMode ? false : data.tts_enabled);
         if (typeof data.overlay_visible === "boolean") setOverlayActive(data.overlay_visible);
@@ -1106,8 +1112,11 @@ export default function App() {
       return;
     }
     if (cmd.type === "config_updated") {
-      void fetchConfigAndVoices();
-      setRefreshTick((t) => t + 1);
+      void fetchConfigAndVoices().then(() => setRefreshTick((t) => t + 1));
+      return;
+    }
+    if (cmd.type === "open_power_mfd") {
+      setPowerOpen(true);
       return;
     }
     if (cmd.type === "overlay_state") {
@@ -1197,6 +1206,7 @@ export default function App() {
     });
     if (res.ok) {
       const updated = await res.json();
+      configRef.current = updated;
       setConfig(updated);
       if (updated.player2_status?.heartbeat) setHeartbeat(updated.player2_status.heartbeat);
     }
@@ -1601,6 +1611,7 @@ export default function App() {
                 lastDeath={lastDeath}
                 localShard={localShard}
                 onOpenParty={() => setPartyOpen(true)}
+                onOpenPower={() => setPowerOpen(true)}
                 onRequestRouteToAlly={(ally) => {
                   setPartyOpen(false);
                   const dest = ally.zone && ally.zone !== "Stanton" ? ally.zone : ally.planet;
@@ -1813,6 +1824,14 @@ export default function App() {
             />
           )}
         </button>
+        <button
+          className={`btn dock-icon ${powerOpen ? "active" : ""}`}
+          onClick={() => setPowerOpen(true)}
+          title="Ship Power & Engineering MFD"
+          aria-label="Open Ship Power MFD"
+        >
+          <Zap size={14} />
+        </button>
 
         <div className="dock-divider" />
 
@@ -1968,6 +1987,25 @@ export default function App() {
         </ErrorBoundary>
       )}
 
+      {/* Interactive Ship Power & Engineering MFD Modal */}
+      {powerOpen && (
+        <ErrorBoundary
+          title="Ship Power MFD"
+          resetKey={powerOpen ? "open" : "closed"}
+          onReset={() => setPowerOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <PowerModal
+              visible={powerOpen}
+              ship={ship}
+              config={config}
+              onClose={() => setPowerOpen(false)}
+              onSpeak={speak}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+
       {/* Hidden Settings & Diagnostics Modal (Systems, RAG, Receipts, Persona, Config) */}
       {settingsOpen && (
         <ErrorBoundary
@@ -2005,6 +2043,10 @@ export default function App() {
               onOpenApiUpdates={() => {
                 setSettingsOpen(false);
                 setApiUpdatesOpen(true);
+              }}
+              onOpenPower={() => {
+                setSettingsOpen(false);
+                setPowerOpen(true);
               }}
               onPlotRouteOnHolo={(route: HoloRouteDescriptor) => {
                 setSettingsOpen(false);

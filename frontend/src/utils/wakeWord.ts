@@ -22,6 +22,12 @@ const PHONETIC_ALIASES: Record<string, string[]> = {
   aether: ["aether", "ether", "ather", "eather", "ayther", "aither", "heather"],
   jarvis: ["jarvis", "jarvus", "jarves", "jarvish"],
   cortana: ["cortana", "kortana", "cortanna"],
+  ted: ["ted", "tedd", "teddy"],
+  hal: ["hal", "hall"],
+  bob: ["bob", "bobby"],
+  max: ["max", "mack"],
+  sam: ["sam", "sammy"],
+  edi: ["edi", "eddie", "eddy"],
 };
 
 // Ambiguous English words that Whisper occasionally outputs for "Aether" — only match in vocative positions
@@ -88,7 +94,12 @@ function levenshtein(a: string, b: string): number {
   return dp[m][n];
 }
 
-function tokenMatchesAiName(token: string, aiName: string, isVocativeContext: boolean): boolean {
+function tokenMatchesAiName(
+  token: string,
+  aiName: string,
+  isVocativeContext: boolean,
+  isDirectGreeting: boolean = false
+): boolean {
   const tok = token.toLowerCase().replace(/[^a-z0-9]/g, "");
   const target = aiName.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (!tok || !target) return false;
@@ -102,11 +113,71 @@ function tokenMatchesAiName(token: string, aiName: string, isVocativeContext: bo
     if (vocAliases && vocAliases.includes(tok)) return true;
   }
 
+  // Short custom wake words (e.g. "Ted", "Max") get tight greeting-only Whisper phonetic tolerance
+  if (isDirectGreeting && target.length >= 2 && target.length <= 4) {
+    if (
+      target.length === 3 &&
+      tok.length >= 3 &&
+      tok.length <= 4 &&
+      tok[0] === target[0] &&
+      tok[tok.length - 1] === target[target.length - 1] &&
+      levenshtein(tok, target) <= 2
+    ) {
+      return true;
+    }
+    if (target.length === 4 && Math.abs(tok.length - target.length) <= 1) {
+      return levenshtein(tok, target) <= 1;
+    }
+  }
+
   // Allow edit-distance <= 1 for names of length >= 5 (prevents short false positives like "john")
   if (target.length >= 5 && Math.abs(tok.length - target.length) <= 1) {
     return levenshtein(tok, target) <= 1;
   }
   return false;
+}
+
+function findAiNameMatchSpan(words: string[], aiName: string): { startIdx: number; endIdx: number } | null {
+  const nameTokens = aiName
+    .trim()
+    .split(/\s+/)
+    .map((w) => w.toLowerCase().replace(/[^a-z0-9]/g, ""))
+    .filter(Boolean);
+  if (nameTokens.length === 0) return null;
+
+  if (nameTokens.length > 1) {
+    for (let i = 0; i <= words.length - nameTokens.length; i++) {
+      let allMatch = true;
+      for (let j = 0; j < nameTokens.length; j++) {
+        const w = words[i + j].toLowerCase().replace(/[^a-z0-9]/g, "");
+        if (w !== nameTokens[j]) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) {
+        return { startIdx: i, endIdx: i + nameTokens.length - 1 };
+      }
+    }
+  }
+
+  const primaryName = nameTokens[nameTokens.length - 1];
+  for (let i = 0; i < words.length; i++) {
+    const prevClean = i > 0 ? words[i - 1].toLowerCase().replace(/[^a-z]/g, "") : "";
+    const hasTrailingPunct = /[,.:!?]$/.test(words[i]);
+    const prevHasComma = i > 0 && /[,.:!?]$/.test(words[i - 1]);
+    const isDirectGreeting = i > 0 && GREETING_ONLY_WORDS.has(prevClean);
+    const isVocativeContext =
+      i === 0 ||
+      LEAD_IN_WORDS.has(prevClean) ||
+      prevHasComma ||
+      (hasTrailingPunct && i === words.length - 1);
+
+    if (tokenMatchesAiName(words[i], primaryName, isVocativeContext, isDirectGreeting)) {
+      return { startIdx: i, endIdx: i };
+    }
+  }
+  return null;
 }
 
 export function isWhisperSilenceNoise(transcript: string): boolean {
@@ -144,19 +215,16 @@ export function parseWakeWord(
       return { matched: false, kind: "ignored", command: "", raw };
     }
     const words = raw.split(/\s+/);
-    let nameIdx = -1;
-    for (let i = 0; i < Math.min(words.length, 4); i++) {
-      const prevClean = i > 0 ? words[i - 1].toLowerCase().replace(/[^a-z]/g, "") : "";
-      const isVocativeContext =
-        i === 0 || LEAD_IN_WORDS.has(prevClean) || (i > 0 && /[,.:!?]$/.test(words[i - 1]));
-      if (tokenMatchesAiName(words[i], cleanName, isVocativeContext)) {
-        nameIdx = i;
-        break;
-      }
-    }
-    if (nameIdx !== -1 && (nameIdx === 0 || words.slice(0, nameIdx).every((w) => GREETING_ONLY_WORDS.has(w.toLowerCase().replace(/[^a-z]/g, ""))))) {
+    const span = findAiNameMatchSpan(words.slice(0, 5), cleanName);
+    if (
+      span &&
+      (span.startIdx === 0 ||
+        words
+          .slice(0, span.startIdx)
+          .every((w) => GREETING_ONLY_WORDS.has(w.toLowerCase().replace(/[^a-z]/g, ""))))
+    ) {
       const rest = words
-        .slice(nameIdx + 1)
+        .slice(span.endIdx + 1)
         .join(" ")
         .replace(/^[,.:!?\s]+/, "")
         .trim();
@@ -176,31 +244,15 @@ export function parseWakeWord(
   }
 
   const words = raw.split(/\s+/);
+  const span = findAiNameMatchSpan(words, cleanName);
 
-  let nameIdx = -1;
-  for (let i = 0; i < words.length; i++) {
-    const prevClean = i > 0 ? words[i - 1].toLowerCase().replace(/[^a-z]/g, "") : "";
-    const hasTrailingPunct = /[,.:!?]$/.test(words[i]);
-    const prevHasComma = i > 0 && /[,.:!?]$/.test(words[i - 1]);
-    const isVocativeContext =
-      i === 0 ||
-      LEAD_IN_WORDS.has(prevClean) ||
-      prevHasComma ||
-      (hasTrailingPunct && i === words.length - 1);
-
-    if (tokenMatchesAiName(words[i], cleanName, isVocativeContext)) {
-      nameIdx = i;
-      break;
-    }
-  }
-
-  if (nameIdx === -1) {
+  if (!span) {
     return { matched: false, kind: "ignored", command: "", raw };
   }
 
   // Separate words before and after the AI's name
-  const beforeWords = words.slice(0, nameIdx);
-  const afterWords = words.slice(nameIdx + 1);
+  const beforeWords = words.slice(0, span.startIdx);
+  const afterWords = words.slice(span.endIdx + 1);
 
   // Drop pure greetings ("Hey", "Okay") before the name, but KEEP meaningful lead-ins ("No", "Wait", "Actually")!
   const meaningfulBefore = beforeWords.filter(

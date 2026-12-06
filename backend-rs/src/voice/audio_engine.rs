@@ -827,6 +827,7 @@ pub fn transcribe_via_local_whisper_cli(
     model_path: &str,
     data_dir: &std::path::Path,
     wav_bytes: &[u8],
+    prompt: Option<&str>,
 ) -> Result<String, String> {
     let cli = std::path::Path::new(cli_path.trim());
     if !is_allowed_whisper_cli_exe(cli) {
@@ -853,8 +854,11 @@ pub fn transcribe_via_local_whisper_cli(
         .arg("-f")
         .arg(&tmp_wav)
         .arg("-nt")
-        .arg("-np")
-        .stdout(std::process::Stdio::piped())
+        .arg("-np");
+    if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--prompt").arg(p);
+    }
+    cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {

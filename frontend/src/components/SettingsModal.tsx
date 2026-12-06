@@ -39,6 +39,7 @@ interface SettingsModalProps {
   onTestVoice: () => void;
   onPlotRouteOnHolo: (route: HoloRouteDescriptor) => void;
   onOpenApiUpdates?: () => void;
+  onOpenPower?: () => void;
 }
 
 /**
@@ -72,6 +73,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onTestVoice,
   onPlotRouteOnHolo,
   onOpenApiUpdates,
+  onOpenPower,
 }) => {
   useEffect(() => {
     if (!visible) return;
@@ -147,6 +149,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             onTestVoice={onTestVoice}
             onPlotRouteOnHolo={onPlotRouteOnHolo}
             onOpenApiUpdates={onOpenApiUpdates}
+            onOpenPower={onOpenPower}
             refreshTick={refreshTick}
           />
         </div>
