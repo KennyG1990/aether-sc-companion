@@ -1039,7 +1039,12 @@ export default function App() {
         steps: cmd.steps,
         view_mode: cmd.view_mode,
         route: cmd.route,
+        location_info: cmd.location_info,
       });
+      return;
+    }
+    if (cmd.type === "open_party_modal") {
+      setPartyOpen(true);
       return;
     }
     if (cmd.type === "shipyard_command") {

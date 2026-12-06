@@ -191,6 +191,52 @@ pub struct ApiChangeEventRow {
     pub acknowledged: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UniverseLocationRow {
+    pub loc_key: String,
+    pub name: String,
+    pub aliases: String,
+    pub kind: String,
+    pub star_system: String,
+    pub parent_body: String,
+    pub orbit_anchor: String,
+    pub has_quantum_marker: bool,
+    pub has_refinery: bool,
+    pub has_tdd: bool,
+    pub has_clinic: bool,
+    pub has_ship_rental: bool,
+    pub has_cargo_deck: bool,
+    pub is_armistice: bool,
+    pub is_nqa: bool,
+    pub pad_sizes: String,
+    pub faction_or_owner: String,
+    pub summary: String,
+    pub source: String,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UniverseVehicleRow {
+    pub vehicle_key: String,
+    pub name: String,
+    pub manufacturer: String,
+    pub role: String,
+    pub size_class: String,
+    pub pad_size_num: i32,
+    pub length_m: f64,
+    pub beam_m: f64,
+    pub height_m: f64,
+    pub cargo_scu: i64,
+    pub crew_min: i32,
+    pub crew_max: i32,
+    pub is_ground_vehicle: bool,
+    pub production_status: String,
+    pub pledge_usd: f64,
+    pub auec_price: i64,
+    pub source: String,
+    pub updated_at: f64,
+}
+
 pub fn normalize_econ_key(s: &str) -> String {
     s.trim()
         .split_whitespace()
@@ -586,6 +632,50 @@ impl MemoryStore {
                 last_seen_at REAL NOT NULL DEFAULT 0,
                 added_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS universe_locations (
+                loc_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                aliases TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'poi',
+                star_system TEXT NOT NULL DEFAULT 'Stanton',
+                parent_body TEXT NOT NULL DEFAULT '',
+                orbit_anchor TEXT NOT NULL DEFAULT '',
+                has_quantum_marker INTEGER NOT NULL DEFAULT 1,
+                has_refinery INTEGER NOT NULL DEFAULT 0,
+                has_tdd INTEGER NOT NULL DEFAULT 0,
+                has_clinic INTEGER NOT NULL DEFAULT 0,
+                has_ship_rental INTEGER NOT NULL DEFAULT 0,
+                has_cargo_deck INTEGER NOT NULL DEFAULT 0,
+                is_armistice INTEGER NOT NULL DEFAULT 0,
+                is_nqa INTEGER NOT NULL DEFAULT 0,
+                pad_sizes TEXT NOT NULL DEFAULT '',
+                faction_or_owner TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'builtin',
+                updated_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_uloc_sys ON universe_locations(star_system, parent_body, kind);
+            CREATE TABLE IF NOT EXISTS universe_vehicles (
+                vehicle_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                manufacturer TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT '',
+                size_class TEXT NOT NULL DEFAULT 'Small',
+                pad_size_num INTEGER NOT NULL DEFAULT 2,
+                length_m REAL NOT NULL DEFAULT 0,
+                beam_m REAL NOT NULL DEFAULT 0,
+                height_m REAL NOT NULL DEFAULT 0,
+                cargo_scu INTEGER NOT NULL DEFAULT 0,
+                crew_min INTEGER NOT NULL DEFAULT 1,
+                crew_max INTEGER NOT NULL DEFAULT 1,
+                is_ground_vehicle INTEGER NOT NULL DEFAULT 0,
+                production_status TEXT NOT NULL DEFAULT 'flight_ready',
+                pledge_usd REAL NOT NULL DEFAULT 0,
+                auec_price INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'builtin',
+                updated_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_uveh_ground ON universe_vehicles(is_ground_vehicle, pad_size_num);
             ",
         )?;
         init_codex_schema_and_seed(&conn)?;
@@ -2444,6 +2534,41 @@ impl MemoryStore {
         count
     }
 
+    pub fn list_economy_terminal_rows(&self) -> Vec<EconomyTerminalRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT terminal_id, name, display_name, nickname, star_system, planet, moon,
+                    city, space_station, outpost, location_kind, is_nqa, is_auto_load,
+                    has_freight_elevator, max_container_size, is_player_owned, updated_at
+             FROM economy_terminals WHERE is_player_owned = 0 LIMIT 1500",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(EconomyTerminalRow {
+                terminal_id: r.get(0)?,
+                name: r.get(1)?,
+                display_name: r.get(2)?,
+                nickname: r.get(3)?,
+                star_system: r.get(4)?,
+                planet: r.get(5)?,
+                moon: r.get(6)?,
+                city: r.get(7)?,
+                space_station: r.get(8)?,
+                outpost: r.get(9)?,
+                location_kind: r.get(10)?,
+                is_nqa: r.get::<_, i64>(11)? != 0,
+                is_auto_load: r.get::<_, i64>(12)? != 0,
+                has_freight_elevator: r.get::<_, i64>(13)? != 0,
+                max_container_size: r.get(14)?,
+                is_player_owned: r.get::<_, i64>(15)? != 0,
+                updated_at: r.get(16)?,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
     /// Upsert UEX baseline price quotes while NEVER overwriting pilot_observed columns.
     pub fn bulk_upsert_uex_prices(&self, rows: &[EconomyPriceRow]) -> usize {
         if rows.is_empty() {
@@ -3538,6 +3663,259 @@ impl MemoryStore {
         conn.execute("DELETE FROM party_friends WHERE friend_code = ?1", params![norm])
             .unwrap_or(0)
             > 0
+    }
+
+    pub fn upsert_universe_locations(&self, rows: &[UniverseLocationRow]) -> usize {
+        if rows.is_empty() {
+            return 0;
+        }
+        let ts = now_epoch();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(tx) = conn.transaction() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        {
+            let Ok(mut stmt) = tx.prepare(
+                "INSERT INTO universe_locations
+                 (loc_key, name, aliases, kind, star_system, parent_body, orbit_anchor,
+                  has_quantum_marker, has_refinery, has_tdd, has_clinic, has_ship_rental,
+                  has_cargo_deck, is_armistice, is_nqa, pad_sizes, faction_or_owner,
+                  summary, source, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                 ON CONFLICT(loc_key) DO UPDATE SET
+                    name = CASE WHEN excluded.source = 'builtin' OR length(excluded.name) >= length(universe_locations.name) THEN excluded.name ELSE universe_locations.name END,
+                    aliases = CASE WHEN universe_locations.aliases = '' THEN excluded.aliases
+                                   WHEN excluded.aliases = '' THEN universe_locations.aliases
+                                   WHEN instr(universe_locations.aliases, excluded.aliases) > 0 THEN universe_locations.aliases
+                                   ELSE universe_locations.aliases || ', ' || excluded.aliases END,
+                    kind = CASE WHEN universe_locations.source = 'builtin' AND excluded.source != 'builtin' THEN universe_locations.kind ELSE excluded.kind END,
+                    star_system = CASE WHEN excluded.star_system != '' THEN excluded.star_system ELSE universe_locations.star_system END,
+                    parent_body = CASE WHEN excluded.parent_body != '' THEN excluded.parent_body ELSE universe_locations.parent_body END,
+                    orbit_anchor = CASE WHEN excluded.orbit_anchor != '' THEN excluded.orbit_anchor ELSE universe_locations.orbit_anchor END,
+                    has_quantum_marker = max(universe_locations.has_quantum_marker, excluded.has_quantum_marker),
+                    has_refinery = max(universe_locations.has_refinery, excluded.has_refinery),
+                    has_tdd = max(universe_locations.has_tdd, excluded.has_tdd),
+                    has_clinic = max(universe_locations.has_clinic, excluded.has_clinic),
+                    has_ship_rental = max(universe_locations.has_ship_rental, excluded.has_ship_rental),
+                    has_cargo_deck = max(universe_locations.has_cargo_deck, excluded.has_cargo_deck),
+                    is_armistice = max(universe_locations.is_armistice, excluded.is_armistice),
+                    is_nqa = max(universe_locations.is_nqa, excluded.is_nqa),
+                    pad_sizes = CASE WHEN excluded.pad_sizes != '' THEN excluded.pad_sizes ELSE universe_locations.pad_sizes END,
+                    faction_or_owner = CASE WHEN excluded.faction_or_owner != '' THEN excluded.faction_or_owner ELSE universe_locations.faction_or_owner END,
+                    summary = CASE WHEN universe_locations.source = 'builtin' AND length(universe_locations.summary) > length(excluded.summary) THEN universe_locations.summary
+                                   WHEN excluded.summary != '' THEN excluded.summary
+                                   ELSE universe_locations.summary END,
+                    source = CASE WHEN excluded.source = 'uex_2.0' THEN 'uex_2.0' ELSE universe_locations.source END,
+                    updated_at = excluded.updated_at",
+            ) else {
+                return 0;
+            };
+            for r in rows {
+                let effective_ts = if r.updated_at > 0.0 { r.updated_at } else { ts };
+                if stmt
+                    .execute(params![
+                        r.loc_key,
+                        r.name,
+                        r.aliases,
+                        r.kind,
+                        r.star_system,
+                        r.parent_body,
+                        r.orbit_anchor,
+                        if r.has_quantum_marker { 1i64 } else { 0i64 },
+                        if r.has_refinery { 1i64 } else { 0i64 },
+                        if r.has_tdd { 1i64 } else { 0i64 },
+                        if r.has_clinic { 1i64 } else { 0i64 },
+                        if r.has_ship_rental { 1i64 } else { 0i64 },
+                        if r.has_cargo_deck { 1i64 } else { 0i64 },
+                        if r.is_armistice { 1i64 } else { 0i64 },
+                        if r.is_nqa { 1i64 } else { 0i64 },
+                        r.pad_sizes,
+                        r.faction_or_owner,
+                        r.summary,
+                        r.source,
+                        effective_ts,
+                    ])
+                    .is_ok()
+                {
+                    count += 1;
+                }
+            }
+        }
+        let _ = tx.commit();
+        count
+    }
+
+    pub fn count_universe_locations(&self) -> usize {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row("SELECT COUNT(*) FROM universe_locations", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize
+    }
+
+    pub fn list_universe_locations(&self, system_filter: Option<&str>) -> Vec<UniverseLocationRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sys_trim = system_filter.map(str::trim).filter(|s| !s.is_empty());
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<UniverseLocationRow> {
+            Ok(UniverseLocationRow {
+                loc_key: r.get(0)?,
+                name: r.get(1)?,
+                aliases: r.get(2)?,
+                kind: r.get(3)?,
+                star_system: r.get(4)?,
+                parent_body: r.get(5)?,
+                orbit_anchor: r.get(6)?,
+                has_quantum_marker: r.get::<_, i64>(7)? != 0,
+                has_refinery: r.get::<_, i64>(8)? != 0,
+                has_tdd: r.get::<_, i64>(9)? != 0,
+                has_clinic: r.get::<_, i64>(10)? != 0,
+                has_ship_rental: r.get::<_, i64>(11)? != 0,
+                has_cargo_deck: r.get::<_, i64>(12)? != 0,
+                is_armistice: r.get::<_, i64>(13)? != 0,
+                is_nqa: r.get::<_, i64>(14)? != 0,
+                pad_sizes: r.get(15)?,
+                faction_or_owner: r.get(16)?,
+                summary: r.get(17)?,
+                source: r.get(18)?,
+                updated_at: r.get(19)?,
+            })
+        };
+        if let Some(sys) = sys_trim {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT loc_key, name, aliases, kind, star_system, parent_body, orbit_anchor,
+                        has_quantum_marker, has_refinery, has_tdd, has_clinic, has_ship_rental,
+                        has_cargo_deck, is_armistice, is_nqa, pad_sizes, faction_or_owner,
+                        summary, source, updated_at
+                 FROM universe_locations WHERE LOWER(star_system) = LOWER(?1)
+                 ORDER BY name ASC LIMIT 2000",
+            ) else {
+                return Vec::new();
+            };
+            stmt.query_map(params![sys], map_row)
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        } else {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT loc_key, name, aliases, kind, star_system, parent_body, orbit_anchor,
+                        has_quantum_marker, has_refinery, has_tdd, has_clinic, has_ship_rental,
+                        has_cargo_deck, is_armistice, is_nqa, pad_sizes, faction_or_owner,
+                        summary, source, updated_at
+                 FROM universe_locations
+                 ORDER BY name ASC LIMIT 2000",
+            ) else {
+                return Vec::new();
+            };
+            stmt.query_map([], map_row)
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn upsert_universe_vehicles(&self, rows: &[UniverseVehicleRow]) -> usize {
+        if rows.is_empty() {
+            return 0;
+        }
+        let ts = now_epoch();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(tx) = conn.transaction() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        {
+            let Ok(mut stmt) = tx.prepare(
+                "INSERT INTO universe_vehicles
+                 (vehicle_key, name, manufacturer, role, size_class, pad_size_num,
+                  length_m, beam_m, height_m, cargo_scu, crew_min, crew_max,
+                  is_ground_vehicle, production_status, pledge_usd, auec_price, source, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                 ON CONFLICT(vehicle_key) DO UPDATE SET
+                    name = CASE WHEN excluded.name != '' THEN excluded.name ELSE universe_vehicles.name END,
+                    manufacturer = CASE WHEN excluded.manufacturer != '' THEN excluded.manufacturer ELSE universe_vehicles.manufacturer END,
+                    role = CASE WHEN excluded.role != '' THEN excluded.role ELSE universe_vehicles.role END,
+                    size_class = CASE WHEN excluded.size_class != '' THEN excluded.size_class ELSE universe_vehicles.size_class END,
+                    pad_size_num = CASE WHEN excluded.pad_size_num > 0 OR excluded.is_ground_vehicle = 1 THEN excluded.pad_size_num ELSE universe_vehicles.pad_size_num END,
+                    length_m = CASE WHEN excluded.length_m > 0.1 THEN excluded.length_m ELSE universe_vehicles.length_m END,
+                    beam_m = CASE WHEN excluded.beam_m > 0.1 THEN excluded.beam_m ELSE universe_vehicles.beam_m END,
+                    height_m = CASE WHEN excluded.height_m > 0.1 THEN excluded.height_m ELSE universe_vehicles.height_m END,
+                    cargo_scu = CASE WHEN excluded.cargo_scu > 0 OR universe_vehicles.cargo_scu = 0 THEN excluded.cargo_scu ELSE universe_vehicles.cargo_scu END,
+                    crew_min = CASE WHEN excluded.crew_min > 0 THEN excluded.crew_min ELSE universe_vehicles.crew_min END,
+                    crew_max = CASE WHEN excluded.crew_max > 0 THEN excluded.crew_max ELSE universe_vehicles.crew_max END,
+                    is_ground_vehicle = max(universe_vehicles.is_ground_vehicle, excluded.is_ground_vehicle),
+                    production_status = CASE WHEN excluded.production_status != '' THEN excluded.production_status ELSE universe_vehicles.production_status END,
+                    pledge_usd = CASE WHEN excluded.pledge_usd > 0.0 THEN excluded.pledge_usd ELSE universe_vehicles.pledge_usd END,
+                    auec_price = CASE WHEN excluded.auec_price > 0 THEN excluded.auec_price ELSE universe_vehicles.auec_price END,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at",
+            ) else {
+                return 0;
+            };
+            for v in rows {
+                let effective_ts = if v.updated_at > 0.0 { v.updated_at } else { ts };
+                if stmt
+                    .execute(params![
+                        v.vehicle_key,
+                        v.name,
+                        v.manufacturer,
+                        v.role,
+                        v.size_class,
+                        v.pad_size_num,
+                        v.length_m,
+                        v.beam_m,
+                        v.height_m,
+                        v.cargo_scu,
+                        v.crew_min,
+                        v.crew_max,
+                        if v.is_ground_vehicle { 1i64 } else { 0i64 },
+                        v.production_status,
+                        v.pledge_usd,
+                        v.auec_price,
+                        v.source,
+                        effective_ts,
+                    ])
+                    .is_ok()
+                {
+                    count += 1;
+                }
+            }
+        }
+        let _ = tx.commit();
+        count
+    }
+
+    pub fn list_universe_vehicles(&self) -> Vec<UniverseVehicleRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT vehicle_key, name, manufacturer, role, size_class, pad_size_num,
+                    length_m, beam_m, height_m, cargo_scu, crew_min, crew_max,
+                    is_ground_vehicle, production_status, pledge_usd, auec_price, source, updated_at
+             FROM universe_vehicles ORDER BY name ASC LIMIT 1000",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(UniverseVehicleRow {
+                vehicle_key: r.get(0)?,
+                name: r.get(1)?,
+                manufacturer: r.get(2)?,
+                role: r.get(3)?,
+                size_class: r.get(4)?,
+                pad_size_num: r.get(5)?,
+                length_m: r.get(6)?,
+                beam_m: r.get(7)?,
+                height_m: r.get(8)?,
+                cargo_scu: r.get(9)?,
+                crew_min: r.get(10)?,
+                crew_max: r.get(11)?,
+                is_ground_vehicle: r.get::<_, i64>(12)? != 0,
+                production_status: r.get(13)?,
+                pledge_usd: r.get(14)?,
+                auec_price: r.get(15)?,
+                source: r.get(16)?,
+                updated_at: r.get(17)?,
+            })
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
     }
 }
 

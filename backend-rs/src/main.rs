@@ -58,6 +58,10 @@ use crate::installer::{
     get_start_menu_shortcut_path, install_aether_to_directory, open_folder_in_explorer,
     pick_folder_windows, validate_install_dir,
 };
+use crate::integrations::atlas::UniverseAtlas;
+use crate::integrations::carrier_fitment::{
+    query_ship_capabilities, seed_builtin_vehicles_if_empty, sync_vehicles_from_apis,
+};
 use crate::integrations::shipyard::{
     format_hardpoint_envelope, is_exact_size_category, normalize_planet_name, pick_best_shop, ShipyardCatalog,
 };
@@ -128,6 +132,7 @@ struct AppState {
     friend_inbox: Arc<FriendInboxService>,
     uex: UexTradeAdvisor,
     shipyard: Arc<ShipyardCatalog>,
+    atlas: Arc<UniverseAtlas>,
     spotify: SpotifyController,
     voice: VoiceEngine,
     catalog: OpenRouterCatalogAndAuth,
@@ -170,6 +175,9 @@ impl AppState {
         let voice = VoiceEngine::new(&cfg.player2_game_key);
         let shipyard = Arc::new(ShipyardCatalog::new());
         shipyard.load_from_sqlite(&store);
+        let atlas = Arc::new(UniverseAtlas::new());
+        atlas.seed_builtin_if_empty(&store);
+        seed_builtin_vehicles_if_empty(&store);
         let (ws_tx, _) = broadcast::channel(128);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -195,6 +203,7 @@ impl AppState {
             friend_inbox,
             uex: UexTradeAdvisor::default(),
             shipyard,
+            atlas,
             spotify: SpotifyController::default(),
             voice,
             catalog: OpenRouterCatalogAndAuth::default(),
@@ -345,6 +354,7 @@ impl AppState {
             catalog: &self.catalog,
             uex: &self.uex,
             shipyard: &self.shipyard,
+            atlas: &self.atlas,
             http: &self.http,
             overlay_visible: &self.overlay_visible,
             #[cfg(windows)]
@@ -468,6 +478,7 @@ async fn api_get_config(State(st): State<Arc<AppState>>) -> Json<Value> {
         obj.remove("spotify_refresh_token");
         obj.insert("openrouter_api_key_set".into(), json!(or_set));
         obj.insert("elevenlabs_api_key_set".into(), json!(el_set));
+        obj.insert("jev_active".into(), json!(cfg.jev_enabled && or_set));
         let port = st.bound_port.load(Ordering::Relaxed);
         obj.insert("spotify_status".into(), SpotifyController::status_json(&cfg, port));
         obj.insert("player2_status".into(), st.voice.player2_status_json(&cfg));
@@ -628,6 +639,15 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             }
             if let Some(s) = obj.get("custom_relay_url").and_then(Value::as_str) {
                 cfg.custom_relay_url = s.trim().to_string();
+            }
+            if let Some(b) = obj.get("jev_enabled").and_then(Value::as_bool) {
+                cfg.jev_enabled = b;
+            }
+            if let Some(s) = obj.get("jev_model").and_then(Value::as_str) {
+                let m = s.trim();
+                if !m.is_empty() {
+                    cfg.jev_model = m.to_string();
+                }
             }
             st.hosas.set_ptt_binding(cfg.hosas_ptt_device.clone(), cfg.hosas_ptt_button);
             cfg.save_to_disk();
@@ -1679,7 +1699,12 @@ fn compile_for_turn(st: &AppState, msg: &str) -> crate::rag::compiler::CompiledP
         String::new()
     };
     let shipyard_sum = st.shipyard.build_prompt_summary(&st.store, &active_ship, &active_planet);
-    let economy_sum = st.uex.build_prompt_summary(&st.store);
+    let friend_cnt = st.store.list_party_friends().len();
+    let mut economy_sum = st.uex.build_prompt_summary(&st.store);
+    economy_sum.push_str(&format!(
+        "\nAETHER In-App Party: Friend Code={} | Saved Friends={friend_cnt} | Zero-Signup E2E StarMap Sync Ready",
+        cfg.friend_code
+    ));
     compile_turn_prompt(&st.store, msg, &ship, &fleet, &hist, &cfg.pilot_callsign, &active_ship, &cfg.persona, &clk, &tsum, &gstatus, &shipyard_sum, &economy_sum)
 }
 
@@ -3741,6 +3766,114 @@ async fn api_shipyard_sync(State(st): State<Arc<AppState>>) -> impl IntoResponse
     Json(comp_res).into_response()
 }
 
+async fn api_universe_locations(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let q = p.get("q").map(String::as_str).unwrap_or("");
+    let sys = p.get("system").map(String::as_str).filter(|s| !s.trim().is_empty());
+    let limit = p
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(40)
+        .clamp(1, 500);
+    let hits = st.atlas.search_locations(&st.store, q, sys, limit);
+    let locations: Vec<Value> = hits
+        .into_iter()
+        .map(|(row, score)| {
+            let mut v = crate::integrations::atlas::location_to_dossier_json(&row);
+            v["match_score"] = json!((score * 100.0).round() / 100.0);
+            v
+        })
+        .collect();
+    Json(json!({
+        "ok": true,
+        "count": locations.len(),
+        "status": st.atlas.status_json(&st.store),
+        "locations": locations,
+    }))
+}
+
+async fn api_universe_sync(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    if !st.rate_limiter.allow("universe_sync") {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "error": "Universe sync rate limit exceeded."})),
+        )
+            .into_response();
+    }
+    let (loc_res, veh_res) = tokio::join!(
+        st.atlas.force_sync(&st.http, &st.store),
+        sync_vehicles_from_apis(&st.http, &st.store)
+    );
+    Json(json!({
+        "ok": true,
+        "locations": loc_res,
+        "vehicles": veh_res,
+    }))
+    .into_response()
+}
+
+async fn api_shipyard_capabilities(
+    State(st): State<Arc<AppState>>,
+    Query(p): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let ship = p
+        .get("ship")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| st.active_ship_name());
+    let fit = p.get("fit").map(String::as_str).filter(|s| !s.trim().is_empty());
+    if ship.trim().is_empty() {
+        return Json(json!({
+            "found": false,
+            "summary": "Pass ?ship=<ship name> or select an active ship first.",
+        }));
+    }
+    Json(query_ship_capabilities(&st.store, &ship, fit))
+}
+
+#[derive(Deserialize)]
+struct JevTestReq {
+    #[serde(default)]
+    utterance: Option<String>,
+}
+
+async fn api_llm_jev_test(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<JevTestReq>>,
+) -> Json<Value> {
+    let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let utt = body
+        .and_then(|b| b.0.utterance)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Hey Aether, show me Everus Harbor".to_string());
+    let ship = st.active_ship_name();
+    let planet = st.active_planet();
+    match crate::llm::jev::classify_pilot_intent(
+        &st.http,
+        &cfg.openrouter_api_key,
+        &cfg.jev_model,
+        &utt,
+        &ship,
+        &planet,
+    )
+    .await
+    {
+        Ok(dec) => Json(json!({
+            "ok": true,
+            "jev_enabled": cfg.jev_enabled,
+            "decision": dec,
+        })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "jev_enabled": cfg.jev_enabled,
+            "error": e,
+        })),
+    }
+}
+
 async fn api_not_found() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, Json(json!({"detail": "API endpoint not found."})))
 }
@@ -3877,6 +4010,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/shipyard/swap", post(api_shipyard_swap))
         .route("/api/shipyard/cart", get(api_shipyard_cart_get).post(api_shipyard_cart_post))
         .route("/api/shipyard/sync", post(api_shipyard_sync))
+        .route("/api/shipyard/capabilities", get(api_shipyard_capabilities))
+        .route("/api/universe/locations", get(api_universe_locations))
+        .route("/api/universe/sync", post(api_universe_sync))
+        .route("/api/llm/jev/test", post(api_llm_jev_test))
         .route("/api/{*rest}", get(api_not_found).post(api_not_found))
         .route("/ws/telemetry", get(ws_telemetry))
         .route("/ws/fleet", get(ws_telemetry))
@@ -3908,13 +4045,15 @@ fn spawn_background_loops(st: &Arc<AppState>) {
         });
     }
 
-    // Non-blocking background live scunpacked component + vehicle index warm-up
+    // Non-blocking background live scunpacked component + vehicle index + UEX spatial atlas warm-up
     {
         let st_sync = Arc::clone(st);
         tokio::spawn(async move {
             let _ = tokio::join!(
                 st_sync.shipyard.ensure_synced(&st_sync.http, &st_sync.store),
-                st_sync.shipyard.ensure_vehicle_index_synced(&st_sync.http, &st_sync.store)
+                st_sync.shipyard.ensure_vehicle_index_synced(&st_sync.http, &st_sync.store),
+                st_sync.atlas.ensure_synced(&st_sync.http, &st_sync.store),
+                sync_vehicles_from_apis(&st_sync.http, &st_sync.store),
             );
         });
     }
@@ -4783,7 +4922,7 @@ mod tests {
             config: Mutex::new(AetherConfig::default()),
             store: Arc::clone(&store),
             simulator: Mutex::new(TelemetrySimulator::default()),
-            gamelog: Mutex::new(GameLogWatcher::new("")),
+            gamelog: Mutex::new(GameLogWatcher::default()),
             keybinds: Mutex::new(ActionMapsProfile::load_auto("")),
             grpc: Mutex::new(GrpcBridge::new_lazy("127.0.0.1:2942".into(), String::new())),
             hosas: HosasManager::new(String::new(), 0),
@@ -4797,6 +4936,7 @@ mod tests {
             friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
+            atlas: Arc::new(UniverseAtlas::new()),
             spotify: SpotifyController::default(),
             voice: VoiceEngine::new(""),
             catalog: OpenRouterCatalogAndAuth::default(),
@@ -6085,6 +6225,7 @@ mod tests {
             friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
+            atlas: Arc::new(UniverseAtlas::new()),
             spotify: SpotifyController::default(),
             voice: VoiceEngine::new(""),
             catalog: OpenRouterCatalogAndAuth::default(),
@@ -6226,6 +6367,7 @@ mod tests {
             friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
+            atlas: Arc::new(UniverseAtlas::new()),
             spotify: SpotifyController::default(),
             voice: VoiceEngine::new(""),
             catalog: OpenRouterCatalogAndAuth::default(),
@@ -6396,6 +6538,7 @@ mod tests {
             friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
+            atlas: Arc::new(UniverseAtlas::new()),
             spotify: SpotifyController::default(),
             voice: VoiceEngine::new(""),
             catalog: OpenRouterCatalogAndAuth::default(),
@@ -6514,6 +6657,7 @@ mod tests {
             friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
+            atlas: Arc::new(UniverseAtlas::new()),
             spotify: SpotifyController::default(),
             voice: VoiceEngine::new(""),
             catalog: OpenRouterCatalogAndAuth::default(),
@@ -6646,6 +6790,7 @@ mod tests {
             friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
+            atlas: Arc::new(UniverseAtlas::new()),
             spotify: SpotifyController::default(),
             voice: VoiceEngine::new(""),
             catalog: OpenRouterCatalogAndAuth::default(),
@@ -6704,6 +6849,7 @@ mod tests {
             friend_inbox: FriendInboxService::new(),
             uex: UexTradeAdvisor::default(),
             shipyard: Arc::new(ShipyardCatalog::new()),
+            atlas: Arc::new(UniverseAtlas::new()),
             spotify: SpotifyController::default(),
             voice: VoiceEngine::new(""),
             catalog: OpenRouterCatalogAndAuth::default(),
@@ -8739,5 +8885,102 @@ mod tests {
             false,
             &prof,
         );
+    }
+
+    #[tokio::test]
+    async fn test_v100_universe_atlas_carrier_fitment_party_and_jev() {
+        use crate::integrations::carrier_fitment::query_ship_capabilities;
+        use crate::llm::router::{
+            detect_location_fallback_tool, detect_party_fallback_tool,
+            detect_ship_capability_fallback_tool, execute_single_tool_with_utterance,
+        };
+        use crate::telemetry::tactical::plan_industrial_operation;
+
+        let st = test_app_state(8786);
+        {
+            let mut c = st.config.lock().unwrap();
+            c.llm_provider = "demo".into();
+            c.ship_name = "Anvil Liberator".into();
+            c.telemetry_mode = "simulator".into();
+        }
+        let ctx = st.tool_ctx();
+
+        // 1. "Hey Aether, show me Herston" -> resolves Hurston planet & emits focus_location
+        let (loc_t1, loc_a1) =
+            detect_location_fallback_tool("Hey Aether, show me Herston", &ctx).expect("Herston should resolve");
+        assert_eq!(loc_t1, "inspect_universe_location");
+        assert_eq!(loc_a1["location"], "Hurston");
+        let ch_h = compile_for_turn(&st, "Hey Aether, show me Herston");
+        let res_h = process_chat_turn("Hey Aether, show me Herston", &ch_h, &[], &ctx, None).await;
+        let rep_h = res_h["reply"].as_str().unwrap_or("");
+        assert!(!rep_h.contains("don't have a ship"), "reply={rep_h}");
+        assert!(rep_h.contains("Hurston"), "reply={rep_h}");
+        assert_eq!(res_h["ui_commands"][0]["action"], "focus_location");
+        assert_eq!(res_h["ui_commands"][0]["target"], "Hurston");
+
+        // 2. "Hey Aether, show me Everest Harbor" -> resolves Everus Harbor LEO station above Hurston
+        let ch_e = compile_for_turn(&st, "Hey Aether, show me Everest Harbor");
+        let res_e = process_chat_turn("Hey Aether, show me Everest Harbor", &ch_e, &[], &ctx, None).await;
+        let rep_e = res_e["reply"].as_str().unwrap_or("");
+        assert!(!rep_e.contains("verified ship or component data"), "reply={rep_e}");
+        assert!(rep_e.contains("Everus Harbor"), "reply={rep_e}");
+        assert_eq!(res_e["ui_commands"][0]["location_info"]["name"], "Everus Harbor");
+        assert_eq!(res_e["ui_commands"][0]["target"], "Hurston");
+
+        // 3. Defense-in-depth negative check: direct drifted shipyard call on Everest Harbor redirects to Atlas!
+        let (redir_msg, _, redir_ui) = execute_single_tool_with_utterance(
+            "inspect_ship_and_upgrades",
+            &json!({"action": "open_viewer", "ship_name": "Everest Harbor"}),
+            "show me Everest Harbor",
+            &ctx,
+        )
+        .await;
+        assert!(redir_msg.contains("Everus Harbor"), "redir_msg={redir_msg}");
+        assert_eq!(redir_ui.unwrap()["action"], "focus_location");
+
+        // 4. Anvil Liberator industrial mining plan accurately models carrier pads + garage
+        let mining_plan = plan_industrial_operation(
+            "mining",
+            "Anvil Liberator",
+            &[],
+            "Hurston",
+            "",
+            "auto",
+            &json!({}),
+        );
+        assert_eq!(mining_plan["readiness"], "READY_FLEET_CARRIER");
+        let assess = mining_plan["ship_assessment"].as_str().unwrap_or("");
+        assert!(!assess.contains("can't mine or carry a vehicle"), "assess={assess}");
+        assert!(assess.contains("Prospector") && assess.contains("ROC"), "assess={assess}");
+
+        // 5. Carrier fitment matrix checks (Carrack, Liberator, Idris + negative check)
+        let (_, cap_a) = detect_ship_capability_fallback_tool("What ships can fit in a Carrack?", &ctx)
+            .expect("Carrack fitment query");
+        assert_eq!(cap_a["ship_name"], "Anvil Carrack");
+
+        let carrack_pisces = query_ship_capabilities(&st.store, "Anvil Carrack", Some("C8R Pisces"));
+        assert_eq!(carrack_pisces["fit_check"]["fit_verdict"], "FITS_VERIFIED");
+        let carrack_gladius = query_ship_capabilities(&st.store, "Anvil Carrack", Some("Aegis Gladius"));
+        assert_eq!(carrack_gladius["fit_check"]["fit_verdict"], "DOES_NOT_FIT");
+
+        let lib_prosp = query_ship_capabilities(&st.store, "Anvil Liberator", Some("MISC Prospector"));
+        assert_eq!(lib_prosp["fit_check"]["fit_verdict"], "FITS_VERIFIED");
+        let lib_nova = query_ship_capabilities(&st.store, "Anvil Liberator", Some("Tumbril Nova"));
+        assert_eq!(lib_nova["fit_check"]["fit_verdict"], "FITS_VERIFIED");
+
+        let idris_gladius = query_ship_capabilities(&st.store, "Aegis Idris", Some("Aegis Gladius"));
+        assert_eq!(idris_gladius["fit_check"]["fit_verdict"], "FITS_VERIFIED");
+        let idris_hh = query_ship_capabilities(&st.store, "Aegis Idris", Some("Aegis Hammerhead"));
+        assert_eq!(idris_hh["fit_check"]["fit_verdict"], "DOES_NOT_FIT");
+
+        // 6. Party self-awareness & Friend Code lookup
+        let (pt_tool, _) = detect_party_fallback_tool("How does the party system work?", &ctx)
+            .expect("party question should trigger manage_party");
+        assert_eq!(pt_tool, "manage_party");
+        let ch_p = compile_for_turn(&st, "How does the party system work?");
+        let res_p = process_chat_turn("How does the party system work?", &ch_p, &[], &ctx, None).await;
+        let rep_p = res_p["reply"].as_str().unwrap_or("");
+        let my_fc = st.config.lock().unwrap().friend_code.clone();
+        assert!(rep_p.contains(&my_fc), "reply={rep_p} expected={my_fc}");
     }
 }
