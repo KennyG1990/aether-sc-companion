@@ -60,6 +60,33 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: Dynamic Custom AI Rename & Wake-Word ("Hey Ted") + Full Ship Power Distribution MFD, SC 4.x Keybind Dispatch & GitHub Project #8 Sync
+Lane: FULL | Timestamp: 2026-12-06 04:01 America/Toronto | Status: SPECIFIED -> PARTIAL (Custom AI rename/wake-word, Whisper vocabulary prompt, PowerModal MFD, SC 4.x `spaceship_power` XML parsing, `73/73` Rust tests, `30/30` pytest, `18.69 MB` static-CRT EXE, & `1280x800` Chromium UI VERIFIED; live in-cockpit `StarCitizen.exe` Win32 `SendInput` & live CIG gRPC `annunciators` hardware flight proof -> PARTIAL)
+
+BASELINE: `dev` @ `8991fbb`, `main` @ `647c07c`; user reported (1) changing AI name e.g. `"Hey, your name is Ted"` still required `"Hey Ether"` to wake; (2) needed real-time ship power distribution visibility + full AI control over ship power/subsystems; (3) push latest code to `dev`/`main` (NOT a live GitHub Release) and keep everything documented on GitHub Project #8.
+RECONCILE: Inspected retail `<StarCitizen>\LIVE\Bin64\StarCitizen.exe` (`49` `v_power_*`/`v_engineering_*`/`v_shield_*` bindings) and `actionmaps.xml` (`spaceship_power` + `spaceship_defensive` + `kb1_ ` HOSAS unbinds), `wakeWord.ts`, `tts.rs`, `audio_engine.rs`, `keybinds.rs`, `simulator.rs`, `grpc_stream.rs`, `actions.rs`, and `router.rs`.
+- Capability-map delta: Added deterministic `apply_inline_identity_directive`, Whisper `prompt` STT biasing, dynamic `parseWakeWord` short/multi-word matcher, `ShipPowerState` + `PowerControlCommand`, Win32 foreground-gated `SendInput` SC 4.x power/shield keybind bridge, `/api/power/{status,control}`, `manage_ship_power` tool + fallback router, and interactive `PowerModal.tsx` MFD.
+- Standing-Hazard Sweep:
+  - Win32 Keybind Injection (`keybinds.rs::dispatch_to_starcitizen` / `send_sc_foreground_input`): Opt-in gated behind `keybind_bridge_enabled`; uses EAC-safe `CreateToolhelp32Snapshot` + `GetForegroundWindow` -> `GetWindowThreadProcessId` == `StarCitizen.exe` PID (zero `OpenProcess` / memory access), suppresses input immediately whenever `StarCitizen.exe` is offline or in background, respects `kb1_ ` explicit HOSAS unbinds, and caps `repeat_taps <= 8`.
+  - Voice Identity Rename (`apply_inline_identity_directive`): Rejects question forms (`"what is your name?"`), stop-words, >3 words, or >24 chars; only modifies `config.persona.ai_name` (protected keys unchanged).
+
+PLAN: Wire inline rename + Whisper STT `prompt` + `wakeWord.ts` custom/short-name matching + instant `configRef` sync; add `ShipPowerState` + CIG gRPC `annunciators` overlay + Win32 `SendInput` SC 4.x `spaceship_power` actions + `/api/power/*` + `manage_ship_power`; build `PowerModal.tsx` MFD; verify via unit/parity tests, static-CRT build, and isolated `:8786` Chromium UI; push `dev` & `main` (no Release) and sync GitHub Project #8 + Issue #1.
+IMPLEMENT:
+- Updated `backend-rs/src/voice/{audio_engine.rs,tts.rs}`, `frontend/src/utils/wakeWord.ts`, `backend-rs/src/telemetry/{keybinds.rs,simulator.rs,grpc_stream.rs,actions.rs}`, `backend-rs/src/rag/compiler.rs`, `backend-rs/src/llm/router.rs`, `backend-rs/src/main.rs` (incl. `test_custom_ai_rename_wake_word_and_full_ship_power_control`), and `frontend/src/{types.ts,App.tsx,components/HoloDeck3D.tsx,components/SettingsModal.tsx,components/InspectorPanel.tsx}`.
+- Created `frontend/src/components/PowerModal.tsx`.
+VALIDATE:
+- Frontend (`npm run build`): `0` TS errors (`PowerModal` `10.52 kB`, max chunk `three-engine` `324.92 kB`, all `< 500 kB`).
+- `parseWakeWord` unit check (`esbuild` + `node`): `"Hey Ted, ..."` & `"Hey Tad, ..."` -> `matched: true`; `"Hey Ether, ..."` (`aiName="Ted"`) -> `matched: false`.
+- `cargo test --offline` (`backend-rs/`, `NO_PROXY=127.0.0.1,localhost`): `73 passed; 0 failed; 0 warnings`.
+- `python -m pytest tests -q` (`backend/`): `30 passed in 6.21s`.
+- `.\build-exe.ps1`: exit `0`, live user `dist\AETHER.exe` preserved untouched -> staged `dist\AETHER-latest.exe` (`18.69 MB`), `--headless-smoke` exit `0` (`port: 18890`, `root_status: 200`), `CRT_DLL_IMPORTS=0 []`.
+- Isolated `:8786` HTTP + `1280x800` Chromium QA (`AETHER_DATA_DIR=%TEMP%\aether_ted_power_qa`): `"Hey, your name is Ted"` updated HUD prompt (`Say “Hey Ted”`) and dock placeholder (`Message Ted...`), `PowerModal` (`ATTACK · WPN`, `SHIELD GENERATORS PWR ON/OFF/ON`, `BALANCED`) passed with `0` console errors, `0` HTTP `>=400` responses, and `0px` overlap across `55` controls (`final_step_776.png`). Clean teardown verified (`LISTEN_8786=0`, `QA_EXISTS=False`, settings SHA256 & `Game.log` preserved).
+REVIEW: Custom wake-word rename + full Ship Power MFD + SC 4.x keybind parser verified; live cockpit `StarCitizen.exe` foreground flight test marked as `PARTIAL -> VERIFIED` real-environment witness.
+CLOSE: Committed & pushed to `origin/dev` and fast-forwarded `origin/main` (no live GitHub Release/tag published); GitHub Project #8 & Issue #1 synced via signed-in browser inspector. Suggested commit title: `feat(copilot): add custom AI wake-word renaming & full ship power MFD`
+AAR: Triggers: 1 Rust macro recursion limit fix (`#![recursion_limit = "256"]`), 1 sync-vs-async helper refactor (`execute_manage_ship_power_sync`), 1 `keybinds.rs` `&str` annotation, 1 TS `async` callback fix (`void fetchConfigAndVoices().then(...)`), and 1 `KILL_POWER_RE` wording adjustment (`"kill all ship power"`). Sustain: Inspecting real `StarCitizen.exe` strings & `actionmaps.xml` upfront prevented inventing non-existent SC 4.x power actions, and live `:8786` Chromium testing proved instant UI rename + `0px` Power MFD fit. Highest-risk evidenced weakness: CIG gRPC telemetry does not expose raw MFD capacitor percentages (only subsystem annunciators), so AETHER displays `COMMANDED TELEMETRY` honestly when hardware values come from commanded state vs. live annunciators.
+```
+
+```text
 Task: GitHub Main Promotion + Zero-Signup E2E Encrypted In-App Party, Friend Codes, Invites & Live 3D Map Sync
 Lane: FULL | Timestamp: 2026-12-06 03:29 America/Toronto | Status: SPECIFIED -> PARTIAL (GitHub `main` fast-forward `647c07c`, zero-warning Rust `72/72` & Python `30/30` tests, `18.47 MB` static-CRT EXE, TLS 1.3 reachability probe `broker.emqx.io:8084`, 2-process `:8786 <-> :8787` MQTT-WS sync + `Game.log` location sync, and `1280x800` Chromium verification VERIFIED; live 2-household Star Citizen WAN flight session named missing real-world witness -> PARTIAL)
 

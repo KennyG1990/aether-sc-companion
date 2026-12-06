@@ -42,12 +42,42 @@ export interface ShipTelemetry {
   cruise_control?: boolean;
   mining_mode?: boolean;
   power_allocation?: string;
+  power_state?: ShipPowerState;
   gimbal_mode?: string;
   decoy_count?: number;
   noise_count?: number;
   under_fire: boolean;
   alert_level: "NOMINAL" | "CAUTION" | "COMBAT" | string;
   vitals: PlayerVitals;
+}
+
+export interface PowerAnnunciatorStatus {
+  pwr: number;
+  wpn: number;
+  thr: number;
+  shld: number;
+  cool: number;
+  qdrv: number;
+}
+
+export interface ShipPowerState {
+  master_on: boolean;
+  throttle_pct: number;
+  preset: string;
+  weapons_on: boolean;
+  thrusters_on: boolean;
+  shields_on: boolean;
+  weapons_pct: number;
+  thrusters_pct: number;
+  shields_pct: number;
+  weapons_pips: number;
+  thrusters_pips: number;
+  shields_pips: number;
+  max_pips_per_sys: number;
+  total_pip_pool: number;
+  shield_bias: string;
+  telemetry_authority: string;
+  annunciators?: PowerAnnunciatorStatus;
 }
 
 export interface AllyShipState {

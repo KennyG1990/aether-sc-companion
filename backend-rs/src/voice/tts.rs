@@ -543,6 +543,12 @@ impl VoiceEngine {
             return json!({"ok": true, "text": "", "provider": "player2_whisper"});
         }
 
+        let stt_prompt = format!(
+            "{}, {}, Hey {}, Star Citizen, shields, weapons, thrusters, power, quantum.",
+            cfg.persona.ai_name.trim(),
+            cfg.persona.pilot_name.trim(),
+            cfg.persona.ai_name.trim()
+        );
         let local_url = cfg.local_whisper_url.trim();
         if !local_url.is_empty() {
             if !crate::security::is_loopback_endpoint(local_url) {
@@ -564,7 +570,8 @@ impl VoiceEngine {
                 .part("file", part)
                 .text("response_format", "json")
                 .text("temperature", "0.0")
-                .text("language", "en");
+                .text("language", "en")
+                .text("prompt", stt_prompt.clone());
             let trimmed = local_url.trim_end_matches('/');
             let endpoint = if trimmed.ends_with("/inference")
                 || trimmed.ends_with("/audio/transcriptions")
@@ -611,8 +618,9 @@ impl VoiceEngine {
             let mdl = setup.model_path.clone();
             let dir = data_dir.clone();
             let bytes_clone = audio_bytes.clone();
+            let prompt_clone = stt_prompt.clone();
             let cli_res = tokio::task::spawn_blocking(move || {
-                crate::voice::audio_engine::transcribe_via_local_whisper_cli(&cli, &mdl, &dir, &bytes_clone)
+                crate::voice::audio_engine::transcribe_via_local_whisper_cli(&cli, &mdl, &dir, &bytes_clone, Some(&prompt_clone))
             })
             .await;
             return match cli_res {
@@ -633,7 +641,8 @@ impl VoiceEngine {
         let form = reqwest::multipart::Form::new()
             .part("file", part)
             .text("model", "whisper-1")
-            .text("language", "en");
+            .text("language", "en")
+            .text("prompt", stt_prompt);
 
         match http
             .post(format!("{base}/v1/stt/whisper/audio/transcriptions"))

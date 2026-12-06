@@ -15,7 +15,7 @@ use crate::rag::store::{MemoryStore, TradePlanRecord};
 use crate::telemetry::actions::ActionExecutor;
 use crate::telemetry::gamelog::GameLogWatcher;
 use crate::telemetry::keybinds::ActionMapsProfile;
-use crate::telemetry::simulator::TelemetrySimulator;
+use crate::telemetry::simulator::{PowerControlCommand, TelemetrySimulator};
 use crate::telemetry::sandbox_ops::{execute_cockpit_macro, FixerSandboxManager, QuantumBridgeRadio};
 use crate::telemetry::tactical::{
     analyze_combat_threat, analyze_mining_rock, calculate_crew_payout_split,
@@ -457,6 +457,37 @@ pub fn tool_definitions() -> Value {
         "description": "Concise, natural in-character spoken confirmation (1 short sentence) to say to the pilot immediately, enabling single-turn speed."
     });
     json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "manage_ship_power",
+                "description": "Inspect live ship power distribution or redistribute power (% or pips), toggle master/weapons/thrusters/shields power ON/OFF, adjust reactor output throttle, set stealth/balanced/attack/pursuit/fortress presets, or bias directional shields.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["status", "set"]},
+                        "preset": {"type": "string", "enum": ["BALANCED", "WEAPONS", "THRUSTERS", "SHIELDS", "STEALTH", "ALL_ON", "COLD_DARK"]},
+                        "master_on": {"type": "boolean"},
+                        "weapons_on": {"type": "boolean"},
+                        "thrusters_on": {"type": "boolean"},
+                        "shields_on": {"type": "boolean"},
+                        "throttle_pct": {"type": "integer"},
+                        "weapons_pct": {"type": "number"},
+                        "thrusters_pct": {"type": "number"},
+                        "shields_pct": {"type": "number"},
+                        "weapons_pips": {"type": "integer"},
+                        "thrusters_pips": {"type": "integer"},
+                        "shields_pips": {"type": "integer"},
+                        "delta_weapons_pips": {"type": "integer"},
+                        "delta_thrusters_pips": {"type": "integer"},
+                        "delta_shields_pips": {"type": "integer"},
+                        "shield_bias": {"type": "string", "enum": ["FRONT", "BACK", "LEFT", "RIGHT", "BALANCED"]},
+                        "open_ui": {"type": "boolean"},
+                        "spoken_reply": spoken,
+                    }
+                }
+            }
+        },
         {
             "type": "function",
             "function": {
@@ -1447,6 +1478,88 @@ pub async fn execute_single_tool(
     execute_single_tool_with_utterance(name, args, "", ctx).await
 }
 
+fn execute_manage_ship_power_sync(
+    args: &Value,
+    ctx: &ToolContext<'_>,
+) -> (String, Option<Value>, Option<Value>) {
+    let kb_enabled = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).keybind_bridge_enabled;
+    let act = args["action"].as_str().unwrap_or("set").to_lowercase();
+    let open_ui = args["open_ui"].as_bool().unwrap_or(false);
+    let cmd = PowerControlCommand {
+        preset: args["preset"].as_str().map(str::to_string),
+        master_on: args["master_on"].as_bool(),
+        weapons_on: args["weapons_on"].as_bool(),
+        thrusters_on: args["thrusters_on"].as_bool(),
+        shields_on: args["shields_on"].as_bool(),
+        throttle_pct: args["throttle_pct"].as_i64(),
+        weapons_pct: args["weapons_pct"].as_f64(),
+        thrusters_pct: args["thrusters_pct"].as_f64(),
+        shields_pct: args["shields_pct"].as_f64(),
+        weapons_pips: args["weapons_pips"].as_i64(),
+        thrusters_pips: args["thrusters_pips"].as_i64(),
+        shields_pips: args["shields_pips"].as_i64(),
+        delta_weapons_pips: args["delta_weapons_pips"].as_i64(),
+        delta_thrusters_pips: args["delta_thrusters_pips"].as_i64(),
+        delta_shields_pips: args["delta_shields_pips"].as_i64(),
+        shield_bias: args["shield_bias"].as_str().map(str::to_string),
+    };
+    let has_mutation = cmd.preset.is_some()
+        || cmd.master_on.is_some()
+        || cmd.weapons_on.is_some()
+        || cmd.thrusters_on.is_some()
+        || cmd.shields_on.is_some()
+        || cmd.throttle_pct.is_some()
+        || cmd.weapons_pct.is_some()
+        || cmd.thrusters_pct.is_some()
+        || cmd.shields_pct.is_some()
+        || cmd.weapons_pips.is_some()
+        || cmd.thrusters_pips.is_some()
+        || cmd.shields_pips.is_some()
+        || cmd.delta_weapons_pips.is_some()
+        || cmd.delta_thrusters_pips.is_some()
+        || cmd.delta_shields_pips.is_some()
+        || cmd.shield_bias.is_some();
+
+    if act == "status" && !has_mutation {
+        let ps = ctx.sim.lock().unwrap_or_else(|e| e.into_inner()).ship.power_state.clone();
+        let summary = if !ps.master_on {
+            format!("Master reactor is OFFLINE (0/0/0% | Authority: {}).", ps.telemetry_authority)
+        } else {
+            format!(
+                "Power distribution ({}, {}% reactor): Weapons {}% ({} pips, {}), Thrusters {}% ({} pips, {}), Shields {}% ({} pips, {}, {} shield bias).",
+                ps.preset,
+                ps.throttle_pct,
+                ps.weapons_pct,
+                ps.weapons_pips,
+                if ps.weapons_on { "ON" } else { "OFF" },
+                ps.thrusters_pct,
+                ps.thrusters_pips,
+                if ps.thrusters_on { "ON" } else { "OFF" },
+                ps.shields_pct,
+                ps.shields_pips,
+                if ps.shields_on { "ON" } else { "OFF" },
+                ps.shield_bias
+            )
+        };
+        let ui_cmd = if open_ui { Some(json!({"type": "open_power_mfd"})) } else { None };
+        return (summary, None, ui_cmd);
+    }
+
+    let mut res = {
+        let mut sim = ctx.sim.lock().unwrap_or_else(|e| e.into_inner());
+        let kb = ctx.keybinds.lock().unwrap_or_else(|e| e.into_inner());
+        sim.apply_power_command(&cmd, kb_enabled, &kb)
+    };
+    let msg = res["summary"].as_str().unwrap_or("Power matrix updated.").to_string();
+    let rcpt = ctx.store.record_receipt("manage_ship_power", &res["power_state"], "CONFIRMED", &msg, "llm_tool");
+    let ui_cmd = if open_ui {
+        Some(json!({"type": "open_power_mfd"}))
+    } else {
+        res.as_object_mut().map(|_| json!({"type": "config_updated"}))
+    };
+    (msg, Some(rcpt), ui_cmd)
+}
+
 pub async fn execute_single_tool_with_utterance(
     name: &str,
     args: &Value,
@@ -1455,6 +1568,7 @@ pub async fn execute_single_tool_with_utterance(
 ) -> (String, Option<Value>, Option<Value>) {
     let kb_enabled = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).keybind_bridge_enabled;
     match name {
+        "manage_ship_power" => execute_manage_ship_power_sync(args, ctx),
         "trigger_game_action" => {
             let aid = args["action_id"].as_str().unwrap_or("");
             let rcpt = ctx
@@ -3853,6 +3967,18 @@ fn demo_reply(compiled: &CompiledPrompt, ctx: &ToolContext<'_>) -> Value {
             "pending_confirmations": pending,
         });
     }
+    if let Some((_tn, args)) = detect_power_fallback_tool(&compiled.user_message, ctx) {
+        let (msg, rcpt_opt, ui_opt) = execute_manage_ship_power_sync(&args, ctx);
+        return json!({
+            "reply": msg,
+            "provider_used": "offline_demo_copilot",
+            "mood": "FOCUSED",
+            "receipts": rcpt_opt.into_iter().collect::<Vec<_>>(),
+            "saved_memories": [],
+            "ui_commands": ui_opt.into_iter().collect::<Vec<_>>(),
+            "pending_confirmations": [],
+        });
+    }
     if let Some((_tn, args)) = detect_industrial_fallback_tool(&compiled.user_message, ctx) {
         let plan = build_industrial_operation_plan(&args, &compiled.user_message, ctx);
         let reply = if cfg.persona.verbosity_pct <= 25 {
@@ -5357,6 +5483,312 @@ pub(crate) fn detect_economy_fallback_tool(utterance: &str, ctx: &ToolContext<'_
     None
 }
 
+pub(crate) fn detect_power_fallback_tool(
+    utterance: &str,
+    _ctx: &ToolContext<'_>,
+) -> Option<(String, Value)> {
+    let low = utterance.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+
+    let power_context = [
+        "power", "pip", "pips", "triangle", "reactor", "capacitor", "capacitors",
+        "stealth", "cold and dark", "cold & dark",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+        || [
+            "weapons off", "weapons offline", "weapons on", "weapons online",
+            "shields off", "shields offline", "shields on", "shields online",
+            "thrusters off", "thrusters offline", "engines off", "engines offline",
+            "thrusters on", "engines on", "equalize shields", "boost front shield",
+            "boost rear shield", "front shields", "rear shields",
+        ]
+        .iter()
+        .any(|w| low.contains(w));
+
+    if !power_context {
+        return None;
+    }
+
+    // Reject loadout/component upgrade shopping questions
+    if ["buy", "upgrade", "size", "fit", "compatibility", "plant", "erkul", "shopping"]
+        .iter()
+        .any(|w| low.contains(w))
+        && !low.contains("power distribution")
+        && !low.contains("redistribute")
+    {
+        return None;
+    }
+
+    let wants_open_ui = low.contains("open power")
+        || low.contains("show power")
+        || low.contains("show me power")
+        || low.contains("power mfd")
+        || low.contains("power distribution");
+
+    let mut payload = serde_json::Map::new();
+    let mut mutated = false;
+
+    // 1. Kill / Restore / Stealth full-reactor presets
+    static KILL_POWER_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:kill|shut\s*down|shutdown|power\s*down|turn\s*off|cut)\s+(?:all\s+|the\s+|ship(?:'s)?\s+|vessel\s+|entire\s+|everything\s+)*power").unwrap()
+    });
+    static RESTORE_POWER_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:restore|turn\s*(?:back\s*)?on|power\s*(?:back\s*)?on)\s+(?:all\s+|full\s+|the\s+|ship(?:'s)?\s+)*power").unwrap()
+    });
+    if KILL_POWER_RE.is_match(&low)
+        || [
+            "kill all ship power",
+            "kill all power",
+            "kill ship power",
+            "all power off",
+            "power down everything",
+            "cold and dark",
+            "cold & dark",
+        ]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        payload.insert("preset".into(), json!("COLD_DARK"));
+        mutated = true;
+    } else if RESTORE_POWER_RE.is_match(&low)
+        || [
+            "restore power",
+            "restore all power",
+            "restore all ship power",
+            "all power on",
+            "turn all power on",
+            "turn power back on",
+            "full power back",
+            "power everything back",
+        ]
+        .iter()
+        .any(|p| low.contains(p))
+    {
+        payload.insert("preset".into(), json!("ALL_ON"));
+        mutated = true;
+    } else if low.contains("stealth") || low.contains("cut weapons and shields") {
+        payload.insert("preset".into(), json!("STEALTH"));
+        mutated = true;
+    }
+
+    // 2. Subsystem ON / OFF commands
+    let sub_off = |sub: &[&str]| -> bool {
+        sub.iter().any(|s| {
+            low.contains(&format!("turn {s} off"))
+                || low.contains(&format!("turn off {s}"))
+                || low.contains(&format!("power down {s}"))
+                || low.contains(&format!("kill {s} power"))
+                || low.contains(&format!("shut down {s}"))
+                || low.contains(&format!("disable {s}"))
+                || low.contains(&format!("cut power to {s}"))
+                || low.contains(&format!("{s} offline"))
+                || low.contains(&format!("{s} off"))
+        })
+    };
+    let sub_on = |sub: &[&str]| -> bool {
+        sub.iter().any(|s| {
+            low.contains(&format!("turn {s} on"))
+                || low.contains(&format!("turn on {s}"))
+                || low.contains(&format!("power up {s}"))
+                || low.contains(&format!("enable {s}"))
+                || low.contains(&format!("restore {s}"))
+                || low.contains(&format!("{s} online"))
+                || low.contains(&format!("{s} back on"))
+        })
+    };
+    if sub_off(&["weapons", "guns", "laser"]) {
+        payload.insert("weapons_on".into(), json!(false));
+        mutated = true;
+    } else if sub_on(&["weapons", "guns", "laser"]) {
+        payload.insert("weapons_on".into(), json!(true));
+        mutated = true;
+    }
+    if sub_off(&["thrusters", "engines"]) {
+        payload.insert("thrusters_on".into(), json!(false));
+        mutated = true;
+    } else if sub_on(&["thrusters", "engines"]) {
+        payload.insert("thrusters_on".into(), json!(true));
+        mutated = true;
+    }
+    if sub_off(&["shields", "shield"]) {
+        payload.insert("shields_on".into(), json!(false));
+        mutated = true;
+    } else if sub_on(&["shields", "shield"]) {
+        payload.insert("shields_on".into(), json!(true));
+        mutated = true;
+    }
+
+    // 3. Throttle % ("power throttle to 60%", "reactor output 80%")
+    static THROT_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:power\s+throttle|reactor\s+(?:throttle|output)|output)\s*(?:to|at|=)?\s*(\d{1,3})\s*%?").unwrap()
+    });
+    if let Some(cap) = THROT_RE.captures(&low) {
+        if let Ok(pct) = cap[1].parse::<i64>() {
+            payload.insert("throttle_pct".into(), json!(pct.clamp(0, 100)));
+            mutated = true;
+        }
+    }
+
+    // 4. Explicit percentages per subsystem ("60% to weapons, 25% shields, 15% engines")
+    static PCT_BEFORE_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(\d{1,3})\s*(?:%|percent)?\s*(?:power\s*)?(?:to|on|for|in)?\s*(weapons?|guns?|thrusters?|engines?|shields?)").unwrap()
+    });
+    static PCT_AFTER_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(weapons?|guns?|thrusters?|engines?|shields?)\s*(?:at|to|=)?\s*(\d{1,3})\s*(?:%|percent)").unwrap()
+    });
+    for cap in PCT_BEFORE_RE.captures_iter(&low) {
+        if let Ok(v) = cap[1].parse::<f64>() {
+            let k = &cap[2];
+            if k.starts_with("weapon") || k.starts_with("gun") {
+                payload.insert("weapons_pct".into(), json!(v.clamp(0.0, 100.0)));
+                mutated = true;
+            } else if k.starts_with("thrust") || k.starts_with("engine") {
+                payload.insert("thrusters_pct".into(), json!(v.clamp(0.0, 100.0)));
+                mutated = true;
+            } else if k.starts_with("shield") {
+                payload.insert("shields_pct".into(), json!(v.clamp(0.0, 100.0)));
+                mutated = true;
+            }
+        }
+    }
+    for cap in PCT_AFTER_RE.captures_iter(&low) {
+        if let Ok(v) = cap[2].parse::<f64>() {
+            let k = &cap[1];
+            if k.starts_with("weapon") || k.starts_with("gun") {
+                payload.insert("weapons_pct".into(), json!(v.clamp(0.0, 100.0)));
+                mutated = true;
+            } else if k.starts_with("thrust") || k.starts_with("engine") {
+                payload.insert("thrusters_pct".into(), json!(v.clamp(0.0, 100.0)));
+                mutated = true;
+            } else if k.starts_with("shield") {
+                payload.insert("shields_pct".into(), json!(v.clamp(0.0, 100.0)));
+                mutated = true;
+            }
+        }
+    }
+
+    // 5. Pip deltas ("+2 pips to shields", "give 2 more pips to engines", "more power to shields")
+    static PIP_DELTA_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:add|give|more|increase|raise|boost)\s*(?:\+?(\d)\s*(?:more\s*)?(?:pips?)?)?\s*(?:power\s*)?(?:to|in|on)?\s*(weapons?|guns?|thrusters?|engines?|shields?)").unwrap()
+    });
+    static PIP_SET_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(\d)\s*pips?\s*(?:to|on|in|for)\s*(weapons?|guns?|thrusters?|engines?|shields?)").unwrap()
+    });
+    for cap in PIP_SET_RE.captures_iter(&low) {
+        if let Ok(p) = cap[1].parse::<i64>() {
+            let k = &cap[2];
+            if k.starts_with("weapon") || k.starts_with("gun") {
+                payload.insert("weapons_pips".into(), json!(p.clamp(1, 8)));
+                mutated = true;
+            } else if k.starts_with("thrust") || k.starts_with("engine") {
+                payload.insert("thrusters_pips".into(), json!(p.clamp(1, 8)));
+                mutated = true;
+            } else if k.starts_with("shield") {
+                payload.insert("shields_pips".into(), json!(p.clamp(1, 8)));
+                mutated = true;
+            }
+        }
+    }
+    if !payload.contains_key("weapons_pips")
+        && !payload.contains_key("thrusters_pips")
+        && !payload.contains_key("shields_pips")
+        && !payload.contains_key("weapons_pct")
+        && !payload.contains_key("thrusters_pct")
+        && !payload.contains_key("shields_pct")
+    {
+        for cap in PIP_DELTA_RE.captures_iter(&low) {
+            let step = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok()).unwrap_or(2);
+            let k = &cap[2];
+            if k.starts_with("weapon") || k.starts_with("gun") {
+                payload.insert("delta_weapons_pips".into(), json!(step));
+                mutated = true;
+            } else if k.starts_with("thrust") || k.starts_with("engine") {
+                payload.insert("delta_thrusters_pips".into(), json!(step));
+                mutated = true;
+            } else if k.starts_with("shield") {
+                payload.insert("delta_shields_pips".into(), json!(step));
+                mutated = true;
+            }
+        }
+    }
+
+    // 6. Focus / Balance triangle presets when not already explicitly custom-set
+    if !mutated {
+        if low.contains("balance power")
+            || low.contains("reset power")
+            || low.contains("equal power")
+            || low.contains("even power")
+        {
+            payload.insert("preset".into(), json!("BALANCED"));
+            mutated = true;
+        } else {
+            let w_hi = low.contains("weapons") || low.contains("guns");
+            let t_hi = low.contains("thrusters") || low.contains("engines");
+            let s_hi = low.contains("shields") || low.contains("shield");
+            if (low.contains("max") || low.contains("full") || low.contains("redistribute") || low.contains("divert") || low.contains("focus") || low.contains("shift"))
+                && (w_hi || t_hi || s_hi)
+            {
+                if w_hi && s_hi && !t_hi {
+                    payload.insert("weapons_pct".into(), json!(45.0));
+                    payload.insert("shields_pct".into(), json!(45.0));
+                    payload.insert("thrusters_pct".into(), json!(10.0));
+                    mutated = true;
+                } else if t_hi && s_hi && !w_hi {
+                    payload.insert("thrusters_pct".into(), json!(45.0));
+                    payload.insert("shields_pct".into(), json!(45.0));
+                    payload.insert("weapons_pct".into(), json!(10.0));
+                    mutated = true;
+                } else if w_hi && t_hi && !s_hi {
+                    payload.insert("weapons_pct".into(), json!(45.0));
+                    payload.insert("thrusters_pct".into(), json!(45.0));
+                    payload.insert("shields_pct".into(), json!(10.0));
+                    mutated = true;
+                } else if w_hi {
+                    payload.insert("preset".into(), json!("WEAPONS"));
+                    mutated = true;
+                } else if t_hi {
+                    payload.insert("preset".into(), json!("THRUSTERS"));
+                    mutated = true;
+                } else if s_hi {
+                    payload.insert("preset".into(), json!("SHIELDS"));
+                    mutated = true;
+                }
+            }
+        }
+    }
+
+    // 7. Directional shield bias
+    if low.contains("front shield") || low.contains("forward shield") {
+        payload.insert("shield_bias".into(), json!("FRONT"));
+        mutated = true;
+    } else if low.contains("rear shield") || low.contains("back shield") || low.contains("aft shield") {
+        payload.insert("shield_bias".into(), json!("BACK"));
+        mutated = true;
+    } else if low.contains("left shield") || low.contains("port shield") {
+        payload.insert("shield_bias".into(), json!("LEFT"));
+        mutated = true;
+    } else if low.contains("right shield") || low.contains("starboard shield") {
+        payload.insert("shield_bias".into(), json!("RIGHT"));
+        mutated = true;
+    } else if low.contains("equalize shield") {
+        payload.insert("shield_bias".into(), json!("BALANCED"));
+        mutated = true;
+    }
+
+    if !mutated && !wants_open_ui && !low.contains("what is my power") && !low.contains("what's my power") && !low.contains("power status") && !low.contains("power level") {
+        return None;
+    }
+
+    payload.insert("action".into(), json!(if mutated { "set" } else { "status" }));
+    if wants_open_ui {
+        payload.insert("open_ui".into(), json!(true));
+    }
+    Some(("manage_ship_power".into(), Value::Object(payload)))
+}
+
 pub(crate) fn detect_tactical_fallback_tool(utterance: &str, ctx: &ToolContext<'_>) -> Option<(String, Value)> {
     let low = utterance.trim().to_lowercase();
     if low.is_empty() {
@@ -5630,6 +6062,155 @@ pub(crate) fn apply_inline_verbosity_directive(
     Some((!has_other_task, msg, rcpt))
 }
 
+pub(crate) fn apply_inline_identity_directive(
+    utterance: &str,
+    ctx: &ToolContext<'_>,
+) -> Option<(bool, String, Value)> {
+    let trimmed = utterance.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_lowercase();
+    if low.ends_with('?') && (low.starts_with("what") || low.starts_with("is your") || low.starts_with("who")) {
+        return None;
+    }
+
+    let prefixes = [
+        "from now on your name is ",
+        "your new name is ",
+        "your name is now ",
+        "your name is ",
+        "i'm naming you ",
+        "im naming you ",
+        "i am naming you ",
+        "i'll call you ",
+        "i will call you ",
+        "call yourself ",
+        "rename yourself to ",
+        "rename yourself ",
+        "rename you to ",
+        "change your name to ",
+        "set your name to ",
+    ];
+
+    let mut matched_span: Option<(usize, &str)> = None;
+    for p in prefixes {
+        if let Some(pos) = low.find(p) {
+            if pos > 0 {
+                let prev = low.get(..pos).unwrap_or("").trim_end();
+                if prev.ends_with("what is")
+                    || prev.ends_with("what's")
+                    || prev.ends_with("whats")
+                    || prev.ends_with("is")
+                {
+                    continue;
+                }
+            }
+            matched_span = Some((pos, p));
+            break;
+        }
+    }
+    let (match_pos, matched_prefix) = matched_span?;
+
+    // Preserve original casing from `trimmed` using char-aligned match on lowercase prefix length
+    let after_start = match_pos + matched_prefix.len();
+    let tail_orig = trimmed.get(after_start..).unwrap_or("").trim_start();
+    let tail_low = tail_orig.to_lowercase();
+
+    let stop_markers = [
+        ",", ".", "!", "?", ";", ":", " and ", " but ", " so ", " then ",
+        " now ", " please ", " from now on", " because ",
+    ];
+    let mut cut_at = tail_orig.len();
+    for m in stop_markers {
+        if let Some(idx) = tail_low.find(m) {
+            if idx < cut_at {
+                cut_at = idx;
+            }
+        }
+    }
+    let raw_candidate = tail_orig
+        .get(..cut_at)
+        .unwrap_or("")
+        .trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '-' && ch != '\'');
+    if raw_candidate.is_empty() {
+        return None;
+    }
+    let cand_words: Vec<&str> = raw_candidate.split_whitespace().collect();
+    if cand_words.is_empty() || cand_words.len() > 3 {
+        return None;
+    }
+    let clean_raw = cand_words.join(" ");
+    if clean_raw.chars().count() < 2 || clean_raw.chars().count() > 24 {
+        return None;
+    }
+    let clean_low = clean_raw.to_lowercase();
+    let forbidden = [
+        "what", "who", "when", "where", "why", "how", "good", "bad", "wrong",
+        "not", "no", "still", "already", "important", "cool", "fine", "mud",
+        "nothing", "something", "anything", "a", "an", "the", "that", "this",
+    ];
+    if forbidden.contains(&clean_low.as_str()) {
+        return None;
+    }
+
+    let formatted_name: String = clean_raw
+        .split_whitespace()
+        .map(|w| {
+            if w.chars().any(|c| c.is_ascii_uppercase()) {
+                w.to_string()
+            } else {
+                let mut chs = w.chars();
+                match chs.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chs.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let pilot = {
+        let mut c = ctx.config.lock().unwrap_or_else(|e| e.into_inner());
+        c.persona.ai_name = formatted_name.clone();
+        c.save_to_disk();
+        c.persona.pilot_name.clone()
+    };
+
+    let msg = format!(
+        "Copy, {pilot}. My name is now {formatted_name} — wake me with \"Hey {formatted_name}\"."
+    );
+    let rcpt = ctx.store.record_receipt(
+        "persona:rename_ai",
+        &json!({"ai_name": formatted_name}),
+        "CONFIRMED",
+        &msg,
+        "inline_identity_directive",
+    );
+
+    let remainder_low = format!(
+        "{} {}",
+        low.get(..match_pos).unwrap_or(""),
+        tail_low.get(cut_at..).unwrap_or("")
+    );
+    let has_other_task = [
+        "power", "pip", "pips", "weapons", "thrusters", "engines", "shields",
+        "shield", "stealth", "reactor", "throttle", "mining", "mine", "salvage",
+        "trade", "cargo", "route", "quantum", "upgrade", "loadout", "hardpoint",
+        "ship", "status", "threat", "radar", "timer", "concise", "verbose",
+        "detailed", "verbosity", "mute", "voice", "hud", "overlay", "lights",
+        "gear", "doors", "vtol", "decoy", "noise",
+    ]
+    .iter()
+    .any(|k| {
+        remainder_low
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|tok| tok == *k)
+    });
+
+    Some((!has_other_task, msg, rcpt))
+}
+
 pub(crate) fn detect_industrial_fallback_tool(
     utterance: &str,
     _ctx: &ToolContext<'_>,
@@ -5731,11 +6312,39 @@ pub async fn process_chat_turn(
         return gate_res;
     }
 
-    let mut inline_receipt: Option<Value> = None;
-    let mut inline_ui_cmd: Option<Value> = None;
+    let mut inline_receipts: Vec<Value> = Vec::new();
+    let mut inline_ui_cmds: Vec<Value> = Vec::new();
+    let mut identity_changed_to: Option<String> = None;
+    let mut verbosity_changed = false;
+
+    if let Some((is_pure, msg, rcpt)) = apply_inline_identity_directive(utterance, ctx) {
+        let ui_upd = json!({"type": "config_updated"});
+        let new_ai = rcpt["parameters"]["ai_name"].as_str().unwrap_or("Aether").to_string();
+        if is_pure {
+            let res = json!({
+                "reply": msg,
+                "provider_used": "persona_identity_control",
+                "mood": "CALM",
+                "receipts": [rcpt],
+                "saved_memories": [],
+                "ui_commands": [ui_upd],
+                "pending_confirmations": [],
+            });
+            if let Some(tx) = &sse_tx {
+                let _ = tx.send(("ui_command".into(), ui_upd));
+                let _ = tx.send(("sentence".into(), json!({"text": msg})));
+                let _ = tx.send(("done".into(), res.clone()));
+            }
+            return res;
+        }
+        identity_changed_to = Some(new_ai);
+        inline_receipts.push(rcpt);
+        inline_ui_cmds.push(ui_upd);
+    }
+
     if let Some((is_pure, msg, rcpt)) = apply_inline_verbosity_directive(utterance, ctx) {
         let ui_upd = json!({"type": "config_updated"});
-        if is_pure {
+        if is_pure && inline_receipts.is_empty() {
             let res = json!({
                 "reply": msg,
                 "provider_used": "persona_verbosity_control",
@@ -5752,8 +6361,11 @@ pub async fn process_chat_turn(
             }
             return res;
         }
-        inline_receipt = Some(rcpt);
-        inline_ui_cmd = Some(ui_upd);
+        verbosity_changed = true;
+        inline_receipts.push(rcpt);
+        if !inline_ui_cmds.iter().any(|u| u["type"] == "config_updated") {
+            inline_ui_cmds.push(ui_upd);
+        }
     }
 
     let cfg = ctx.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -5763,18 +6375,18 @@ pub async fn process_chat_turn(
         let (clean, mood) = strip_mood_tag(res["reply"].as_str().unwrap_or(""), "CALM");
         res["reply"] = json!(clean);
         res["mood"] = json!(mood);
-        if let Some(r) = inline_receipt {
+        if !inline_receipts.is_empty() {
             if let Some(arr) = res["receipts"].as_array_mut() {
-                arr.push(r);
+                arr.extend(inline_receipts.into_iter());
             } else {
-                res["receipts"] = json!([r]);
+                res["receipts"] = json!(inline_receipts);
             }
         }
-        if let Some(uc) = inline_ui_cmd {
+        if !inline_ui_cmds.is_empty() {
             if let Some(arr) = res["ui_commands"].as_array_mut() {
-                arr.push(uc);
+                arr.extend(inline_ui_cmds.into_iter());
             } else {
-                res["ui_commands"] = json!([uc]);
+                res["ui_commands"] = json!(inline_ui_cmds);
             }
         }
         if let Some(tx) = &sse_tx {
@@ -5812,7 +6424,12 @@ pub async fn process_chat_turn(
     }
 
     let mut sys_prompt = compiled.system_prompt.clone();
-    if inline_receipt.is_some() {
+    if let Some(ref new_ai) = identity_changed_to {
+        sys_prompt.push_str(&format!(
+            "\n<identity_override authority=\"mandatory_override\">The pilot just renamed you to {new_ai}. Accept this identity naturally — you are now {new_ai}.</identity_override>"
+        ));
+    }
+    if verbosity_changed {
         sys_prompt.push_str(&format!(
             "\n<verbosity_override authority=\"mandatory_override\">Pilot updated verbosity to {}% ({}). Follow that length strictly on this turn.</verbosity_override>",
             cfg.persona.verbosity_pct, cfg.persona.verbosity
@@ -5828,6 +6445,7 @@ pub async fn process_chat_turn(
     let potential_fallback = if allow_tools {
         detect_shipyard_fallback_tool(utterance, ctx)
             .or_else(|| detect_quantum_route_fallback_tool(utterance, ctx))
+            .or_else(|| detect_power_fallback_tool(utterance, ctx))
             .or_else(|| detect_industrial_fallback_tool(utterance, ctx))
             .or_else(|| detect_economy_fallback_tool(utterance, ctx))
             .or_else(|| detect_tactical_fallback_tool(utterance, ctx))
@@ -5880,19 +6498,19 @@ pub async fn process_chat_turn(
         }
     }
 
-    let attach_inline_extras = |obj: &mut Value, ir: Option<Value>, iuc: Option<Value>| {
-        if let Some(r) = ir {
+    let attach_inline_extras = |obj: &mut Value, irs: Vec<Value>, iucs: Vec<Value>| {
+        if !irs.is_empty() {
             if let Some(arr) = obj["receipts"].as_array_mut() {
-                arr.push(r);
+                arr.extend(irs);
             } else {
-                obj["receipts"] = json!([r]);
+                obj["receipts"] = json!(irs);
             }
         }
-        if let Some(uc) = iuc {
+        if !iucs.is_empty() {
             if let Some(arr) = obj["ui_commands"].as_array_mut() {
-                arr.push(uc);
+                arr.extend(iucs);
             } else {
-                obj["ui_commands"] = json!([uc]);
+                obj["ui_commands"] = json!(iucs);
             }
         }
     };
@@ -5902,7 +6520,7 @@ pub async fn process_chat_turn(
         Err(e) => {
             let mut fb = demo_reply(compiled, ctx);
             fb["provider_used"] = json!(format!("{prov_label} unreachable ({e}) -> demo"));
-            attach_inline_extras(&mut fb, inline_receipt, inline_ui_cmd);
+            attach_inline_extras(&mut fb, inline_receipts, inline_ui_cmds);
             if let Some(tx) = &sse_tx {
                 for uc in fb["ui_commands"].as_array().into_iter().flatten() {
                     let _ = tx.send(("ui_command".into(), uc.clone()));
@@ -5917,7 +6535,7 @@ pub async fn process_chat_turn(
     if resp.status().as_u16() == 402 {
         let msg = format!("Player2 Joules depleted, {}. Top up in Player2 or switch to OpenRouter.", cfg.persona.pilot_name);
         let mut res = json!({"reply": msg, "provider_used": "player2 (402)", "mood": "FOCUSED", "receipts": [], "saved_memories": [], "ui_commands": [], "pending_confirmations": []});
-        attach_inline_extras(&mut res, inline_receipt, inline_ui_cmd);
+        attach_inline_extras(&mut res, inline_receipts, inline_ui_cmds);
         if let Some(tx) = &sse_tx {
             let _ = tx.send(("sentence".into(), json!({"text": msg})));
             let _ = tx.send(("done".into(), res.clone()));
@@ -5929,7 +6547,7 @@ pub async fn process_chat_turn(
         let code = resp.status().as_u16();
         let mut fb = demo_reply(compiled, ctx);
         fb["provider_used"] = json!(format!("{prov_label} HTTP {code} -> demo"));
-        attach_inline_extras(&mut fb, inline_receipt, inline_ui_cmd);
+        attach_inline_extras(&mut fb, inline_receipts, inline_ui_cmds);
         if let Some(tx) = &sse_tx {
             for uc in fb["ui_commands"].as_array().into_iter().flatten() {
                 let _ = tx.send(("ui_command".into(), uc.clone()));
@@ -6037,16 +6655,12 @@ pub async fn process_chat_turn(
         }
     }
 
-    let mut receipts = Vec::new();
-    let mut ui_commands = Vec::new();
-    if let Some(r) = inline_receipt {
-        receipts.push(r);
-    }
-    if let Some(uc) = inline_ui_cmd {
-        if let Some(tx) = &sse_tx {
+    let mut receipts = inline_receipts;
+    let mut ui_commands = inline_ui_cmds;
+    if let Some(tx) = &sse_tx {
+        for uc in &ui_commands {
             let _ = tx.send(("ui_command".into(), uc.clone()));
         }
-        ui_commands.push(uc);
     }
     let mut spoken_candidates = Vec::new();
     let mut tool_outputs = Vec::new();

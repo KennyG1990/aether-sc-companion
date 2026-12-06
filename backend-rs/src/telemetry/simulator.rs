@@ -12,6 +12,82 @@ fn now_epoch() -> f64 {
         .unwrap_or(0.0)
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PowerAnnunciatorStatus {
+    pub pwr: i32,
+    pub wpn: i32,
+    pub thr: i32,
+    pub shld: i32,
+    pub cool: i32,
+    pub qdrv: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShipPowerState {
+    pub master_on: bool,
+    pub throttle_pct: u8,
+    pub preset: String,
+    pub weapons_on: bool,
+    pub thrusters_on: bool,
+    pub shields_on: bool,
+    pub weapons_pct: u8,
+    pub thrusters_pct: u8,
+    pub shields_pct: u8,
+    pub weapons_pips: u8,
+    pub thrusters_pips: u8,
+    pub shields_pips: u8,
+    pub max_pips_per_sys: u8,
+    pub total_pip_pool: u8,
+    pub shield_bias: String,
+    pub telemetry_authority: String,
+    #[serde(default)]
+    pub annunciators: PowerAnnunciatorStatus,
+}
+
+impl Default for ShipPowerState {
+    fn default() -> Self {
+        Self {
+            master_on: true,
+            throttle_pct: 100,
+            preset: "BALANCED".to_string(),
+            weapons_on: true,
+            thrusters_on: true,
+            shields_on: true,
+            weapons_pct: 33,
+            thrusters_pct: 34,
+            shields_pct: 33,
+            weapons_pips: 4,
+            thrusters_pips: 4,
+            shields_pips: 4,
+            max_pips_per_sys: 8,
+            total_pip_pool: 12,
+            shield_bias: "BALANCED".to_string(),
+            telemetry_authority: "commanded_state".to_string(),
+            annunciators: PowerAnnunciatorStatus::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PowerControlCommand {
+    pub preset: Option<String>,
+    pub master_on: Option<bool>,
+    pub weapons_on: Option<bool>,
+    pub thrusters_on: Option<bool>,
+    pub shields_on: Option<bool>,
+    pub throttle_pct: Option<i64>,
+    pub weapons_pct: Option<f64>,
+    pub thrusters_pct: Option<f64>,
+    pub shields_pct: Option<f64>,
+    pub weapons_pips: Option<i64>,
+    pub thrusters_pips: Option<i64>,
+    pub shields_pips: Option<i64>,
+    pub delta_weapons_pips: Option<i64>,
+    pub delta_thrusters_pips: Option<i64>,
+    pub delta_shields_pips: Option<i64>,
+    pub shield_bias: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShieldQuadrants {
     pub front: f64,
@@ -111,6 +187,8 @@ pub struct ShipTelemetry {
     pub cruise_control: bool,
     pub mining_mode: bool,
     pub power_allocation: String,
+    #[serde(default)]
+    pub power_state: ShipPowerState,
     pub gimbal_mode: String,
     pub decoy_count: u32,
     pub noise_count: u32,
@@ -163,6 +241,7 @@ impl Default for ShipTelemetry {
             cruise_control: false,
             mining_mode: false,
             power_allocation: "BALANCED".to_string(),
+            power_state: ShipPowerState::default(),
             gimbal_mode: "AUTO".to_string(),
             decoy_count: 48,
             noise_count: 24,
@@ -457,14 +536,393 @@ impl TelemetrySimulator {
     ) -> (bool, String) {
         let (ok, mut sim_msg) = self.apply_action(action_id);
         if ok && keybind_bridge_enabled {
-            let resolved = profile.resolve_binding(action_id);
-            if resolved["dispatchable"].as_bool() == Some(true) {
-                if let Some(combo) = resolved["combo"].as_str() {
-                    sim_msg = format!("{sim_msg} [Keybind ready: {combo}]");
-                }
-            }
+            let (_sent, kb_msg) = profile.dispatch_to_starcitizen(action_id, 1);
+            sim_msg = format!("{sim_msg} [{kb_msg}]");
         }
         (ok, sim_msg)
+    }
+
+    pub fn sync_power_derived(&mut self) {
+        let p = &mut self.ship.power_state;
+        p.max_pips_per_sys = 8;
+        p.total_pip_pool = 12;
+        if !p.master_on {
+            p.weapons_pct = 0;
+            p.thrusters_pct = 0;
+            p.shields_pct = 0;
+            p.preset = "OFFLINE".to_string();
+            self.ship.power_allocation = "OFFLINE".to_string();
+            return;
+        }
+        let w = if p.weapons_on { p.weapons_pips.clamp(1, 8) as f64 } else { 0.0 };
+        let t = if p.thrusters_on { p.thrusters_pips.clamp(1, 8) as f64 } else { 0.0 };
+        let s = if p.shields_on { p.shields_pips.clamp(1, 8) as f64 } else { 0.0 };
+        let sum = w + t + s;
+        if sum <= 0.0 {
+            p.weapons_pct = 0;
+            p.thrusters_pct = 0;
+            p.shields_pct = 0;
+            p.preset = "IDLE".to_string();
+            self.ship.power_allocation = "IDLE".to_string();
+            return;
+        }
+        let w_pct = ((w / sum) * 100.0).round() as i64;
+        let t_pct = ((t / sum) * 100.0).round() as i64;
+        let s_pct = (100 - w_pct - t_pct).max(0);
+        p.weapons_pct = w_pct.clamp(0, 100) as u8;
+        p.thrusters_pct = t_pct.clamp(0, 100) as u8;
+        p.shields_pct = s_pct.clamp(0, 100) as u8;
+
+        if p.weapons_on && p.thrusters_on && p.shields_on {
+            if p.weapons_pips == 4 && p.thrusters_pips == 4 && p.shields_pips == 4 {
+                p.preset = "BALANCED".to_string();
+            } else if p.weapons_pips >= 7 && p.weapons_pips > p.thrusters_pips && p.weapons_pips > p.shields_pips {
+                p.preset = "WEAPONS".to_string();
+            } else if p.thrusters_pips >= 7 && p.thrusters_pips > p.weapons_pips && p.thrusters_pips > p.shields_pips {
+                p.preset = "THRUSTERS".to_string();
+            } else if p.shields_pips >= 7 && p.shields_pips > p.weapons_pips && p.shields_pips > p.thrusters_pips {
+                p.preset = "SHIELDS".to_string();
+            } else {
+                p.preset = "CUSTOM".to_string();
+            }
+        } else if !p.weapons_on && !p.shields_on && p.thrusters_on {
+            p.preset = "STEALTH".to_string();
+        } else {
+            p.preset = "CUSTOM".to_string();
+        }
+        self.ship.power_allocation = p.preset.clone();
+    }
+
+    pub fn apply_power_command(
+        &mut self,
+        cmd: &PowerControlCommand,
+        keybind_bridge_enabled: bool,
+        profile: &ActionMapsProfile,
+    ) -> Value {
+        let mut dispatched: Vec<(String, u8)> = Vec::new();
+        let prev_master = self.ship.power_state.master_on;
+        let prev_w_on = self.ship.power_state.weapons_on;
+        let prev_t_on = self.ship.power_state.thrusters_on;
+        let prev_s_on = self.ship.power_state.shields_on;
+        let prev_w_pips = self.ship.power_state.weapons_pips;
+        let prev_t_pips = self.ship.power_state.thrusters_pips;
+        let prev_s_pips = self.ship.power_state.shields_pips;
+
+        if let Some(ref pre) = cmd.preset {
+            match pre.trim().to_uppercase().as_str() {
+                "BALANCED" | "RESET" | "DEFAULT" => {
+                    self.ship.power_state.master_on = true;
+                    self.ship.power_state.weapons_on = true;
+                    self.ship.power_state.thrusters_on = true;
+                    self.ship.power_state.shields_on = true;
+                    self.ship.power_state.weapons_pips = 4;
+                    self.ship.power_state.thrusters_pips = 4;
+                    self.ship.power_state.shields_pips = 4;
+                    dispatched.push(("power_reset_focus".into(), 1));
+                }
+                "WEAPONS" | "ATTACK" | "OFFENSE" => {
+                    self.ship.power_state.master_on = true;
+                    self.ship.power_state.weapons_on = true;
+                    self.ship.power_state.weapons_pips = 8;
+                    self.ship.power_state.thrusters_pips = 2;
+                    self.ship.power_state.shields_pips = 2;
+                    dispatched.push(("power_focus_weapons".into(), 1));
+                }
+                "THRUSTERS" | "ENGINES" | "SPEED" | "PURSUIT" | "EVADE" => {
+                    self.ship.power_state.master_on = true;
+                    self.ship.power_state.thrusters_on = true;
+                    self.ship.power_state.weapons_pips = 2;
+                    self.ship.power_state.thrusters_pips = 8;
+                    self.ship.power_state.shields_pips = 2;
+                    dispatched.push(("power_focus_thrusters".into(), 1));
+                }
+                "SHIELDS" | "DEFENSE" | "FORTRESS" => {
+                    self.ship.power_state.master_on = true;
+                    self.ship.power_state.shields_on = true;
+                    self.ship.power_state.weapons_pips = 2;
+                    self.ship.power_state.thrusters_pips = 2;
+                    self.ship.power_state.shields_pips = 8;
+                    dispatched.push(("power_focus_shields".into(), 1));
+                }
+                "STEALTH" | "LOW_EM" | "QUIET" => {
+                    self.ship.power_state.master_on = true;
+                    self.ship.power_state.weapons_on = false;
+                    self.ship.power_state.shields_on = false;
+                    self.ship.power_state.thrusters_on = true;
+                    self.ship.power_state.throttle_pct = 35;
+                    self.ship.shields = ShieldQuadrants { front: 0.0, back: 0.0, left: 0.0, right: 0.0 };
+                    if prev_w_on {
+                        dispatched.push(("power_weapons_off".into(), 1));
+                    }
+                    if prev_s_on {
+                        dispatched.push(("power_shields_off".into(), 1));
+                    }
+                }
+                "ALL_ON" | "RESTORE" | "FULL" => {
+                    self.ship.power_state.master_on = true;
+                    self.ship.power_state.weapons_on = true;
+                    self.ship.power_state.thrusters_on = true;
+                    self.ship.power_state.shields_on = true;
+                    self.ship.power_state.throttle_pct = 100;
+                    if !prev_master {
+                        dispatched.push(("power_master_on".into(), 1));
+                    }
+                    if !prev_w_on {
+                        dispatched.push(("power_weapons_on".into(), 1));
+                    }
+                    if !prev_t_on {
+                        dispatched.push(("power_thrusters_on".into(), 1));
+                    }
+                    if !prev_s_on {
+                        dispatched.push(("power_shields_on".into(), 1));
+                    }
+                }
+                "COLD_DARK" | "ALL_OFF" | "OFFLINE" | "SHUTDOWN" => {
+                    self.ship.power_state.master_on = false;
+                    self.ship.shields = ShieldQuadrants { front: 0.0, back: 0.0, left: 0.0, right: 0.0 };
+                    if prev_master {
+                        dispatched.push(("power_master_off".into(), 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(m) = cmd.master_on {
+            self.ship.power_state.master_on = m;
+            if m != prev_master {
+                dispatched.push((if m { "power_master_on" } else { "power_master_off" }.into(), 1));
+            }
+            if !m {
+                self.ship.shields = ShieldQuadrants { front: 0.0, back: 0.0, left: 0.0, right: 0.0 };
+            }
+        }
+        if let Some(w) = cmd.weapons_on {
+            if w {
+                self.ship.power_state.master_on = true;
+            }
+            self.ship.power_state.weapons_on = w;
+            if w != prev_w_on {
+                dispatched.push((if w { "power_weapons_on" } else { "power_weapons_off" }.into(), 1));
+            }
+        }
+        if let Some(t) = cmd.thrusters_on {
+            if t {
+                self.ship.power_state.master_on = true;
+            }
+            self.ship.power_state.thrusters_on = t;
+            if t != prev_t_on {
+                dispatched.push((if t { "power_thrusters_on" } else { "power_thrusters_off" }.into(), 1));
+            }
+        }
+        if let Some(s) = cmd.shields_on {
+            if s {
+                self.ship.power_state.master_on = true;
+                if self.ship.shields.front <= 0.0 && self.ship.shields.back <= 0.0 {
+                    self.ship.shields = ShieldQuadrants { front: 75.0, back: 75.0, left: 75.0, right: 75.0 };
+                }
+            } else {
+                self.ship.shields = ShieldQuadrants { front: 0.0, back: 0.0, left: 0.0, right: 0.0 };
+            }
+            self.ship.power_state.shields_on = s;
+            if s != prev_s_on {
+                dispatched.push((if s { "power_shields_on" } else { "power_shields_off" }.into(), 1));
+            }
+        }
+        if let Some(throt) = cmd.throttle_pct {
+            let old = self.ship.power_state.throttle_pct;
+            let nxt = throt.clamp(0, 100) as u8;
+            self.ship.power_state.throttle_pct = nxt;
+            if nxt >= 98 && old < 98 {
+                dispatched.push(("power_throttle_max".into(), 1));
+            } else if nxt <= 5 && old > 5 {
+                dispatched.push(("power_throttle_min".into(), 1));
+            } else if nxt > old {
+                dispatched.push(("power_throttle_up".into(), 1));
+            } else if nxt < old {
+                dispatched.push(("power_throttle_down".into(), 1));
+            }
+        }
+
+        // Exact percentage redistribution
+        if cmd.weapons_pct.is_some() || cmd.thrusters_pct.is_some() || cmd.shields_pct.is_some() {
+            self.ship.power_state.master_on = true;
+            let mut w = cmd.weapons_pct.unwrap_or(self.ship.power_state.weapons_pct as f64).max(0.0);
+            let mut t = cmd.thrusters_pct.unwrap_or(self.ship.power_state.thrusters_pct as f64).max(0.0);
+            let mut s = cmd.shields_pct.unwrap_or(self.ship.power_state.shields_pct as f64).max(0.0);
+            // If only 1 or 2 subsystems were specified, distribute remainder fairly across the rest
+            let spec_cnt = [cmd.weapons_pct, cmd.thrusters_pct, cmd.shields_pct].iter().filter(|x| x.is_some()).count();
+            if spec_cnt == 1 {
+                if let Some(wv) = cmd.weapons_pct {
+                    let rem = (100.0 - wv.clamp(0.0, 100.0)).max(0.0);
+                    w = wv.clamp(0.0, 100.0);
+                    t = rem / 2.0;
+                    s = rem / 2.0;
+                } else if let Some(tv) = cmd.thrusters_pct {
+                    let rem = (100.0 - tv.clamp(0.0, 100.0)).max(0.0);
+                    t = tv.clamp(0.0, 100.0);
+                    w = rem / 2.0;
+                    s = rem / 2.0;
+                } else if let Some(sv) = cmd.shields_pct {
+                    let rem = (100.0 - sv.clamp(0.0, 100.0)).max(0.0);
+                    s = sv.clamp(0.0, 100.0);
+                    w = rem / 2.0;
+                    t = rem / 2.0;
+                }
+            } else if spec_cnt == 2 {
+                if cmd.weapons_pct.is_some() && cmd.thrusters_pct.is_some() {
+                    let wt = (w + t).min(100.0);
+                    s = (100.0 - wt).max(0.0);
+                } else if cmd.weapons_pct.is_some() && cmd.shields_pct.is_some() {
+                    let ws = (w + s).min(100.0);
+                    t = (100.0 - ws).max(0.0);
+                } else if cmd.thrusters_pct.is_some() && cmd.shields_pct.is_some() {
+                    let ts = (t + s).min(100.0);
+                    w = (100.0 - ts).max(0.0);
+                }
+            }
+            let total = (w + t + s).max(1.0);
+            let pool = 12.0;
+            self.ship.power_state.weapons_on = w > 0.0;
+            self.ship.power_state.thrusters_on = t > 0.0;
+            self.ship.power_state.shields_on = s > 0.0;
+            self.ship.power_state.weapons_pips = if w > 0.0 { ((w / total) * pool).round().clamp(1.0, 8.0) as u8 } else { 1 };
+            self.ship.power_state.thrusters_pips = if t > 0.0 { ((t / total) * pool).round().clamp(1.0, 8.0) as u8 } else { 1 };
+            self.ship.power_state.shields_pips = if s > 0.0 { ((s / total) * pool).round().clamp(1.0, 8.0) as u8 } else { 1 };
+        }
+
+        // Direct pips set
+        if cmd.weapons_pips.is_some() || cmd.thrusters_pips.is_some() || cmd.shields_pips.is_some() {
+            self.ship.power_state.master_on = true;
+            if let Some(wp) = cmd.weapons_pips {
+                self.ship.power_state.weapons_on = wp > 0;
+                if wp > 0 { self.ship.power_state.weapons_pips = wp.clamp(1, 8) as u8; }
+            }
+            if let Some(tp) = cmd.thrusters_pips {
+                self.ship.power_state.thrusters_on = tp > 0;
+                if tp > 0 { self.ship.power_state.thrusters_pips = tp.clamp(1, 8) as u8; }
+            }
+            if let Some(sp) = cmd.shields_pips {
+                self.ship.power_state.shields_on = sp > 0;
+                if sp > 0 { self.ship.power_state.shields_pips = sp.clamp(1, 8) as u8; }
+            }
+        }
+
+        // Relative pip deltas (e.g. +2 shields, -1 weapons)
+        if let Some(dw) = cmd.delta_weapons_pips {
+            if dw != 0 {
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.weapons_on = true;
+                self.ship.power_state.weapons_pips =
+                    (self.ship.power_state.weapons_pips as i64 + dw).clamp(1, 8) as u8;
+            }
+        }
+        if let Some(dt) = cmd.delta_thrusters_pips {
+            if dt != 0 {
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.thrusters_on = true;
+                self.ship.power_state.thrusters_pips =
+                    (self.ship.power_state.thrusters_pips as i64 + dt).clamp(1, 8) as u8;
+            }
+        }
+        if let Some(ds) = cmd.delta_shields_pips {
+            if ds != 0 {
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.shields_on = true;
+                self.ship.power_state.shields_pips =
+                    (self.ship.power_state.shields_pips as i64 + ds).clamp(1, 8) as u8;
+            }
+        }
+
+        // Queue incremental SC engineering taps when changed manually without a preset
+        if cmd.preset.is_none() {
+            let dw = self.ship.power_state.weapons_pips as i16 - prev_w_pips as i16;
+            let dt = self.ship.power_state.thrusters_pips as i16 - prev_t_pips as i16;
+            let ds = self.ship.power_state.shields_pips as i16 - prev_s_pips as i16;
+            if dw > 0 { dispatched.push(("power_weapons_inc".into(), dw.min(8) as u8)); }
+            if dw < 0 { dispatched.push(("power_weapons_dec".into(), (-dw).min(8) as u8)); }
+            if dt > 0 { dispatched.push(("power_thrusters_inc".into(), dt.min(8) as u8)); }
+            if dt < 0 { dispatched.push(("power_thrusters_dec".into(), (-dt).min(8) as u8)); }
+            if ds > 0 { dispatched.push(("power_shields_inc".into(), ds.min(8) as u8)); }
+            if ds < 0 { dispatched.push(("power_shields_dec".into(), (-ds).min(8) as u8)); }
+        }
+
+        if let Some(ref bias) = cmd.shield_bias {
+            let b = bias.trim().to_uppercase();
+            let avg = ((self.ship.shields.front + self.ship.shields.back + self.ship.shields.left + self.ship.shields.right) / 4.0).clamp(10.0, 100.0);
+            match b.as_str() {
+                "FRONT" | "FORWARD" => {
+                    self.ship.power_state.shield_bias = "FRONT".into();
+                    self.ship.shields = ShieldQuadrants { front: (avg * 1.35).min(100.0), back: (avg * 0.65).max(15.0), left: avg, right: avg };
+                    dispatched.push(("shield_raise_front".into(), 1));
+                }
+                "BACK" | "REAR" | "AFT" => {
+                    self.ship.power_state.shield_bias = "BACK".into();
+                    self.ship.shields = ShieldQuadrants { front: (avg * 0.65).max(15.0), back: (avg * 1.35).min(100.0), left: avg, right: avg };
+                    dispatched.push(("shield_raise_back".into(), 1));
+                }
+                "LEFT" | "PORT" => {
+                    self.ship.power_state.shield_bias = "LEFT".into();
+                    self.ship.shields = ShieldQuadrants { front: avg, back: avg, left: (avg * 1.35).min(100.0), right: (avg * 0.65).max(15.0) };
+                    dispatched.push(("shield_raise_left".into(), 1));
+                }
+                "RIGHT" | "STARBOARD" => {
+                    self.ship.power_state.shield_bias = "RIGHT".into();
+                    self.ship.shields = ShieldQuadrants { front: avg, back: avg, left: (avg * 0.65).max(15.0), right: (avg * 1.35).min(100.0) };
+                    dispatched.push(("shield_raise_right".into(), 1));
+                }
+                "BALANCED" | "EQUAL" | "EQUALIZE" => {
+                    self.ship.power_state.shield_bias = "BALANCED".into();
+                    self.ship.shields = ShieldQuadrants { front: avg, back: avg, left: avg, right: avg };
+                    dispatched.push(("equalize_shields".into(), 1));
+                }
+                _ => {}
+            }
+        }
+
+        self.sync_power_derived();
+
+        let mut kb_notes = Vec::new();
+        let mut kb_sent_any = false;
+        if keybind_bridge_enabled {
+            for (aid, taps) in &dispatched {
+                let (sent, note) = profile.dispatch_to_starcitizen(aid, *taps);
+                if sent {
+                    kb_sent_any = true;
+                }
+                kb_notes.push(note);
+            }
+        }
+
+        let ps = &self.ship.power_state;
+        let summary = if !ps.master_on {
+            "Master reactor powered OFFLINE — Weapons, Thrusters, and Shields shut down (0/0/0%).".to_string()
+        } else {
+            format!(
+                "Power set to {} ({}% output): Weapons {}% ({} pips, {}), Thrusters {}% ({} pips, {}), Shields {}% ({} pips, {}, {} bias).",
+                ps.preset,
+                ps.throttle_pct,
+                ps.weapons_pct,
+                ps.weapons_pips,
+                if ps.weapons_on { "ON" } else { "OFF" },
+                ps.thrusters_pct,
+                ps.thrusters_pips,
+                if ps.thrusters_on { "ON" } else { "OFF" },
+                ps.shields_pct,
+                ps.shields_pips,
+                if ps.shields_on { "ON" } else { "OFF" },
+                ps.shield_bias
+            )
+        };
+
+        json!({
+            "ok": true,
+            "summary": summary,
+            "power_state": self.ship.power_state,
+            "keybind_bridge_enabled": keybind_bridge_enabled,
+            "keybind_dispatched_to_game": kb_sent_any,
+            "keybind_notes": kb_notes,
+        })
     }
 
     pub fn apply_action(&mut self, action_id: &str) -> (bool, String) {
@@ -504,20 +962,159 @@ impl TelemetrySimulator {
                 (true, "Quantum drive spooling.".into())
             }
             "power_focus_shields" => {
-                self.ship.power_allocation = "SHIELDS".into();
-                (true, "Power triangle prioritized to SHIELDS.".into())
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.shields_on = true;
+                self.ship.power_state.weapons_pips = 2;
+                self.ship.power_state.thrusters_pips = 2;
+                self.ship.power_state.shields_pips = 8;
+                self.sync_power_derived();
+                (true, "Power triangle prioritized to SHIELDS (17/16/67%).".into())
             }
             "power_focus_weapons" => {
-                self.ship.power_allocation = "WEAPONS".into();
-                (true, "Power triangle prioritized to WEAPONS.".into())
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.weapons_on = true;
+                self.ship.power_state.weapons_pips = 8;
+                self.ship.power_state.thrusters_pips = 2;
+                self.ship.power_state.shields_pips = 2;
+                self.sync_power_derived();
+                (true, "Power triangle prioritized to WEAPONS (67/17/16%).".into())
             }
             "power_focus_thrusters" => {
-                self.ship.power_allocation = "THRUSTERS".into();
-                (true, "Power triangle prioritized to THRUSTERS.".into())
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.thrusters_on = true;
+                self.ship.power_state.weapons_pips = 2;
+                self.ship.power_state.thrusters_pips = 8;
+                self.ship.power_state.shields_pips = 2;
+                self.sync_power_derived();
+                (true, "Power triangle prioritized to THRUSTERS (17/67/16%).".into())
             }
             "power_reset_focus" => {
-                self.ship.power_allocation = "BALANCED".into();
-                (true, "Power triangle balanced 33/33/33.".into())
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.weapons_on = true;
+                self.ship.power_state.thrusters_on = true;
+                self.ship.power_state.shields_on = true;
+                self.ship.power_state.weapons_pips = 4;
+                self.ship.power_state.thrusters_pips = 4;
+                self.ship.power_state.shields_pips = 4;
+                self.sync_power_derived();
+                (true, "Power balanced across Weapons, Thrusters, and Shields (4/4/4 pips).".into())
+            }
+            "power_master_toggle" | "power_master_on" | "power_master_off" => {
+                let next = match action_id {
+                    "power_master_on" => true,
+                    "power_master_off" => false,
+                    _ => !self.ship.power_state.master_on,
+                };
+                self.ship.power_state.master_on = next;
+                if !next {
+                    self.ship.shields = ShieldQuadrants { front: 0.0, back: 0.0, left: 0.0, right: 0.0 };
+                }
+                self.sync_power_derived();
+                (true, format!("Ship Master Power {}.", if next { "ONLINE" } else { "OFFLINE" }))
+            }
+            "power_weapons_toggle" | "power_weapons_on" | "power_weapons_off" => {
+                let next = match action_id {
+                    "power_weapons_on" => true,
+                    "power_weapons_off" => false,
+                    _ => !self.ship.power_state.weapons_on,
+                };
+                if next { self.ship.power_state.master_on = true; }
+                self.ship.power_state.weapons_on = next;
+                self.sync_power_derived();
+                (true, format!("Weapons capacitor power {}.", if next { "ON" } else { "OFF" }))
+            }
+            "power_thrusters_toggle" | "power_thrusters_on" | "power_thrusters_off" => {
+                let next = match action_id {
+                    "power_thrusters_on" => true,
+                    "power_thrusters_off" => false,
+                    _ => !self.ship.power_state.thrusters_on,
+                };
+                if next { self.ship.power_state.master_on = true; }
+                self.ship.power_state.thrusters_on = next;
+                self.sync_power_derived();
+                (true, format!("Thrusters power {}.", if next { "ON" } else { "OFF" }))
+            }
+            "power_shields_toggle" | "power_shields_on" | "power_shields_off" => {
+                let next = match action_id {
+                    "power_shields_on" => true,
+                    "power_shields_off" => false,
+                    _ => !self.ship.power_state.shields_on,
+                };
+                if next { self.ship.power_state.master_on = true; }
+                self.ship.power_state.shields_on = next;
+                if !next {
+                    self.ship.shields = ShieldQuadrants { front: 0.0, back: 0.0, left: 0.0, right: 0.0 };
+                }
+                self.sync_power_derived();
+                (true, format!("Shield generators power {}.", if next { "ON" } else { "OFF" }))
+            }
+            "power_weapons_inc" => {
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.weapons_on = true;
+                self.ship.power_state.weapons_pips = (self.ship.power_state.weapons_pips + 1).min(8);
+                self.sync_power_derived();
+                (true, format!("Weapons power raised to {} pips.", self.ship.power_state.weapons_pips))
+            }
+            "power_weapons_dec" => {
+                self.ship.power_state.weapons_pips = self.ship.power_state.weapons_pips.saturating_sub(1).max(1);
+                self.sync_power_derived();
+                (true, format!("Weapons power lowered to {} pips.", self.ship.power_state.weapons_pips))
+            }
+            "power_thrusters_inc" => {
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.thrusters_on = true;
+                self.ship.power_state.thrusters_pips = (self.ship.power_state.thrusters_pips + 1).min(8);
+                self.sync_power_derived();
+                (true, format!("Thrusters power raised to {} pips.", self.ship.power_state.thrusters_pips))
+            }
+            "power_thrusters_dec" => {
+                self.ship.power_state.thrusters_pips = self.ship.power_state.thrusters_pips.saturating_sub(1).max(1);
+                self.sync_power_derived();
+                (true, format!("Thrusters power lowered to {} pips.", self.ship.power_state.thrusters_pips))
+            }
+            "power_shields_inc" => {
+                self.ship.power_state.master_on = true;
+                self.ship.power_state.shields_on = true;
+                self.ship.power_state.shields_pips = (self.ship.power_state.shields_pips + 1).min(8);
+                self.sync_power_derived();
+                (true, format!("Shields power raised to {} pips.", self.ship.power_state.shields_pips))
+            }
+            "power_shields_dec" => {
+                self.ship.power_state.shields_pips = self.ship.power_state.shields_pips.saturating_sub(1).max(1);
+                self.sync_power_derived();
+                (true, format!("Shields power lowered to {} pips.", self.ship.power_state.shields_pips))
+            }
+            "power_throttle_up" => {
+                self.ship.power_state.throttle_pct = (self.ship.power_state.throttle_pct + 10).min(100);
+                (true, format!("Reactor power throttle raised to {}%.", self.ship.power_state.throttle_pct))
+            }
+            "power_throttle_down" => {
+                self.ship.power_state.throttle_pct = self.ship.power_state.throttle_pct.saturating_sub(10);
+                (true, format!("Reactor power throttle lowered to {}%.", self.ship.power_state.throttle_pct))
+            }
+            "power_throttle_max" => {
+                self.ship.power_state.throttle_pct = 100;
+                (true, "Reactor power throttle set to 100%.".into())
+            }
+            "power_throttle_min" => {
+                self.ship.power_state.throttle_pct = 0;
+                (true, "Reactor power throttle set to 0%.".into())
+            }
+            "shield_raise_front" => {
+                self.ship.power_state.shield_bias = "FRONT".into();
+                (true, "Reinforced forward shield face.".into())
+            }
+            "shield_raise_back" => {
+                self.ship.power_state.shield_bias = "BACK".into();
+                (true, "Reinforced rear shield face.".into())
+            }
+            "shield_raise_left" => {
+                self.ship.power_state.shield_bias = "LEFT".into();
+                (true, "Reinforced port shield face.".into())
+            }
+            "shield_raise_right" => {
+                self.ship.power_state.shield_bias = "RIGHT".into();
+                (true, "Reinforced starboard shield face.".into())
             }
             "launch_decoy" => {
                 self.ship.decoy_count = self.ship.decoy_count.saturating_sub(1);
@@ -572,6 +1169,12 @@ impl TelemetrySimulator {
             ("power_focus_weapons", "Max power to Weapons", "engineering"),
             ("power_focus_thrusters", "Max power to Thrusters", "engineering"),
             ("power_reset_focus", "Balance power 33/33/33", "engineering"),
+            ("power_master_toggle", "Toggle Master Ship Power", "engineering"),
+            ("power_weapons_toggle", "Toggle Weapons Power", "engineering"),
+            ("power_thrusters_toggle", "Toggle Thrusters Power", "engineering"),
+            ("power_shields_toggle", "Toggle Shields Power", "engineering"),
+            ("shield_raise_front", "Boost Front Shield", "combat"),
+            ("shield_raise_back", "Boost Rear Shield", "combat"),
             ("launch_decoy", "Launch decoy flare burst", "combat"),
             ("launch_noise", "Deploy chaff/noise field", "combat"),
             ("equalize_shields", "Equalize shield quadrants", "combat"),

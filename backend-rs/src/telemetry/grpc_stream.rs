@@ -645,6 +645,13 @@ pub fn apply_cig_delta_to_ship(ship: &mut ShipTelemetry, delta: &CigLiveTelemetr
         ship.noise_count = n;
     }
     if let Some(ref ann) = delta.annunciators {
+        ship.power_state.annunciators.pwr = ann.pwr;
+        ship.power_state.annunciators.wpn = ann.wpn;
+        ship.power_state.annunciators.thr = ann.thr;
+        ship.power_state.annunciators.shld = ann.shld;
+        ship.power_state.annunciators.cool = ann.cool;
+        ship.power_state.annunciators.qdrv = ann.qdrv;
+        ship.power_state.telemetry_authority = "cig_grpc_annunciators+commanded".to_string();
         ship.quantum_spooling = ann.qdrv == 3 || ann.qdrv == 4;
         if ann.hit >= 5 || ann.misl >= 5 {
             ship.under_fire = true;

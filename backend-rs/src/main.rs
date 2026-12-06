@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(dead_code)]
 //! AETHER Native Rust Application (v0.8.0 — Axum + Tokio + SQLite FTS5 Hybrid RAG + Local Economy DB + Voice Trade Planner + Zero-Default Fuzzy Shipyard + rust-embed + tao/wry WebView2).
@@ -86,7 +87,7 @@ use crate::telemetry::grpc_stream::{apply_cig_delta_to_ship, stream_once_over_h2
 use crate::telemetry::hosas::HosasManager;
 use crate::telemetry::keybinds::ActionMapsProfile;
 use crate::telemetry::sandbox_ops::{execute_cockpit_macro, FixerSandboxManager, QuantumBridgeRadio, COCKPIT_VOICE_MACROS};
-use crate::telemetry::simulator::{AllyShipState, TelemetrySimulator};
+use crate::telemetry::simulator::{AllyShipState, PowerControlCommand, TelemetrySimulator};
 use crate::telemetry::tactical::{
     analyze_combat_threat, analyze_mining_rock, calculate_crew_payout_split,
     calculate_klescher_parole, plan_quantum_route, QuantaniumTimer,
@@ -2022,6 +2023,58 @@ async fn api_exec_action(State(st): State<Arc<AppState>>, Json(req): Json<ExecAc
     Json(st.executor.execute_ship_action(&req.action_id, json!({}), "ui_action", req.confirmed, &st.simulator, &st.keybinds, kb_enabled))
 }
 
+async fn api_power_status(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let kb_enabled = st.config.lock().unwrap_or_else(|e| e.into_inner()).keybind_bridge_enabled;
+    let sim = st.simulator.lock().unwrap_or_else(|e| e.into_inner());
+    let kb = st.keybinds.lock().unwrap_or_else(|e| e.into_inner());
+    let bindings = [
+        "power_master_toggle",
+        "power_weapons_toggle",
+        "power_thrusters_toggle",
+        "power_shields_toggle",
+        "power_focus_weapons",
+        "power_focus_thrusters",
+        "power_focus_shields",
+        "power_reset_focus",
+        "equalize_shields",
+    ]
+    .iter()
+    .map(|id| kb.resolve_binding(id))
+    .collect::<Vec<_>>();
+    Json(json!({
+        "ok": true,
+        "power_state": sim.ship.power_state,
+        "shields": sim.ship.shields,
+        "keybind_bridge_enabled": kb_enabled,
+        "xml_found": kb.xml_found,
+        "bindings": bindings,
+    }))
+}
+
+async fn api_power_control(
+    State(st): State<Arc<AppState>>,
+    Json(cmd): Json<PowerControlCommand>,
+) -> Json<Value> {
+    let kb_enabled = st.config.lock().unwrap_or_else(|e| e.into_inner()).keybind_bridge_enabled;
+    let mut result = {
+        let mut sim = st.simulator.lock().unwrap_or_else(|e| e.into_inner());
+        let kb = st.keybinds.lock().unwrap_or_else(|e| e.into_inner());
+        sim.apply_power_command(&cmd, kb_enabled, &kb)
+    };
+    let summary = result["summary"].as_str().unwrap_or("Power matrix updated.").to_string();
+    let rcpt = st.store.record_receipt(
+        "manage_ship_power",
+        &result["power_state"],
+        "CONFIRMED",
+        &summary,
+        "power_mfd_ui",
+    );
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("receipt".into(), rcpt);
+    }
+    Json(result)
+}
+
 #[derive(Deserialize)]
 struct ConfirmReq {
     token: String,
@@ -3783,6 +3836,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/actions", get(api_list_actions))
         .route("/api/actions/execute", post(api_exec_action))
         .route("/api/actions/confirm", post(api_confirm_action))
+        .route("/api/power/status", get(api_power_status))
+        .route("/api/power/control", post(api_power_control))
         .route("/api/timers", get(api_get_timers).post(api_post_timers))
         .route("/api/timers/asop", post(api_post_asop))
         .route("/api/tactical/route", get(api_tactical_route))
@@ -8571,5 +8626,118 @@ mod tests {
         st_a.lobby.leave();
         st_b.lobby.leave();
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_custom_ai_rename_wake_word_and_full_ship_power_control() {
+        use crate::llm::router::process_chat_turn;
+        use crate::telemetry::grpc_stream::{decode_telemetry_stream_response, CigAnnunciators};
+        use crate::telemetry::simulator::PowerControlCommand;
+
+        let st = test_app_state(8786);
+        {
+            let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+            c.llm_provider = "demo".to_string();
+            c.persona.ai_name = "Aether".to_string();
+        }
+        let ctx = st.tool_ctx();
+
+        // 1. Question about name does NOT accidentally rename AI
+        let c_q = compile_for_turn(&st, "What is your name?");
+        let _ = process_chat_turn("What is your name?", &c_q, &[], &ctx, None).await;
+        assert_eq!(st.config.lock().unwrap().persona.ai_name, "Aether");
+
+        // 2. Spoken rename updates persistent ai_name to "Ted" and emits config_updated + receipt
+        let c_ren = compile_for_turn(&st, "Hey, your name is Ted");
+        let r_ren = process_chat_turn("Hey, your name is Ted", &c_ren, &[], &ctx, None).await;
+        assert_eq!(r_ren["provider_used"], "persona_identity_control");
+        assert_eq!(st.config.lock().unwrap().persona.ai_name, "Ted");
+        assert!(r_ren["ui_commands"].as_array().unwrap().iter().any(|u| u["type"] == "config_updated"));
+        assert_eq!(r_ren["receipts"][0]["action_id"], "persona:rename_ai");
+
+        // 3. Compound rename + full power command executes BOTH in one turn
+        let c_comp = compile_for_turn(&st, "Call yourself Jarvis, and put max power to shields");
+        let r_comp = process_chat_turn("Call yourself Jarvis, and put max power to shields", &c_comp, &[], &ctx, None).await;
+        assert_eq!(st.config.lock().unwrap().persona.ai_name, "Jarvis");
+        assert!(r_comp["ui_commands"].as_array().unwrap().iter().any(|u| u["type"] == "config_updated"));
+        {
+            let sim = st.simulator.lock().unwrap();
+            assert_eq!(sim.ship.power_state.preset, "SHIELDS");
+            assert_eq!(sim.ship.power_state.shields_pips, 8);
+        }
+
+        // 4. Custom percentage redistribution via voice
+        let c_pct = compile_for_turn(&st, "put 60% power to weapons, 25% shields, 15% engines");
+        let _ = process_chat_turn("put 60% power to weapons, 25% shields, 15% engines", &c_pct, &[], &ctx, None).await;
+        {
+            let sim = st.simulator.lock().unwrap();
+            assert_eq!(sim.ship.power_state.weapons_pips, 7);
+            assert!(sim.ship.power_state.weapons_pct >= 55);
+            assert!(sim.ship.power_state.shields_pct >= 20);
+        }
+
+        // 5. Stealth, Cold & Dark (kill power), Restore, and Shield Bias
+        let c_st = compile_for_turn(&st, "go stealth power");
+        let _ = process_chat_turn("go stealth power", &c_st, &[], &ctx, None).await;
+        {
+            let sim = st.simulator.lock().unwrap();
+            assert_eq!(sim.ship.power_state.preset, "STEALTH");
+            assert!(!sim.ship.power_state.weapons_on);
+            assert!(!sim.ship.power_state.shields_on);
+            assert!(sim.ship.power_state.thrusters_on);
+            assert_eq!(sim.ship.power_state.throttle_pct, 35);
+        }
+
+        let c_kill = compile_for_turn(&st, "kill all ship power");
+        let _ = process_chat_turn("kill all ship power", &c_kill, &[], &ctx, None).await;
+        {
+            let sim = st.simulator.lock().unwrap();
+            assert!(!sim.ship.power_state.master_on);
+            assert_eq!(sim.ship.power_state.preset, "OFFLINE");
+            assert_eq!(sim.ship.power_state.weapons_pct, 0);
+        }
+
+        let c_rest = compile_for_turn(&st, "restore all power");
+        let _ = process_chat_turn("restore all power", &c_rest, &[], &ctx, None).await;
+        {
+            let sim = st.simulator.lock().unwrap();
+            assert!(sim.ship.power_state.master_on);
+            assert!(sim.ship.power_state.weapons_on);
+            assert!(sim.ship.power_state.thrusters_on);
+            assert!(sim.ship.power_state.shields_on);
+        }
+
+        let c_bias = compile_for_turn(&st, "boost front shields");
+        let _ = process_chat_turn("boost front shields", &c_bias, &[], &ctx, None).await;
+        assert_eq!(st.simulator.lock().unwrap().ship.power_state.shield_bias, "FRONT");
+
+        // 6. SC 4.x ActionMapsProfile power bindings & explicit kb1_ HOSAS unbind protection
+        let xml = r#"<ActionMaps><ActionProfiles profileName="default">
+          <actionmap name="spaceship_power">
+            <action name="v_engineering_assignment_weapons_max"><rebind input="kb1_f9"/></action>
+            <action name="v_power_throttle_up"><rebind input="kb1_ "/><rebind input="js2_button10"/></action>
+          </actionmap></ActionProfiles></ActionMaps>"#;
+        let mut prof = ActionMapsProfile::default();
+        prof.load_xml_str(xml);
+        assert_eq!(prof.resolve_binding("power_focus_weapons")["combo"], "f9");
+        assert_eq!(prof.resolve_binding("power_master_toggle")["combo"], "u");
+        assert_eq!(prof.resolve_binding("power_weapons_toggle")["combo"], "p");
+        assert_eq!(prof.resolve_binding("power_throttle_up")["dispatchable"], false);
+
+        // 7. CIG gRPC annunciators propagate onto ShipPowerState with honest authority tag
+        let _ = decode_telemetry_stream_response(&[]);
+        let mut s = st.simulator.lock().unwrap().ship.clone();
+        let delta = crate::telemetry::grpc_stream::CigLiveTelemetryDelta {
+            annunciators: Some(CigAnnunciators { pwr: 1, wpn: 2, thr: 2, shld: 3, cool: 1, qdrv: 0, radr: 1, prox: 0, hit: 0, misl: 0 }),
+            ..Default::default()
+        };
+        let _ = apply_cig_delta_to_ship(&mut s, &delta);
+        assert_eq!(s.power_state.telemetry_authority, "cig_grpc_annunciators+commanded");
+        assert_eq!(s.power_state.annunciators.shld, 3);
+        let _ = st.simulator.lock().unwrap().apply_power_command(
+            &PowerControlCommand { delta_shields_pips: Some(2), ..Default::default() },
+            false,
+            &prof,
+        );
     }
 }

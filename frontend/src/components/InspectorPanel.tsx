@@ -38,6 +38,7 @@ interface InspectorPanelProps {
   onTestVoice: () => void;
   onPlotRouteOnHolo: (route: HoloRouteDescriptor) => void;
   onOpenApiUpdates?: () => void;
+  onOpenPower?: () => void;
   refreshTick: number;
 }
 
@@ -63,6 +64,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onTestVoice,
   onPlotRouteOnHolo,
   onOpenApiUpdates,
+  onOpenPower,
   refreshTick,
 }) => {
   const [memories, setMemories] = useState<RetrievedMemoryHit[]>([]);
@@ -762,6 +764,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       <div className="modal-body" ref={bodyRef}>
         {tab === "systems" && (
           <>
+            <div className="card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <div className="card-title" style={{ marginBottom: 0 }}>
+                  Power Distribution ({ship.power_state?.preset || ship.power_allocation || "BALANCED"})
+                </div>
+                {onOpenPower && (
+                  <button className="btn active" style={{ fontSize: 10.5, padding: "3px 8px" }} onClick={onOpenPower}>
+                    <Zap size={11} /> Full Power MFD
+                  </button>
+                )}
+              </div>
+              {[
+                ["Weapons", ship.power_state?.master_on === false || ship.power_state?.weapons_on === false ? 0 : (ship.power_state?.weapons_pct ?? 33), ship.power_state?.weapons_pips ?? 4],
+                ["Thrusters", ship.power_state?.master_on === false || ship.power_state?.thrusters_on === false ? 0 : (ship.power_state?.thrusters_pct ?? 34), ship.power_state?.thrusters_pips ?? 4],
+                ["Shields", ship.power_state?.master_on === false || ship.power_state?.shields_on === false ? 0 : (ship.power_state?.shields_pct ?? 33), ship.power_state?.shields_pips ?? 4],
+              ].map(([label, pct, pips]) => (
+                <div key={String(label)} className="bar-wrap">
+                  <div className="bar-label">
+                    <span>{label}</span>
+                    <span>{Number(pct)}% ({Number(pips)}/8 pips)</span>
+                  </div>
+                  <div className="bar-track">
+                    <div className="bar-fill" style={{ width: `${Number(pct)}%` }} />
+                  </div>
+                </div>
+              ))}
+              <div style={{ fontSize: 10.5, color: "#7ea3c4", marginTop: 4 }}>
+                Reactor: {ship.power_state?.master_on === false ? "OFFLINE" : `${ship.power_state?.throttle_pct ?? 100}%`} · Shield Bias: {ship.power_state?.shield_bias || "BALANCED"}
+              </div>
+            </div>
+
             <div className="card">
               <div className="card-title">Shields &amp; Vitals (17 Hz)</div>
               {[
