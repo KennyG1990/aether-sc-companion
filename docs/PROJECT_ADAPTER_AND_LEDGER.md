@@ -60,6 +60,36 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: GitHub Main Promotion + Zero-Signup E2E Encrypted In-App Party, Friend Codes, Invites & Live 3D Map Sync
+Lane: FULL | Timestamp: 2026-12-06 03:29 America/Toronto | Status: SPECIFIED -> PARTIAL (GitHub `main` fast-forward `647c07c`, zero-warning Rust `72/72` & Python `30/30` tests, `18.47 MB` static-CRT EXE, TLS 1.3 reachability probe `broker.emqx.io:8084`, 2-process `:8786 <-> :8787` MQTT-WS sync + `Game.log` location sync, and `1280x800` Chromium verification VERIFIED; live 2-household Star Citizen WAN flight session named missing real-world witness -> PARTIAL)
+
+BASELINE: `dev` at `647c07c`, `main` at `003ec61`; 71/71 Rust & 30/30 Python tests passing. User requested: (1) confirm GitHub has the latest version (`main` updated to `647c07c`); (2) an in-app Friend Code + Party Invite + real-time location sync on the 3D Holo-Deck map with zero signups, zero external accounts, and $0 paid/self-hosted infrastructure.
+RECONCILE: Audited `config.rs`, `rag/store.rs`, `security.rs`, `network/lobby.rs`, `network/p2p_mesh.rs`, `main.rs`, `llm/router.rs`, `types.ts`, `HoloDeck3D.tsx`, and `App.tsx`. Reused existing `tokio-tungstenite`, `aes-gcm`, `hkdf`, `GameLogWatcher`, `LiveGrpcTelemetryState`, and `EncryptedLobbyClient` (avoiding new Cargo crates).
+- Capability-map delta: Added `friend_code` (`FRIEND-XXXX-XXXX-XXXX`), SQLite `party_friends`, pure-Rust MQTT v3.1.1-over-TLS WebSocket transport (`internet_free` default broker pool), E2E-encrypted `FriendInboxService` one-click invites, live `Game.log` + gRPC `build_local_squad_pkt` sync, `PartyModal`, moon-exact `resolveBodyAnchor` 3D map pins, and `my friend`/`wingman` voice route targeting.
+- Standing-Hazard Sweep:
+  - Network (`DEFAULT_FREE_MQTT_BROKERS`, `FriendInboxService`, `EncryptedLobbyClient`, `is_valid_relay_url`): Public anonymous MQTT brokers (`wss://broker.emqx.io:8084/mqtt`, `wss://broker.hivemq.com:8884/mqtt`, `wss://test.mosquitto.org:8081/mqtt`) enforce TLS (`wss://`) in production, `MAX_WIRE_BYTES = 4096`, `6s` connect / `5s` `CONNACK` timeouts, `20s` keepalive, `3s` reconnect backoff, and `is_valid_relay_url` SSRF rejection for private/link-local non-loopback `ws://` targets.
+  - Crypto & Privacy (`derive_lobby_keys`, `derive_friend_inbox_keys`, `AES-256-GCM` + `HKDF-SHA256`): Brokers only observe opaque SHA-256 topic hashes (`aether/sc/party/<32-hex>`, `aether/sc/inbox/<32-hex>`) and base64 `AES-256-GCM` ciphertext AAD-bound to the topic token, with `30s`/`60s` timestamp skew guards, `1024`-entry nonce replay cache, `MAX_PENDING_INVITES = 16`, `#[serde(deny_unknown_fields)]`, and `sanitize_squad_token` field caps.
+  - Persistence & Local API (`party_friends`, `/api/party/*`): Localhost `Host` DNS-rebinding & `Origin`/`Sec-Fetch-Site` CSRF middleware; zero secrets or raw WAN IPs broadcast over MQTT-WS.
+  - Spend / Deletion / Credentials: $0 anonymous MQTT-over-WSS (zero API keys/accounts required); delete limited strictly to user-saved `party_friends` entries (`WHERE friend_code = ?1`).
+
+PLAN: Fast-forward `origin/main` to `647c07c`; implement persistent `friend_code` + `party_friends` SQLite CRUD; build zero-signup E2E-encrypted MQTT-over-WSS `EncryptedLobbyClient` + `FriendInboxService` + `/api/party/*` + live `Game.log`/`gamelog` packet builder; build `PartyModal`, HUD invite pill, `.bottom-dock` toggle, moon-exact `HoloDeck3D` markers, and voice routing to party allies; verify with mock MQTT-WS Rust test, Python parity, static-CRT build, outbound TLS 1.3 probe, 2-process `:8786 <-> :8787` QA, and `1280x800` Chromium inspection.
+IMPLEMENT:
+- Promoted `main` & `origin/main` via `--ff-only` to `647c07c` and returned to `dev`.
+- Updated `backend-rs/src/config.rs`, `rag/store.rs`, `security.rs`, `network/lobby.rs`, `network/p2p_mesh.rs`, `llm/router.rs`, and `main.rs` (including `test_zero_signup_mqtt_ws_party_sync_friend_invites_and_gamelog_location`).
+- Created `frontend/src/components/PartyModal.tsx` and updated `frontend/src/{types.ts,components/HoloDeck3D.tsx,App.tsx}`.
+VALIDATE:
+- `npm run build` (`frontend/`): exit `0` (`PartyModal` `14.86 kB`, max chunk `three-engine` `324.92 kB`, all chunks `< 500 kB`).
+- `cargo test --offline` (`backend-rs/`, `NO_PROXY=127.0.0.1,localhost`): `72 passed; 0 failed; 0 warnings`.
+- `python -m pytest tests -q` (`backend/`): `30 passed in 13.48s`.
+- `.\build-exe.ps1`: exit `0`, `dist\AETHER.exe` (`18.47 MB`), `--headless-smoke` exit `0` (`port: 18890`, `root_status: 200`), `CRT_DLL_IMPORTS=0 []`.
+- Outbound WAN probe to `broker.emqx.io:8084`: `OUTBOUND_MQTT_WSS=TLS_OK_Tls13`.
+- Isolated 2-process (`:8786` `ALPHA-LEAD` @ `ArcCorp | Baijini Point` <-> `:8787` `NOVA-WING` `Drake Cutlass Black` @ `Crusader | Grim HEX (Yela Belt)`, shard `pub_us_042`) over local MQTT-WS QA broker (`:18884`): `:8787` encrypted invite queued (`A_PENDING=1`), `1280x800` Chromium inspection (`final_step_758.png`) confirmed `0` console errors, `0px` overlap across incoming invite pill, `PartyModal` (`FRIEND-...`, `AETHER-...`, `NOVA-WING`, `SAME SHARD`), and 3D HoloDeck focus (`CRUSADER`, `Yela Belt`, `SAME SHARD`, `PLOT ROUTE TO NOVA-WING`), plus clean teardown (`LISTEN_8786=0`, `LISTEN_8787=0`, `LISTEN_18884=0`, settings SHA256 & live `Game.log` preserved).
+REVIEW: All planned implementation, crypto/SSRF/replay guards, build gates, and UI checks verified; live 2-household WAN playtest across remote PCs marked as remaining `PARTIAL -> VERIFIED` witness.
+CLOSE: Committed cleanly to `dev` and pushed to `origin/dev`; `origin/main` updated earlier to `647c07c` (ready for user fast-forward approval to include the new Party & Friend Sync commit). Suggested commit title: `feat(party): add zero-signup E2E encrypted friend codes, invites & live map sync`
+AAR: Triggers: initial Rust compile fixes (`uuid::Uuid`, `generate_invite_code`, immutable `Arc` in test), TS props (`relay_source`, `focus_ally`), and QA config key typo (`sc_install_path` -> `star_citizen_exe_path`) corrected immediately. Sustain: E2E-encrypting MQTT-WS payloads with HKDF topic hashing achieves $0 zero-account WAN sync without exposing plaintext telemetry to public brokers, and 2-process + Chromium testing caught exact live-path config keys early. Improve tools: none needed (scratch `mock_mqtt_ws.py` verified local WebSocket `mqtt` subprotocol end-to-end). Highest-risk evidenced weakness: shared public MQTT brokers rely on external free availability -> mitigated by automatic 3-broker failover (`emqx`/`hivemq`/`mosquitto`) + optional custom WSS relay + UDP P2P fallback.
+```
+
+```text
 Task: Mining & Salvage Operations Planner + Real Conciseness / Verbosity Enforcement
 Lane: FULL | Timestamp: 2026-12-04 00:59 America/Toronto | Status: SPECIFIED -> VERIFIED
 

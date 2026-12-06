@@ -12,6 +12,15 @@ use std::path::{Path, PathBuf};
 use crate::security::{dpapi_decrypt_secret, dpapi_encrypt_secret_strict};
 
 pub const DEFAULT_PLAYER2_MOD_ID: &str = "01a21115-8912-7b68-a847-f7b8e80a6afc";
+
+pub fn generate_friend_code() -> String {
+    const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    let mut rng = rand::thread_rng();
+    let chars: String = (0..12)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect();
+    format!("FRIEND-{}-{}-{}", &chars[0..4], &chars[4..8], &chars[8..12])
+}
 pub const VALID_ORB_STYLES: &[&str] = &[
     "dissolved_atoms",
     "classic_aether",
@@ -396,7 +405,17 @@ pub struct AetherConfig {
     pub local_whisper_cli_path: String,
     #[serde(default)]
     pub local_whisper_model_path: String,
+    #[serde(default = "generate_friend_code")]
+    pub friend_code: String,
+    #[serde(default = "def_party_relay_mode")]
+    pub party_relay_mode: String,
+    #[serde(default)]
+    pub custom_relay_url: String,
     pub persona: PersonaProfile,
+}
+
+fn def_party_relay_mode() -> String {
+    "internet_free".to_string()
 }
 
 impl Default for AetherConfig {
@@ -454,6 +473,9 @@ impl Default for AetherConfig {
             local_whisper_url: env::var("AETHER_LOCAL_WHISPER_URL").unwrap_or_default(),
             local_whisper_cli_path: env::var("AETHER_LOCAL_WHISPER_CLI").unwrap_or_default(),
             local_whisper_model_path: env::var("AETHER_LOCAL_WHISPER_MODEL").unwrap_or_default(),
+            friend_code: generate_friend_code(),
+            party_relay_mode: "internet_free".to_string(),
+            custom_relay_url: String::new(),
             persona: PersonaProfile::default(),
         }
     }
@@ -586,6 +608,17 @@ impl AetherConfig {
                 }
                 cfg = loaded;
             }
+        }
+        let mut needs_save = false;
+        if cfg.friend_code.trim().is_empty() {
+            cfg.friend_code = generate_friend_code();
+            needs_save = true;
+        }
+        if cfg.party_relay_mode.trim().is_empty() {
+            cfg.party_relay_mode = "internet_free".to_string();
+        }
+        if needs_save && path.exists() {
+            cfg.save_to_disk();
         }
         cfg
     }

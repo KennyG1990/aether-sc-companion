@@ -456,6 +456,9 @@ export interface AetherConfigData {
   vision_enabled?: boolean;
   vision_monitor_index?: number;
   p2p_auto_stun?: boolean;
+  friend_code?: string;
+  party_relay_mode?: string;
+  custom_relay_url?: string;
   auto_update_check_enabled?: boolean;
   api_watch_enabled?: boolean;
   api_watch_interval_minutes?: number;
@@ -804,4 +807,84 @@ export interface ShipSpecData {
   hangar_status?: HangarShipEntry | null;
   hardpoint_envelope?: string;
   all_ships_catalog?: VehicleCatalogEntry[];
+}
+
+export interface PartyFriend {
+  friend_code: string;
+  nickname: string;
+  last_callsign?: string;
+  last_ship?: string;
+  last_zone?: string;
+  last_seen_at?: number;
+  added_at?: number;
+}
+
+export interface PendingPartyInvite {
+  invite_id: string;
+  sender_callsign: string;
+  sender_pilot_name: string;
+  sender_friend_code: string;
+  party_invite_code: string;
+  relay_url: string;
+  timestamp: number;
+}
+
+export interface PartyLobbyStatus {
+  active: boolean;
+  connected?: boolean;
+  role?: string;
+  invite_code?: string;
+  invite_code_masked?: string;
+  room_token_short?: string;
+  relay_url?: string;
+  active_broker?: string;
+  peer_id?: string;
+  peer_count?: number;
+  peers?: Array<{
+    peer_id: string;
+    callsign: string;
+    pilot_name?: string;
+    ship_name: string;
+    planet?: string;
+    zone: string;
+    shard_id?: string;
+    status: string;
+    shields_pct?: number;
+    hull_pct?: number;
+    fuel_pct?: number;
+    ammo_pct?: number;
+    health_pct?: number;
+    last_seen?: number;
+  }>;
+  packets_sent?: number;
+  packets_received?: number;
+  packets_rejected?: number;
+  last_error?: string | null;
+}
+
+export interface PartyStatusData {
+  ok: boolean;
+  my_friend_code: string;
+  pilot_callsign: string;
+  party_relay_mode: string;
+  custom_relay_url?: string;
+  inbox_connected: boolean;
+  inbox?: {
+    active?: boolean;
+    connected?: boolean;
+    active_broker?: string;
+    last_error?: string | null;
+    pending_count?: number;
+  };
+  lobby: PartyLobbyStatus;
+  p2p: P2pMeshStatus;
+  friends: PartyFriend[];
+  pending_invites: PendingPartyInvite[];
+  local_location?: {
+    planet?: string;
+    zone?: string;
+    ship_name?: string;
+    shard_id?: string;
+    in_quantum?: boolean;
+  };
 }

@@ -5181,6 +5181,37 @@ pub(crate) fn detect_quantum_route_fallback_tool(utterance: &str, ctx: &ToolCont
         }
     }
     if dest.is_empty() {
+        let mut live_allies = ctx.lobby.live_peer_allies();
+        if live_allies.is_empty() {
+            live_allies = ctx.sim.lock().unwrap_or_else(|e| e.into_inner()).allies.clone();
+        }
+        if !live_allies.is_empty() {
+            let matched = live_allies
+                .iter()
+                .find(|a| !a.callsign.trim().is_empty() && low.contains(&a.callsign.to_lowercase()))
+                .or_else(|| {
+                    if ["my friend", "friend", "wingman", "buddy", "squadmate", "party member"]
+                        .iter()
+                        .any(|w| low.contains(w))
+                    {
+                        live_allies.first()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(ally) = matched {
+                let z_dest = extract_terminal_or_location_with_ctx(&ally.zone, None);
+                dest = if !z_dest.is_empty() {
+                    z_dest
+                } else if !ally.planet.trim().is_empty() {
+                    ally.planet.clone()
+                } else {
+                    String::new()
+                };
+            }
+        }
+    }
+    if dest.is_empty() {
         return None;
     }
     Some((

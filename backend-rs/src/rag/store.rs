@@ -577,6 +577,15 @@ impl MemoryStore {
                 acknowledged INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_api_change_ack ON api_change_events(acknowledged, detected_at DESC);
+            CREATE TABLE IF NOT EXISTS party_friends (
+                friend_code TEXT PRIMARY KEY,
+                nickname TEXT NOT NULL,
+                last_callsign TEXT NOT NULL DEFAULT '',
+                last_ship TEXT NOT NULL DEFAULT '',
+                last_zone TEXT NOT NULL DEFAULT '',
+                last_seen_at REAL NOT NULL DEFAULT 0,
+                added_at REAL NOT NULL
+            );
             ",
         )?;
         init_codex_schema_and_seed(&conn)?;
@@ -3425,6 +3434,110 @@ impl MemoryStore {
                 .execute("UPDATE api_change_events SET acknowledged = 1 WHERE acknowledged = 0", [])
                 .unwrap_or(0),
         }
+    }
+
+    pub fn upsert_party_friend(&self, friend_code: &str, nickname: &str) -> Result<Value, String> {
+        let norm_code: String = friend_code
+            .trim()
+            .to_uppercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let distinct: std::collections::HashSet<char> = norm_code
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if norm_code.len() < 12 || distinct.len() < 4 {
+            return Err("Friend code must be at least 12 characters with sufficient entropy.".into());
+        }
+        let clean_nick: String = nickname
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && *c != '<' && *c != '>')
+            .take(32)
+            .collect();
+        let nick_final = if clean_nick.is_empty() {
+            "Wingman".to_string()
+        } else {
+            clean_nick
+        };
+        let ts = now_epoch();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "INSERT INTO party_friends (friend_code, nickname, last_callsign, last_ship, last_zone, last_seen_at, added_at)
+             VALUES (?1, ?2, '', '', '', 0, ?3)
+             ON CONFLICT(friend_code) DO UPDATE SET nickname = excluded.nickname",
+            params![norm_code, nick_final, ts],
+        );
+        Ok(json!({
+            "friend_code": norm_code,
+            "nickname": nick_final,
+            "added_at": ts,
+        }))
+    }
+
+    pub fn update_party_friend_presence(
+        &self,
+        friend_code_or_callsign: &str,
+        callsign: &str,
+        ship: &str,
+        zone: &str,
+    ) {
+        let key = friend_code_or_callsign.trim();
+        let cs = callsign.trim();
+        if key.is_empty() && cs.is_empty() {
+            return;
+        }
+        let ts = now_epoch();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "UPDATE party_friends
+             SET last_callsign = CASE WHEN ?2 != '' THEN ?2 ELSE last_callsign END,
+                 last_ship = CASE WHEN ?3 != '' THEN ?3 ELSE last_ship END,
+                 last_zone = CASE WHEN ?4 != '' THEN ?4 ELSE last_zone END,
+                 last_seen_at = ?5
+             WHERE friend_code = ?1 OR (last_callsign != '' AND UPPER(last_callsign) = UPPER(?2))",
+            params![key.to_uppercase(), cs, ship.trim(), zone.trim(), ts],
+        );
+    }
+
+    pub fn list_party_friends(&self) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT friend_code, nickname, last_callsign, last_ship, last_zone, last_seen_at, added_at
+             FROM party_friends ORDER BY last_seen_at DESC, added_at DESC LIMIT 64",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            Ok(json!({
+                "friend_code": r.get::<_, String>(0)?,
+                "nickname": r.get::<_, String>(1)?,
+                "last_callsign": r.get::<_, String>(2)?,
+                "last_ship": r.get::<_, String>(3)?,
+                "last_zone": r.get::<_, String>(4)?,
+                "last_seen_at": r.get::<_, f64>(5)?,
+                "added_at": r.get::<_, f64>(6)?,
+            }))
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn remove_party_friend(&self, friend_code: &str) -> bool {
+        let norm: String = friend_code
+            .trim()
+            .to_uppercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        if norm.is_empty() {
+            return false;
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM party_friends WHERE friend_code = ?1", params![norm])
+            .unwrap_or(0)
+            > 0
     }
 }
 

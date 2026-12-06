@@ -127,6 +127,10 @@ pub fn is_valid_relay_url(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "internet_free" | "auto") {
+        return true;
+    }
+    let trimmed = trimmed.strip_prefix("mqtt+").unwrap_or(trimmed);
     let normalized = if let Some(rest) = trimmed.strip_prefix("http://") {
         format!("ws://{rest}")
     } else if let Some(rest) = trimmed.strip_prefix("https://") {

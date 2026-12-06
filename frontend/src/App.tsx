@@ -20,6 +20,7 @@ import {
   Layers,
   Wrench,
   Activity,
+  Users,
   X,
 } from "lucide-react";
 import { JarvisCore3D } from "./components/JarvisCore3D";
@@ -42,6 +43,9 @@ const SettingsModal = lazy(() =>
 const ApiUpdatesModal = lazy(() =>
   import("./components/ApiUpdatesModal").then((m) => ({ default: m.ApiUpdatesModal }))
 );
+const PartyModal = lazy(() =>
+  import("./components/PartyModal").then((m) => ({ default: m.PartyModal }))
+);
 import { InputSource, parseWakeWord } from "./utils/wakeWord";
 import { AetherMicController } from "./utils/voiceCapture";
 import {
@@ -55,7 +59,9 @@ import {
   HeartbeatState,
   HoloRouteDescriptor,
   OrbStyle,
+  PartyStatusData,
   PendingConfirmation,
+  PendingPartyInvite,
   PersonaProfile,
   ShipTelemetry,
   ShipyardCommand,
@@ -144,6 +150,9 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<"systems" | "tactical" | "rag" | "receipts" | "persona" | "config" | "api">("config");
   const [apiUpdatesOpen, setApiUpdatesOpen] = useState(false);
   const [apiWatchStatus, setApiWatchStatus] = useState<CigApiWatchStatus | null>(null);
+  const [partyOpen, setPartyOpen] = useState(false);
+  const [partyStatus, setPartyStatus] = useState<PartyStatusData | null>(null);
+  const [pendingPartyInvites, setPendingPartyInvites] = useState<PendingPartyInvite[]>([]);
   const [holoCommand, setHoloCommand] = useState<HologramCommand | null>(null);
   const [shipyardCommand, setShipyardCommand] = useState<ShipyardCommand | null>(null);
 
@@ -559,6 +568,49 @@ export default function App() {
     }
   };
 
+  const fetchPartyStatus = async () => {
+    try {
+      const res = await fetch("/api/party/status?reveal=true");
+      if (res.ok) {
+        const data: PartyStatusData = await res.json();
+        setPartyStatus(data);
+        setPendingPartyInvites(data.pending_invites || []);
+      }
+    } catch {
+      // Backend starting or offline
+    }
+  };
+
+  const respondPartyInvite = async (inviteId: string, accept: boolean) => {
+    try {
+      const res = await fetch("/api/party/invites/respond", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invite_id: inviteId, accept }),
+      });
+      const data = await res.json();
+      setPendingPartyInvites((prev) => prev.filter((i) => i.invite_id !== inviteId));
+      await fetchPartyStatus();
+      if (accept && res.ok && data?.ok) {
+        const line = `Joined ${data.sender_callsign || "friend"}'s party via ${data.broker || "encrypted sync"}.`;
+        setSubtitle(line);
+        setSubtitleMeta("PARTY // CONNECTED");
+        speak(line);
+        setStageMode("hologram");
+      } else if (!accept) {
+        setSubtitle("Party invite declined.");
+        setSubtitleMeta("PARTY // DECLINED");
+      } else if (data?.error) {
+        setSubtitle(data.error);
+        setSubtitleMeta("PARTY // ERROR");
+      }
+      setRefreshTick((t) => t + 1);
+    } catch {
+      setSubtitle("Failed to respond to party invite.");
+      setSubtitleMeta("PARTY // ERROR");
+    }
+  };
+
   const fetchConfigAndVoices = async () => {
     try {
       const cfgRes = await fetch("/api/config");
@@ -582,6 +634,7 @@ export default function App() {
           }
         }
         await refreshVoices(data.tts_provider);
+        void fetchPartyStatus();
       }
     } catch {
       // Backend starting
@@ -745,6 +798,18 @@ export default function App() {
             }
             return;
           }
+          if (data.type === "party_invite_received" && data.invite) {
+            const inv: PendingPartyInvite = data.invite;
+            setPendingPartyInvites((prev) =>
+              prev.some((p) => p.invite_id === inv.invite_id) ? prev : [...prev, inv]
+            );
+            const msg = `Incoming party invite from ${inv.sender_callsign} (${inv.sender_pilot_name}).`;
+            setSubtitle(msg);
+            setSubtitleMeta("PARTY INVITE // INCOMING");
+            speak(msg);
+            setRefreshTick((t) => t + 1);
+            return;
+          }
           if (data.type === "telemetry_frame") {
             setShip(data.ship);
             setFleet(data.fleet || []);
@@ -802,11 +867,20 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!selectedAlly && fleet.length > 0) {
+    void fetchPartyStatus();
+  }, [refreshTick, partyOpen]);
+
+  useEffect(() => {
+    if (fleet.length === 0) {
+      if (selectedAlly !== null) setSelectedAlly(null);
+      return;
+    }
+    if (!selectedAlly) {
       setSelectedAlly(fleet[0]);
-    } else if (selectedAlly) {
+    } else {
       const updated = fleet.find((a) => a.callsign === selectedAlly.callsign);
       if (updated) setSelectedAlly(updated);
+      else setSelectedAlly(fleet[0]);
     }
   }, [fleet]);
 
@@ -1409,6 +1483,41 @@ export default function App() {
         );
       })}
 
+      {/* Floating Zero-Signup In-App Party Invite Pill */}
+      {pendingPartyInvites.map((inv, idx) => (
+        <div
+          key={inv.invite_id}
+          className="safety-pill"
+          style={{
+            top: `${24 + (pendingConfirmations.length + idx) * 60}px`,
+            background: "rgba(4, 24, 30, 0.94)",
+            borderColor: "rgba(45, 212, 191, 0.6)",
+            boxShadow: "0 0 32px rgba(45, 212, 191, 0.25)",
+            color: "#e6f7f6",
+          }}
+        >
+          <Users size={15} color="#5eead4" />
+          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+            <span>
+              Party Invite from <strong>{inv.sender_callsign}</strong>
+            </span>
+            <span style={{ fontSize: 10, color: "#5eead4", letterSpacing: "0.05em" }}>
+              {inv.sender_pilot_name || "Friend"} · {inv.sender_friend_code}
+            </span>
+          </div>
+          <button
+            className="btn active"
+            style={{ borderColor: "rgba(94, 234, 212, 0.65)", color: "#99f6e4" }}
+            onClick={() => void respondPartyInvite(inv.invite_id, true)}
+          >
+            Accept & Join
+          </button>
+          <button className="btn" onClick={() => void respondPartyInvite(inv.invite_id, false)}>
+            Decline
+          </button>
+        </div>
+      ))}
+
       {/* === STAGE 1: PURE FLOATING ACOUSTIC ORB + OBSIDIAN FLOOR REFLECTION === */}
       {stageMode === "core" && (
         <>
@@ -1491,6 +1600,12 @@ export default function App() {
                 holoCommand={holoCommand}
                 lastDeath={lastDeath}
                 localShard={localShard}
+                onOpenParty={() => setPartyOpen(true)}
+                onRequestRouteToAlly={(ally) => {
+                  setPartyOpen(false);
+                  const dest = ally.zone && ally.zone !== "Stanton" ? ally.zone : ally.planet;
+                  void sendMessageRef.current(`set a route to ${dest}`, "typed");
+                }}
               />
             </Suspense>
           </ErrorBoundary>
@@ -1669,6 +1784,35 @@ export default function App() {
         >
           <Layers size={14} />
         </button>
+        <button
+          className={`btn dock-icon ${
+            partyOpen || partyStatus?.lobby?.active || partyStatus?.p2p?.active ? "active" : ""
+          }`}
+          onClick={() => setPartyOpen(true)}
+          title={
+            pendingPartyInvites.length > 0
+              ? `In-App Party (${pendingPartyInvites.length} pending invite)`
+              : "In-App Party & Friend Sync"
+          }
+          aria-label="Open In-App Party"
+          style={{ position: "relative" }}
+        >
+          <Users size={14} />
+          {pendingPartyInvites.length > 0 && (
+            <span
+              style={{
+                position: "absolute",
+                top: 3,
+                right: 3,
+                width: 6,
+                height: 6,
+                borderRadius: "50%",
+                background: "#2dd4bf",
+                boxShadow: "0 0 8px #2dd4bf",
+              }}
+            />
+          )}
+        </button>
 
         <div className="dock-divider" />
 
@@ -1784,6 +1928,41 @@ export default function App() {
               onClose={() => setApiUpdatesOpen(false)}
               onStatusChange={setApiWatchStatus}
               onSaveConfig={saveConfig}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+
+      {/* Zero-Signup In-App Party & Friend Location Sync Modal */}
+      {partyOpen && (
+        <ErrorBoundary
+          title="Party & Wing Sync"
+          resetKey={partyOpen ? "open" : "closed"}
+          onReset={() => setPartyOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <PartyModal
+              visible={partyOpen}
+              status={partyStatus}
+              config={config}
+              localShard={localShard}
+              fleet={fleet}
+              onClose={() => setPartyOpen(false)}
+              onRefresh={fetchPartyStatus}
+              onSaveConfig={saveConfig}
+              onLocateAlly={(ally) => {
+                setPartyOpen(false);
+                setStageMode("hologram");
+                setSelectedAlly(ally);
+                holoCmdSeqRef.current += 1;
+                setHoloCommand({ id: holoCmdSeqRef.current, action: "focus_ally", target: ally.callsign });
+              }}
+              onPlotRouteToAlly={(ally) => {
+                setPartyOpen(false);
+                const dest = ally.zone && ally.zone !== "Stanton" ? ally.zone : ally.planet;
+                void sendMessageRef.current(`set a route to ${dest}`, "typed");
+              }}
+              onRespondInvite={respondPartyInvite}
             />
           </Suspense>
         </ErrorBoundary>
