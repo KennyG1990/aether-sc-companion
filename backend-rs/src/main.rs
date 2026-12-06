@@ -649,6 +649,18 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
                     cfg.jev_model = m.to_string();
                 }
             }
+            if let Some(b) = obj.get("barge_in_enabled").and_then(Value::as_bool) {
+                cfg.barge_in_enabled = b;
+            }
+            if let Some(n) = obj.get("barge_in_hold_ms").and_then(Value::as_u64) {
+                cfg.barge_in_hold_ms = (n as u32).clamp(400, 5000);
+            }
+            if let Some(n) = obj.get("barge_in_sensitivity_pct").and_then(Value::as_u64) {
+                cfg.barge_in_sensitivity_pct = (n as u8).clamp(10, 95);
+            }
+            if let Some(n) = obj.get("wake_followup_sec").and_then(Value::as_u64) {
+                cfg.wake_followup_sec = (n as u32).clamp(0, 30);
+            }
             st.hosas.set_ptt_binding(cfg.hosas_ptt_device.clone(), cfg.hosas_ptt_button);
             cfg.save_to_disk();
         }
@@ -8982,5 +8994,70 @@ mod tests {
         let rep_p = res_p["reply"].as_str().unwrap_or("");
         let my_fc = st.config.lock().unwrap().friend_code.clone();
         assert!(rep_p.contains(&my_fc), "reply={rep_p} expected={my_fc}");
+    }
+
+    #[tokio::test]
+    async fn test_v101_voice_barge_in_and_followup_config_clamping_and_settings_tool() {
+        let st = test_app_state(8786);
+        {
+            let cfg = st.config.lock().unwrap();
+            assert!(cfg.barge_in_enabled);
+            assert_eq!(cfg.barge_in_hold_ms, 1200);
+            assert_eq!(cfg.barge_in_sensitivity_pct, 55);
+            assert_eq!(cfg.wake_followup_sec, 6);
+        }
+
+        // Clamping via HTTP handler api_update_config
+        let _ = api_update_config(
+            State(Arc::clone(&st)),
+            Json(json!({
+                "barge_in_enabled": false,
+                "barge_in_hold_ms": 99999,
+                "barge_in_sensitivity_pct": 1,
+                "wake_followup_sec": 120,
+            })),
+        )
+        .await;
+        {
+            let cfg = st.config.lock().unwrap();
+            assert!(!cfg.barge_in_enabled);
+            assert_eq!(cfg.barge_in_hold_ms, 5000);
+            assert_eq!(cfg.barge_in_sensitivity_pct, 10);
+            assert_eq!(cfg.wake_followup_sec, 30);
+        }
+
+        let _ = api_update_config(
+            State(Arc::clone(&st)),
+            Json(json!({
+                "barge_in_enabled": true,
+                "barge_in_hold_ms": 50,
+                "barge_in_sensitivity_pct": 999,
+                "wake_followup_sec": 0,
+            })),
+        )
+        .await;
+        {
+            let cfg = st.config.lock().unwrap();
+            assert!(cfg.barge_in_enabled);
+            assert_eq!(cfg.barge_in_hold_ms, 400);
+            assert_eq!(cfg.barge_in_sensitivity_pct, 95);
+            assert_eq!(cfg.wake_followup_sec, 0);
+        }
+
+        // Voice control_settings updates
+        let upd_map = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+            "barge_in_hold_ms": 2400,
+            "barge_in_sensitivity_pct": 70,
+            "wake_followup_sec": 4,
+            "barge_in_enabled": true,
+        }))
+        .unwrap();
+        let (applied, blocked, _) = apply_control_settings_updates(&upd_map, &st.config, &st.store, &st.executor);
+        assert!(blocked.is_empty());
+        assert_eq!(applied.len(), 4);
+        let cfg = st.config.lock().unwrap();
+        assert_eq!(cfg.barge_in_hold_ms, 2400);
+        assert_eq!(cfg.barge_in_sensitivity_pct, 70);
+        assert_eq!(cfg.wake_followup_sec, 4);
     }
 }

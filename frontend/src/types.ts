@@ -484,6 +484,10 @@ export interface AetherConfigData {
   proactive_alerts_enabled: boolean;
   tts_enabled: boolean;
   wake_word_enabled: boolean;
+  barge_in_enabled?: boolean;
+  barge_in_hold_ms?: number;
+  barge_in_sensitivity_pct?: number;
+  wake_followup_sec?: number;
   pilot_callsign: string;
   ship_name: string;
   orb_style?: OrbStyle;

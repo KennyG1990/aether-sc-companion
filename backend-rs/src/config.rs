@@ -415,6 +415,14 @@ pub struct AetherConfig {
     pub jev_enabled: bool,
     #[serde(default = "def_jev_model")]
     pub jev_model: String,
+    #[serde(default = "def_barge_in_enabled")]
+    pub barge_in_enabled: bool,
+    #[serde(default = "def_barge_in_hold_ms")]
+    pub barge_in_hold_ms: u32,
+    #[serde(default = "def_barge_in_sensitivity_pct")]
+    pub barge_in_sensitivity_pct: u8,
+    #[serde(default = "def_wake_followup_sec")]
+    pub wake_followup_sec: u32,
     pub persona: PersonaProfile,
 }
 
@@ -428,6 +436,22 @@ fn def_jev_enabled() -> bool {
 
 fn def_jev_model() -> String {
     "typesafe/jev-1.14".to_string()
+}
+
+fn def_barge_in_enabled() -> bool {
+    true
+}
+
+fn def_barge_in_hold_ms() -> u32 {
+    1200
+}
+
+fn def_barge_in_sensitivity_pct() -> u8 {
+    55
+}
+
+fn def_wake_followup_sec() -> u32 {
+    6
 }
 
 impl Default for AetherConfig {
@@ -490,6 +514,10 @@ impl Default for AetherConfig {
             custom_relay_url: String::new(),
             jev_enabled: true,
             jev_model: "typesafe/jev-1.14".to_string(),
+            barge_in_enabled: true,
+            barge_in_hold_ms: 1200,
+            barge_in_sensitivity_pct: 55,
+            wake_followup_sec: 6,
             persona: PersonaProfile::default(),
         }
     }

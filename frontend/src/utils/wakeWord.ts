@@ -11,6 +11,11 @@
 
 export type InputSource = "typed" | "ptt" | "wake_vad";
 
+export interface TranscriptMeta {
+  bargedIn?: boolean;
+  shortBargeCheck?: boolean;
+}
+
 export interface WakeWordParseResult {
   matched: boolean;
   kind: "ignored" | "wake_only" | "command";
@@ -186,6 +191,124 @@ export function isWhisperSilenceNoise(transcript: string): boolean {
   if (t.startsWith("[") && t.endsWith("]")) return true;
   if (t.startsWith("(") && t.endsWith(")")) return true;
   return WHISPER_NOISE_PHRASES.has(t);
+}
+
+const DOMAIN_STOP_NOUNS = new Set([
+  "timer",
+  "timers",
+  "quantanium",
+  "alarm",
+  "engine",
+  "engines",
+  "thruster",
+  "thrusters",
+  "power",
+  "ship",
+  "music",
+  "song",
+  "spotify",
+  "track",
+  "radio",
+  "overlay",
+  "claim",
+]);
+
+const EXACT_STOP_PHRASES = new Set([
+  "shut up",
+  "shut it",
+  "be quiet",
+  "quiet",
+  "quiet down",
+  "silence",
+  "zip it",
+  "hush",
+  "mute",
+  "mute yourself",
+  "stop",
+  "stop talking",
+  "stop speaking",
+  "stop it",
+  "enough",
+  "cut it",
+  "cut it out",
+  "cancel",
+  "abort",
+  "never mind",
+  "nevermind",
+  "stfu",
+  "shh",
+  "shush",
+  "please stop",
+  "please shut up",
+]);
+
+const CHATTER_ABORT_CONTAINS = [
+  "shut up",
+  "stop talking",
+  "stop speaking",
+  "be quiet",
+  "quiet down",
+  "not talking to you",
+  "wasnt talking to you",
+  "was not talking to you",
+  "talking to my friend",
+  "talking to my buddy",
+  "didnt ask you",
+  "did not ask you",
+  "ignore that",
+  "disregard that",
+];
+
+/**
+ * Returns true strictly when the user is silencing/aborting AETHER's speech or output,
+ * while preserving domain commands like "stop the timer" or "stop Spotify".
+ */
+export function isStopSpeechCommand(transcript: string, aiName: string = "Aether"): boolean {
+  const raw = transcript.trim();
+  if (!raw) return false;
+  const normalized = raw
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return false;
+
+  const rawWords = normalized.split(" ").filter(Boolean);
+  if (rawWords.some((w) => DOMAIN_STOP_NOUNS.has(w))) {
+    return false;
+  }
+
+  // Strip optional leading wake word / filler tokens ("hey aether", "ok ted", "please")
+  let words = [...rawWords];
+  const span = findAiNameMatchSpan(words.slice(0, 4), (aiName || "Aether").trim());
+  if (
+    span &&
+    words
+      .slice(0, span.startIdx)
+      .every((w) => GREETING_ONLY_WORDS.has(w) || LEAD_IN_WORDS.has(w))
+  ) {
+    words = words.slice(span.endIdx + 1);
+  }
+  while (
+    words.length > 1 &&
+    (GREETING_ONLY_WORDS.has(words[0]) || words[0] === "bro" || words[0] === "dude" || words[0] === "man")
+  ) {
+    words.shift();
+  }
+  const stripped = words.join(" ").trim();
+  if (!stripped) return false;
+
+  if (EXACT_STOP_PHRASES.has(stripped) || EXACT_STOP_PHRASES.has(normalized)) {
+    return true;
+  }
+  if (rawWords.length <= 12 && CHATTER_ABORT_CONTAINS.some((p) => normalized.includes(p))) {
+    return true;
+  }
+  if (words.length <= 4 && (stripped.startsWith("shut up") || stripped.startsWith("stop talking") || stripped.startsWith("be quiet"))) {
+    return true;
+  }
+  return false;
 }
 
 export function parseWakeWord(

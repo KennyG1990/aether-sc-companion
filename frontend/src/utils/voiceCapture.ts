@@ -71,12 +71,38 @@ export async function transcribeWavViaBackend(wavBlob: Blob): Promise<{ ok: bool
   return await resp.json();
 }
 
+export interface BargeInSettings {
+  enabled: boolean;
+  holdMs: number;
+  sensitivityPct: number;
+}
+
 export interface VadCallbacks {
   isAiSpeaking: () => boolean;
+  getAiAudioLevel?: () => number;
+  getBargeInSettings?: () => BargeInSettings;
+  onBargeIn?: () => void;
   onMicLevel: (level: number) => void;
   onStateChange: (status: string) => void;
-  onTranscript: (text: string, source: "ptt" | "wake_vad") => void;
+  onTranscript: (
+    text: string,
+    source: "ptt" | "wake_vad",
+    meta?: { bargedIn: boolean; shortBargeCheck: boolean }
+  ) => void;
   onError: (msg: string) => void;
+}
+
+/**
+ * Computes an echo-compensated RMS gate so loudspeaker bleed while AI is speaking
+ * doesn't false-trigger barge-in, while sustained user speech cuts through reliably.
+ */
+export function computeBargeInThreshold(aiAudioLevel: number, sensitivityPct: number): number {
+  const sens = Math.max(10, Math.min(95, sensitivityPct));
+  const aiLvl = Math.max(0, Math.min(1, aiAudioLevel));
+  // sens 55 -> ~0.039 base, sens 85 -> ~0.024 base, sens 20 -> ~0.058 base
+  const base = 0.068 - (sens / 100) * 0.052;
+  const echoGuard = 0.022 + aiLvl * 0.055;
+  return Math.max(base, echoGuard);
 }
 
 /**
@@ -96,7 +122,13 @@ export class AetherMicController {
   private lastVoiceMs = 0;
   private utteranceStartMs = 0;
   private transcribing = false;
+  private shortChecking = false;
   private lastAiSpokeMs = 0;
+  private bargeVoicedMs = 0;
+  private bargeStartMs = 0;
+  private bargeLastVoicedMs = 0;
+  private bargeChunks: Float32Array[] = [];
+  private currentUtteranceBargedIn = false;
   private callbacks: VadCallbacks;
 
   constructor(callbacks: VadCallbacks) {
@@ -182,19 +214,81 @@ export class AetherMicController {
 
     if (this.mode !== "vad") return;
 
-    // Echo guard: do NOT trigger VAD while AETHER is talking (plus 500ms tail guard)
+    const bargeCfg = this.callbacks.getBargeInSettings?.() ?? {
+      enabled: true,
+      holdMs: 1200,
+      sensitivityPct: 55,
+    };
+    const chunkMs = (chunk.length / Math.max(8000, this.sampleRate)) * 1000;
+    const preRollCap = Math.min(54, Math.max(6, Math.ceil((Math.max(400, bargeCfg.holdMs) + 700) / Math.max(40, chunkMs))));
+
+    // Maintain rolling pre-roll ring buffer so leading words of any command or barge-in stay intact
+    this.preRoll.push(chunk);
+    while (this.preRoll.length > preRollCap) this.preRoll.shift();
+
+    // Smart Barge-In while AETHER is actively speaking
     if (this.callbacks.isAiSpeaking()) {
       this.lastAiSpokeMs = now;
-      this.speechDetected = false;
-      this.activeChunks = [];
-      this.preRoll = [];
+      if (!bargeCfg.enabled) {
+        this.bargeVoicedMs = 0;
+        this.bargeChunks = [];
+        this.speechDetected = false;
+        this.activeChunks = [];
+        return;
+      }
+
+      const aiLevel = this.callbacks.getAiAudioLevel?.() ?? 0;
+      const bargeThresh = computeBargeInThreshold(aiLevel, bargeCfg.sensitivityPct);
+
+      if (rms >= bargeThresh) {
+        if (this.bargeVoicedMs <= 0) {
+          this.bargeStartMs = now;
+          this.bargeChunks = [...this.preRoll.slice(-6), chunk];
+        } else {
+          this.bargeChunks.push(chunk);
+        }
+        this.bargeVoicedMs += chunkMs;
+        this.bargeLastVoicedMs = now;
+
+        const holdTarget = Math.max(350, bargeCfg.holdMs);
+        this.callbacks.onStateChange(
+          `BARGE-IN ${(this.bargeVoicedMs / 1000).toFixed(1)}s / ${(holdTarget / 1000).toFixed(1)}s`
+        );
+
+        if (this.bargeVoicedMs >= holdTarget) {
+          const seeded = [...this.bargeChunks];
+          this.bargeVoicedMs = 0;
+          this.bargeChunks = [];
+          this.lastAiSpokeMs = 0;
+          this.speechDetected = true;
+          this.currentUtteranceBargedIn = true;
+          this.utteranceStartMs = this.bargeStartMs || now;
+          this.lastVoiceMs = now;
+          this.activeChunks = seeded;
+          this.callbacks.onBargeIn?.();
+          this.callbacks.onStateChange("INTERRUPTED — LISTENING...");
+        }
+      } else if (this.bargeVoicedMs > 0) {
+        this.bargeChunks.push(chunk);
+        // Allow short ~450ms natural pauses between words while counting up to holdMs;
+        // once user stops cleanly for >= 480ms before holdMs, check for a crisp stop-phrase ("Shut up" / "Stop")!
+        if (now - this.bargeLastVoicedMs >= 480) {
+          const capturedShort = this.bargeChunks;
+          const voiced = this.bargeVoicedMs;
+          this.bargeVoicedMs = 0;
+          this.bargeChunks = [];
+          this.callbacks.onStateChange("LISTENING (MIC LIVE)");
+          if (voiced >= 420 && !this.shortChecking && !this.transcribing) {
+            void this.flushShortBargeCheck(capturedShort);
+          }
+        }
+      }
       return;
     }
-    if (now - this.lastAiSpokeMs < 550) return;
 
-    // Maintain ~350ms pre-roll ring buffer (4 chunks @ 4096/48kHz)
-    this.preRoll.push(chunk);
-    if (this.preRoll.length > 4) this.preRoll.shift();
+    this.bargeVoicedMs = 0;
+    this.bargeChunks = [];
+    if (!this.speechDetected && now - this.lastAiSpokeMs < 320) return;
 
     const SPEECH_THRESHOLD = 0.02;
     const SILENCE_HOLD_MS = 950;
@@ -203,8 +297,9 @@ export class AetherMicController {
     if (rms >= SPEECH_THRESHOLD) {
       if (!this.speechDetected) {
         this.speechDetected = true;
+        this.currentUtteranceBargedIn = false;
         this.utteranceStartMs = now;
-        this.activeChunks = [...this.preRoll];
+        this.activeChunks = [...this.preRoll.slice(-4), chunk];
         this.callbacks.onStateChange("HEARING VOICE...");
       } else {
         this.activeChunks.push(chunk);
@@ -216,14 +311,41 @@ export class AetherMicController {
       const totalElapsed = now - this.utteranceStartMs;
       if (silenceElapsed >= SILENCE_HOLD_MS || totalElapsed >= MAX_UTTERANCE_MS) {
         const captured = this.activeChunks;
+        const wasBarged = this.currentUtteranceBargedIn;
         this.speechDetected = false;
+        this.currentUtteranceBargedIn = false;
         this.activeChunks = [];
-        void this.flushChunksToWhisper(captured, "wake_vad");
+        void this.flushChunksToWhisper(captured, "wake_vad", wasBarged);
       }
     }
   }
 
-  private async flushChunksToWhisper(chunks: Float32Array[], source: "ptt" | "wake_vad"): Promise<void> {
+  private async flushShortBargeCheck(chunks: Float32Array[]): Promise<void> {
+    if (this.shortChecking || chunks.length === 0) return;
+    const pcm = concatFloat32(chunks);
+    if (pcm.length / this.sampleRate < 0.38) return;
+    this.shortChecking = true;
+    try {
+      const wav = encodeWav16k(pcm, this.sampleRate);
+      const res = await transcribeWavViaBackend(wav);
+      if (res.ok && res.text && res.text.trim()) {
+        this.callbacks.onTranscript(res.text, "wake_vad", {
+          bargedIn: true,
+          shortBargeCheck: true,
+        });
+      }
+    } catch {
+      // ignore transient short-barge check error
+    } finally {
+      this.shortChecking = false;
+    }
+  }
+
+  private async flushChunksToWhisper(
+    chunks: Float32Array[],
+    source: "ptt" | "wake_vad",
+    bargedIn: boolean = false
+  ): Promise<void> {
     if (this.transcribing || chunks.length === 0) return;
     const pcm = concatFloat32(chunks);
     // Ignore tiny < 0.35s accidental pops
@@ -240,7 +362,7 @@ export class AetherMicController {
       if (!res.ok && res.error) {
         this.callbacks.onError(res.error);
       } else if (res.text) {
-        this.callbacks.onTranscript(res.text, source);
+        this.callbacks.onTranscript(res.text, source, { bargedIn, shortBargeCheck: false });
       }
     } catch {
       this.callbacks.onError("Failed to contact /api/stt/transcribe.");
@@ -332,6 +454,9 @@ export class AetherMicController {
     }
 
     this.speechDetected = false;
+    this.currentUtteranceBargedIn = false;
+    this.bargeVoicedMs = 0;
+    this.bargeChunks = [];
     this.activeChunks = [];
     this.preRoll = [];
     this.cleanupAudioNodes();
