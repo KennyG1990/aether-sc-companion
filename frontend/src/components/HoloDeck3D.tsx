@@ -492,6 +492,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
 
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const hudRef = useRef<HTMLDivElement | null>(null);
   const dataRef = useRef({ ship, fleet, viewMode, selectedAlly, shipName, activeSystem, activeRoute, lastDeath });
 
   const camCtrlRef = useRef({
@@ -1521,6 +1522,10 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         if (frameCount % 3 === 0) {
           const w = container.clientWidth || window.innerWidth;
           const h = container.clientHeight || window.innerHeight;
+          const cRect = container.getBoundingClientRect();
+          const hRect = hudRef.current ? hudRef.current.getBoundingClientRect() : null;
+          const hudLeft = hRect ? hRect.left - cRect.left - 32 : w;
+          const hudTop = hRect ? hRect.top - cRect.top - 16 : h;
           const nextLabels: ProjectedLabel[] = [];
           const pushLabel = (
             id: string,
@@ -1534,7 +1539,8 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             const visible = projVec.z >= -1 && projVec.z <= 1;
             const sx = (projVec.x * 0.5 + 0.5) * w;
             const sy = (-projVec.y * 0.5 + 0.5) * h;
-            if (visible && sx > 20 && sx < w - 20 && sy > 52 && sy < h - 75) {
+            const inHudZone = hRect !== null && sx > hudLeft && sy > hudTop;
+            if (visible && !inHudZone && sx > 24 && sx < w - 24 && sy > 54 && sy < h - 78) {
               nextLabels.push({ id, text, sub, kind, x: sx, y: sy, visible: true });
             }
           };
@@ -1741,8 +1747,8 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           })}
       </div>
 
-      {/* Minimalist glass tactical telemetry + focus, Quantum Route & zoom controls */}
-      <div className="holo-bottom-hud">
+      {/* Minimalist plasma tactical telemetry + focus, Quantum Route & zoom controls */}
+      <div className="holo-bottom-hud" ref={hudRef}>
         <div className="hud-glass-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <div>
             <div style={{ fontSize: 9, color: "var(--teal-dim)", letterSpacing: "0.14em", textTransform: "uppercase" }}>
@@ -1770,7 +1776,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         </div>
 
         {activeLocation && viewMode === "fleet" && (
-          <div className="hud-glass-card" style={{ maxWidth: 360 }}>
+          <div className="hud-glass-card">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
               <div>
                 <div
@@ -1803,17 +1809,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             {activeLocation.services?.length > 0 && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 5 }}>
                 {activeLocation.services.slice(0, 5).map((svc) => (
-                  <span
-                    key={svc}
-                    style={{
-                      fontSize: 9,
-                      padding: "1px 6px",
-                      borderRadius: 999,
-                      background: "rgba(34, 211, 238, 0.14)",
-                      border: "1px solid rgba(94, 234, 212, 0.25)",
-                      color: "#a5f3fc",
-                    }}
-                  >
+                  <span key={svc} className="holo-service-chip">
                     {svc}
                   </span>
                 ))}
@@ -1889,7 +1885,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         )}
 
         <div
-          className="hud-glass-card"
+          className={`hud-glass-card${onOpenPower ? " interactive" : ""}`}
           onClick={() => onOpenPower?.()}
           style={{ cursor: onOpenPower ? "pointer" : "default" }}
           title={onOpenPower ? "Click to open Ship Power & Engineering MFD" : undefined}
