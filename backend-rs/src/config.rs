@@ -411,11 +411,23 @@ pub struct AetherConfig {
     pub party_relay_mode: String,
     #[serde(default)]
     pub custom_relay_url: String,
+    #[serde(default = "def_jev_enabled")]
+    pub jev_enabled: bool,
+    #[serde(default = "def_jev_model")]
+    pub jev_model: String,
     pub persona: PersonaProfile,
 }
 
 fn def_party_relay_mode() -> String {
     "internet_free".to_string()
+}
+
+fn def_jev_enabled() -> bool {
+    true
+}
+
+fn def_jev_model() -> String {
+    "typesafe/jev-1.14".to_string()
 }
 
 impl Default for AetherConfig {
@@ -476,6 +488,8 @@ impl Default for AetherConfig {
             friend_code: generate_friend_code(),
             party_relay_mode: "internet_free".to_string(),
             custom_relay_url: String::new(),
+            jev_enabled: true,
+            jev_model: "typesafe/jev-1.14".to_string(),
             persona: PersonaProfile::default(),
         }
     }

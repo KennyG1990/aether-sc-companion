@@ -59,6 +59,7 @@ Write-Host "`nBuilt Single-File Native Rust Binary: $ExePath ($SizeMb MB)" -Fore
 Write-Host "`n=== [4/4] Running Standalone Native-EXE Headless Smoke Verification ===" -ForegroundColor Cyan
 $SmokeReport = Join-Path $DistDir "aether_smoke_report.json"
 if (Test-Path $SmokeReport) { Remove-Item $SmokeReport -Force }
+$env:NO_PROXY = "127.0.0.1,localhost"
 $proc = Start-Process -FilePath $ExePath -ArgumentList @("--headless-smoke", "--smoke-out", $SmokeReport) -Wait -PassThru
 if ($proc.ExitCode -ne 0) {
     if (Test-Path $SmokeReport) { Get-Content $SmokeReport }

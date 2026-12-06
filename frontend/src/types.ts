@@ -111,6 +111,20 @@ export interface HoloRouteDescriptor {
   fuel_ok: boolean;
 }
 
+export interface HoloLocationDossier {
+  loc_key?: string;
+  name: string;
+  kind: string;
+  star_system: string;
+  parent_body: string;
+  orbit_anchor: string;
+  pad_sizes: string;
+  services: string[];
+  faction_or_owner: string;
+  has_quantum_marker?: boolean;
+  summary: string;
+}
+
 export interface DeathMarker {
   planet: string;
   zone: string;
@@ -489,6 +503,9 @@ export interface AetherConfigData {
   friend_code?: string;
   party_relay_mode?: string;
   custom_relay_url?: string;
+  jev_enabled?: boolean;
+  jev_model?: string;
+  jev_active?: boolean;
   auto_update_check_enabled?: boolean;
   api_watch_enabled?: boolean;
   api_watch_interval_minutes?: number;

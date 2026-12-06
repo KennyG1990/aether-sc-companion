@@ -3,12 +3,15 @@
 //! [MOOD:TAG] parsing, calibration diagnostics, and real-time OpenAI-compatible SSE streaming.
 
 use crate::config::AetherConfig;
+use crate::integrations::atlas::{format_location_tool_summary, location_to_dossier_json, UniverseAtlas};
+use crate::integrations::carrier_fitment::{query_ship_capabilities, resolve_vehicle_row};
 use crate::integrations::shipyard::{
     normalize_planet_name, pick_best_shop, ShipyardCatalog,
 };
 use crate::integrations::spotify::SpotifyController;
 use crate::integrations::uex::{create_planning_record, TradeRouteParams, UexTradeAdvisor};
 use crate::llm::catalog::{OpenRouterCatalogAndAuth, ALL_KNOWN_TAGS};
+use crate::llm::jev::{classify_pilot_intent, JevIntentDecision};
 use crate::network::lobby::EncryptedLobbyClient;
 use crate::rag::compiler::CompiledPrompt;
 use crate::rag::store::{MemoryStore, TradePlanRecord};
@@ -95,6 +98,9 @@ const KNOWN_TOOL_NAMES: &[&str] = &[
     "control_holodeck",
     "propose_model_switch",
     "add_pilot_memory",
+    "inspect_universe_location",
+    "query_ship_capabilities",
+    "manage_party",
 ];
 
 fn match_leaked_tool_name(s: &str) -> Option<&'static str> {
@@ -456,7 +462,7 @@ pub fn tool_definitions() -> Value {
         "type": "string",
         "description": "Concise, natural in-character spoken confirmation (1 short sentence) to say to the pilot immediately, enabling single-turn speed."
     });
-    json!([
+    let base_tools = json!([
         {
             "type": "function",
             "function": {
@@ -1013,7 +1019,56 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    let mut tools = base_tools.as_array().cloned().unwrap_or_default();
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "inspect_universe_location",
+            "description": "Look up ANY Star Citizen planet, moon, LEO orbital station (e.g. Everus Harbor, Baijini Point, Port Tressler, Seraphim Station, Grim HEX), Lagrange station (HUR-L1..L5, etc.), landing zone/city, distribution center, outpost, jump gate, or POI from AETHER's UEX 2.0 SQLite Universe Atlas, focus it on the 3D Holo-Deck StarMap, and return verified location/services details. ALWAYS call this instead of inspect_ship_and_upgrades whenever the pilot asks 'show me <place>' or 'where is <place>'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {"type": "string", "description": "Location/planet/station/POI name (fuzzy STT names like 'Herston' or 'Everest Harbor' are automatically resolved)"},
+                    "action": {"type": "string", "enum": ["show_on_map", "info_only"]},
+                    "spoken_reply": spoken,
+                },
+                "required": ["location"],
+            }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "query_ship_capabilities",
+            "description": "Inspect deep Star Citizen ship & ground vehicle capabilities beyond guns/shields: physical dimensions, cargo SCU, crew, medical bed tier, flight-ready vs concept status, internal hangars, external landing pads, rover bays, and EXACT ship-in-ship / vehicle-in-ship fitment (e.g. what fits in a Carrack, Anvil Liberator, Idris, Polaris, C2 Hercules, Odyssey, Galaxy, Ironclad, Kraken, Starlancer TAC, Constellation, Corsair, Cutlass).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ship_name": {"type": "string", "description": "Carrier or target ship name, e.g. 'Anvil Carrack', 'Anvil Liberator', 'Idris', 'Polaris'"},
+                    "payload_craft": {"type": "string", "description": "Optional ship or ground vehicle to test fitment inside/on ship_name, e.g. 'MISC Prospector', 'C8R Pisces', 'Greycat ROC', 'Aegis Gladius', 'Ursa Rover'"},
+                    "spoken_reply": spoken,
+                },
+                "required": ["ship_name"],
+            }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "manage_party",
+            "description": "Explain AETHER's zero-signup E2E-encrypted In-App Party & Friend Code system, read the pilot's Friend Code (FRIEND-XXXX-XXXX-XXXX) and connected wingmen, or open the Party & Friends HUD modal.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["explain_and_status", "open_party", "show_friend_code"]},
+                    "spoken_reply": spoken,
+                },
+                "required": ["action"],
+            }
+        }
+    }));
+    Value::Array(tools)
 }
 
 pub struct ToolContext<'a> {
@@ -1032,6 +1087,7 @@ pub struct ToolContext<'a> {
     pub catalog: &'a OpenRouterCatalogAndAuth,
     pub uex: &'a UexTradeAdvisor,
     pub shipyard: &'a ShipyardCatalog,
+    pub atlas: &'a UniverseAtlas,
     pub http: &'a reqwest::Client,
     pub overlay_visible: &'a Arc<AtomicBool>,
     #[cfg(windows)]
@@ -1192,6 +1248,12 @@ fn match_hangar_lifecycle_intent(
     });
     let low = utterance.trim().to_lowercase();
     if low.is_empty() {
+        return None;
+    }
+    if low.contains("fit in") || low.contains("fits in") || low.contains("fit on") || low.contains("fits on") || low.contains("what ships fit") || low.contains("what vehicles fit") {
+        return None;
+    }
+    if detect_location_fallback_tool(utterance, ctx).is_some() {
         return None;
     }
     let mentioned_ship = extract_ship_mention(utterance, ctx);
@@ -2348,7 +2410,15 @@ pub async fn execute_single_tool_with_utterance(
             );
             let mut spec = match ctx.shipyard.resolve_ship_strict(ctx.http, ctx.store, &target_ship, &cur_planet).await {
                 Ok(s) => s,
-                Err(e) => return (e, None, None),
+                Err(e) => {
+                    // Defense in depth: if LLM sent a place name ("Everest Harbor", "Herston") into shipyard lookup, redirect cleanly to UniverseAtlas!
+                    if let Some((loc_row, sc)) = ctx.atlas.resolve_location(ctx.store, &target_ship).or_else(|| ctx.atlas.extract_location_from_utterance(ctx.store, utterance)) {
+                        if sc >= 0.78 {
+                            return execute_inspect_universe_location(&loc_row, true);
+                        }
+                    }
+                    return (e, None, None);
+                }
             };
             let slot_arg = args["slot"].as_str();
             let cat_arg = args["category"].as_str();
@@ -3843,8 +3913,380 @@ pub async fn execute_single_tool_with_utterance(
                 }
             }
         }
+        "inspect_universe_location" => {
+            let raw_loc = args["location"].as_str().unwrap_or("").trim();
+            let focus_map = args["action"].as_str().unwrap_or("show_on_map") != "info_only";
+            let hit = if !raw_loc.is_empty() {
+                ctx.atlas
+                    .resolve_location(ctx.store, raw_loc)
+                    .or_else(|| ctx.atlas.extract_location_from_utterance(ctx.store, utterance))
+            } else {
+                ctx.atlas.extract_location_from_utterance(ctx.store, utterance)
+            };
+            if let Some((row, _)) = hit {
+                execute_inspect_universe_location(&row, focus_map)
+            } else {
+                (
+                    format!(
+                        "Could not match '{}' in the Star Citizen Universe Atlas (try a planet, moon, LEO station like Everus Harbor, Lagrange station like HUR-L1, city, or Pyro hub).",
+                        if raw_loc.is_empty() { utterance } else { raw_loc }
+                    ),
+                    None,
+                    None,
+                )
+            }
+        }
+        "query_ship_capabilities" => {
+            let ship_q = args["ship_name"].as_str().unwrap_or("").trim();
+            let payload_q = args["payload_craft"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            execute_query_ship_capabilities_sync(ship_q, payload_q, utterance, ctx)
+        }
+        "manage_party" => {
+            let act = args["action"].as_str().unwrap_or("explain_and_status");
+            execute_manage_party_sync(act, ctx)
+        }
         _ => (format!("Unknown tool '{name}'."), None, None),
     }
+}
+
+pub(crate) fn execute_inspect_universe_location(
+    row: &crate::rag::store::UniverseLocationRow,
+    focus_map: bool,
+) -> (String, Option<Value>, Option<Value>) {
+    let msg = format_location_tool_summary(row);
+    let ui = if focus_map {
+        Some(json!({
+            "cmd_id": format!("loc_{}", &Uuid::new_v4().simple().to_string()[..6]),
+            "type": "hologram_command",
+            "action": "focus_location",
+            "system": row.star_system,
+            "target": row.orbit_anchor,
+            "location_info": location_to_dossier_json(row),
+        }))
+    } else {
+        None
+    };
+    (msg, None, ui)
+}
+
+pub(crate) fn execute_query_ship_capabilities_sync(
+    ship_q: &str,
+    payload_opt: Option<&str>,
+    utterance: &str,
+    ctx: &ToolContext<'_>,
+) -> (String, Option<Value>, Option<Value>) {
+    let eff_ship = if !ship_q.trim().is_empty() {
+        ship_q.trim().to_string()
+    } else {
+        extract_ship_mention(utterance, ctx)
+            .or_else(|| {
+                let act = resolve_active_ship(ctx);
+                if act.is_empty() { None } else { Some(act) }
+            })
+            .unwrap_or_default()
+    };
+    if eff_ship.is_empty() {
+        return (
+            "Name which Star Citizen ship or vehicle you want me to inspect (e.g. Anvil Carrack, Anvil Liberator, Idris, Polaris, or C2 Hercules).".into(),
+            None,
+            None,
+        );
+    }
+    let res = query_ship_capabilities(ctx.store, &eff_ship, payload_opt);
+    let msg = res["summary"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| res.to_string());
+    (msg, None, None)
+}
+
+pub(crate) fn execute_manage_party_sync(
+    action: &str,
+    ctx: &ToolContext<'_>,
+) -> (String, Option<Value>, Option<Value>) {
+    let friend_code = ctx
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .friend_code
+        .clone();
+    let friends = ctx.store.list_party_friends();
+    let lobby_st = ctx.lobby.status_json(true);
+    let active_lobby = lobby_st["active"].as_bool().unwrap_or(false);
+    let invite_code = lobby_st["invite_code"].as_str().unwrap_or("");
+    let open_modal = action == "open_party" || action == "open";
+    let ui = if open_modal {
+        Some(json!({
+            "cmd_id": format!("party_{}", &Uuid::new_v4().simple().to_string()[..6]),
+            "type": "open_party_modal",
+        }))
+    } else {
+        None
+    };
+    let party_line = if active_lobby && !invite_code.is_empty() {
+        format!("Live E2E party active (room invite: {invite_code}).")
+    } else {
+        "No active party room right now — open the Party button on the dock (People icon) to create one or click Invite next to a saved friend.".to_string()
+    };
+    let msg = format!(
+        "AETHER Party & Friend Code System (Zero Third-Party Signup): Your permanent Friend Code is {friend_code} and you currently have {} saved wingman(men). Give your Friend Code to buddies so they can add you with zero external accounts; once invited (`AETHER-XXXX-XXXX-XXXX`), AETHER syncs your live Game.log planet, moon, and orbital zone E2E-encrypted (AES-256-GCM over free public MQTT-WS or direct UDP mesh) right onto the 3D Holo-Deck StarMap with accept/decline toast banners. {party_line}",
+        friends.len()
+    );
+    (msg, None, ui)
+}
+
+pub(crate) fn detect_party_fallback_tool(utterance: &str, _ctx: &ToolContext<'_>) -> Option<(String, Value)> {
+    let low = utterance.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    let party_cues = [
+        "party system",
+        "in-app party",
+        "in app party",
+        "how does party",
+        "how does the party",
+        "my friend code",
+        "friend code",
+        "wingman code",
+        "open party",
+        "show party",
+        "party modal",
+        "invite my friend",
+        "how do i invite",
+        "how do i add a friend",
+    ];
+    if party_cues.iter().any(|p| low.contains(p))
+        || (low.contains("party") && (low.contains("work") || low.contains("explain") || low.contains("how") || low.contains("what is")))
+    {
+        let act = if low.contains("open ") || low.contains("show ") {
+            "open_party"
+        } else if low.contains("friend code") {
+            "show_friend_code"
+        } else {
+            "explain_and_status"
+        };
+        return Some(("manage_party".into(), json!({ "action": act })));
+    }
+    None
+}
+
+pub(crate) fn detect_ship_capability_fallback_tool(utterance: &str, ctx: &ToolContext<'_>) -> Option<(String, Value)> {
+    let low = utterance.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    // Never catch hardpoint component questions ("can I put a S4 shield on my Gladius")
+    let has_component_words = ["shield", "quantum drive", "weapon", "cannon", "repeater", "power plant", "cooler", "missile", "loadout"]
+        .iter()
+        .any(|w| low.contains(w));
+    let fitment_cue = [
+        "fit in", "fits in", "fit into", "fits into", "fit inside", "fits inside",
+        "fit on", "fits on", "carry a vehicle", "carry vehicles", "carry ships",
+        "what ships fit", "what ships can fit", "what vehicles fit", "what can fit",
+        "what fits in", "what fits inside", "what fits on", "hangar bay", "snub bay",
+        "vehicle bay", "vehicle garage", "medbay", "medical bed", "tier 1", "tier 2", "tier 3",
+        "dimensions of", "how big is", "ship capabilities", "carrier capabilities",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+
+    if has_component_words && !fitment_cue {
+        return None;
+    }
+    if !fitment_cue {
+        return None;
+    }
+
+    // Try identifying carrier + optional payload craft from utterance
+    let carrier_aliases: &[(&str, &str)] = &[
+        ("anvil liberator", "Anvil Liberator"),
+        ("liberator", "Anvil Liberator"),
+        ("anvil carrack", "Anvil Carrack"),
+        ("carrack", "Anvil Carrack"),
+        ("aegis idris", "Aegis Idris"),
+        ("idris-m", "Aegis Idris-M"),
+        ("idris-p", "Aegis Idris-P"),
+        ("idris", "Aegis Idris"),
+        ("rsi polaris", "RSI Polaris"),
+        ("polaris", "RSI Polaris"),
+        ("890 jump", "Origin 890 Jump"),
+        ("890", "Origin 890 Jump"),
+        ("c2 hercules", "Crusader C2 Hercules"),
+        ("m2 hercules", "Crusader M2 Hercules"),
+        ("a2 hercules", "Crusader A2 Hercules"),
+        ("hercules", "Crusader C2 Hercules"),
+        ("c2", "Crusader C2 Hercules"),
+        ("odyssey", "MISC Odyssey"),
+        ("galaxy", "RSI Galaxy"),
+        ("ironclad", "Drake Ironclad"),
+        ("kraken", "Drake Kraken"),
+        ("constellation", "RSI Constellation"),
+        ("connie", "RSI Constellation"),
+        ("starlancer tac", "MISC Starlancer TAC"),
+        ("starlancer", "MISC Starlancer MAX"),
+        ("corsair", "Drake Corsair"),
+        ("cutlass", "Drake Cutlass Black"),
+        ("freelancer", "MISC Freelancer MAX"),
+        ("nomad", "Consolidated Outland Nomad"),
+        ("valkyrie", "Anvil Valkyrie"),
+        ("asgard", "Anvil Asgard"),
+        ("mercury", "Crusader Mercury Star Runner"),
+        ("msr", "Crusader Mercury Star Runner"),
+        ("zeus", "RSI Zeus Mk II CL"),
+        ("400i", "Origin 400i"),
+        ("600i", "Origin 600i"),
+        ("caterpillar", "Drake Caterpillar"),
+    ];
+    let craft_aliases: &[(&str, &str)] = &[
+        ("prospector", "MISC Prospector"),
+        ("vulture", "Drake Vulture"),
+        ("fortune", "MISC Fortune"),
+        ("golem", "Drake Golem"),
+        ("mole", "Argo MOLE"),
+        ("c8r", "Anvil C8R Pisces Rescue"),
+        ("c8x", "Anvil C8X Pisces Expedition"),
+        ("pisces", "Anvil C8X Pisces Expedition"),
+        ("fury", "Mirai Fury"),
+        ("razor", "MISC Razor"),
+        ("m50", "Origin M50"),
+        ("85x", "Origin 85X"),
+        ("mpuv", "Argo MPUV Cargo"),
+        ("merlin", "Kruger P-52 Merlin"),
+        ("archimedes", "Kruger P-72 Archimedes"),
+        ("arrow", "Anvil Arrow"),
+        ("gladius", "Aegis Gladius"),
+        ("hornet", "Anvil F7A Hornet Mk II"),
+        ("sabre", "Aegis Sabre"),
+        ("scorpius", "RSI Scorpius"),
+        ("eclipse", "Aegis Eclipse"),
+        ("terrapin", "Anvil Terrapin"),
+        ("avenger", "Aegis Avenger Titan"),
+        ("hammerhead", "Aegis Hammerhead"),
+        ("nursa", "RSI Ursa Medivac"),
+        ("ursa", "RSI Ursa Rover"),
+        ("lynx", "RSI Lynx"),
+        ("roc-ds", "Greycat ROC-DS"),
+        ("roc", "Greycat ROC"),
+        ("atls geo", "Argo ATLS GEO"),
+        ("atls", "Argo ATLS"),
+        ("nova", "Tumbril Nova"),
+        ("tonk", "Tumbril Nova"),
+        ("storm", "Tumbril Storm"),
+        ("ballista", "Anvil Ballista"),
+        ("spartan", "Anvil Spartan"),
+        ("centurion", "Anvil Centurion"),
+        ("cyclone", "Tumbril Cyclone"),
+        ("pulse", "Mirai Pulse"),
+        ("dragonfly", "Drake Dragonfly"),
+    ];
+
+    let mut matched_carriers: Vec<(&str, usize)> = carrier_aliases
+        .iter()
+        .filter_map(|(k, disp)| low.find(k).map(|pos| (*disp, pos)))
+        .collect();
+    matched_carriers.sort_by_key(|(_, pos)| *pos);
+
+    let mut matched_crafts: Vec<(&str, usize)> = craft_aliases
+        .iter()
+        .filter_map(|(k, disp)| {
+            // Word-boundary-safe check for short tokens like "roc"
+            if k.len() <= 3 {
+                let padded = format!(" {low} ");
+                padded.find(&format!(" {k} ")).or_else(|| padded.find(&format!(" {k}?"))).map(|pos| (*disp, pos))
+            } else {
+                low.find(k).map(|pos| (*disp, pos))
+            }
+        })
+        .collect();
+    matched_crafts.sort_by_key(|(_, pos)| *pos);
+
+    // If question is "Can <payload> fit in <carrier>?" -> payload appears before "fit", carrier after "in/on"
+    let (carrier_name, payload_name) = if !matched_carriers.is_empty() && !matched_crafts.is_empty() {
+        (
+            matched_carriers[0].0.to_string(),
+            Some(matched_crafts[0].0.to_string()),
+        )
+    } else if !matched_carriers.is_empty() {
+        (matched_carriers[0].0.to_string(), None)
+    } else if !matched_crafts.is_empty() {
+        // E.g. "What ships can carry a MISC Prospector?" or check against active ship
+        let active = resolve_active_ship(ctx);
+        if !active.is_empty() && (low.contains("my ship") || low.contains("this ship") || low.contains("fit a ") || low.contains("fit an ")) {
+            (active, Some(matched_crafts[0].0.to_string()))
+        } else {
+            (matched_crafts[0].0.to_string(), None)
+        }
+    } else {
+        let ship = resolve_active_ship(ctx);
+        if ship.is_empty() {
+            return None;
+        }
+        let _ = resolve_vehicle_row(ctx.store, &ship)?;
+        (ship, None)
+    };
+
+    Some((
+        "query_ship_capabilities".into(),
+        json!({
+            "ship_name": carrier_name,
+            "payload_craft": payload_name.unwrap_or_default(),
+        }),
+    ))
+}
+
+pub(crate) fn detect_location_fallback_tool(utterance: &str, ctx: &ToolContext<'_>) -> Option<(String, Value)> {
+    let low = utterance.trim().to_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    // Never steal ship/loadout/quantum route/economy commands
+    let block_words = [
+        "ship viewer", "loadout", "upgrade", "weapon", "shield", "quantum drive",
+        "power plant", "cooler", "missile", "component", "shopping list", "hangar",
+        "fleet", "set a route", "set route", "plot a route", "plot route",
+        "set a quantum route", "set quantum route", "navigate to", "mining",
+        "salvage", "bought ", "sold ", "price", "trade ", "trading", "power ",
+    ];
+    if block_words.iter().any(|w| low.contains(w)) {
+        return None;
+    }
+    let loc_cues = [
+        "show me",
+        "where is",
+        "what is",
+        "tell me about",
+        "pull up",
+        "bring up",
+        "locate",
+        "zoom in on",
+        "zoom to",
+        "focus on",
+    ];
+    let has_loc_cue = loc_cues.iter().any(|c| low.contains(c));
+    if !has_loc_cue {
+        return None;
+    }
+    // Also reject if the pilot literally said "show me my ship" / "show me the Cutlass"
+    if extract_ship_mention(utterance, ctx).is_some()
+        && !["hurston", "herston", "everus", "everest", "crusader", "arccorp", "microtech", "lorville", "orison", "area18", "babbage", "seraphim", "baijini", "tressler", "grim hex", "checkmate", "orbituary", "ruin", "levski", "delamar", "pyro", "stanton", "nyx"]
+            .iter()
+            .any(|p| low.contains(p))
+    {
+        return None;
+    }
+    if let Some((row, score)) = ctx.atlas.extract_location_from_utterance(ctx.store, utterance) {
+        if score >= 0.78 {
+            return Some((
+                "inspect_universe_location".into(),
+                json!({
+                    "location": row.name,
+                    "action": "show_on_map",
+                }),
+            ));
+        }
+    }
+    None
 }
 
 pub fn check_spoken_confirmation_shortcut(
@@ -3966,6 +4408,48 @@ fn demo_reply(compiled: &CompiledPrompt, ctx: &ToolContext<'_>) -> Value {
             "ui_commands": [],
             "pending_confirmations": pending,
         });
+    }
+    if let Some((_tn, args)) = detect_party_fallback_tool(&compiled.user_message, ctx) {
+        let act = args["action"].as_str().unwrap_or("explain_and_status");
+        let (msg, rcpt_opt, ui_opt) = execute_manage_party_sync(act, ctx);
+        return json!({
+            "reply": msg,
+            "provider_used": "offline_demo_copilot",
+            "mood": "CALM",
+            "receipts": rcpt_opt.into_iter().collect::<Vec<_>>(),
+            "saved_memories": [],
+            "ui_commands": ui_opt.into_iter().collect::<Vec<_>>(),
+            "pending_confirmations": [],
+        });
+    }
+    if let Some((_tn, args)) = detect_ship_capability_fallback_tool(&compiled.user_message, ctx) {
+        let sh = args["ship_name"].as_str().unwrap_or("");
+        let pay = args["payload_craft"].as_str().filter(|s| !s.is_empty());
+        let (msg, rcpt_opt, ui_opt) = execute_query_ship_capabilities_sync(sh, pay, &compiled.user_message, ctx);
+        return json!({
+            "reply": msg,
+            "provider_used": "offline_demo_copilot",
+            "mood": "FOCUSED",
+            "receipts": rcpt_opt.into_iter().collect::<Vec<_>>(),
+            "saved_memories": [],
+            "ui_commands": ui_opt.into_iter().collect::<Vec<_>>(),
+            "pending_confirmations": [],
+        });
+    }
+    if let Some((_tn, args)) = detect_location_fallback_tool(&compiled.user_message, ctx) {
+        let loc_q = args["location"].as_str().unwrap_or(&compiled.user_message);
+        if let Some((row, _)) = ctx.atlas.resolve_location(ctx.store, loc_q) {
+            let (msg, rcpt_opt, ui_opt) = execute_inspect_universe_location(&row, true);
+            return json!({
+                "reply": msg,
+                "provider_used": "offline_demo_copilot",
+                "mood": "FOCUSED",
+                "receipts": rcpt_opt.into_iter().collect::<Vec<_>>(),
+                "saved_memories": [],
+                "ui_commands": ui_opt.into_iter().collect::<Vec<_>>(),
+                "pending_confirmations": [],
+            });
+        }
     }
     if let Some((_tn, args)) = detect_power_fallback_tool(&compiled.user_message, ctx) {
         let (msg, rcpt_opt, ui_opt) = execute_manage_ship_power_sync(&args, ctx);
@@ -4394,6 +4878,12 @@ pub(crate) fn build_multi_category_upgrades_report(
 pub(crate) fn detect_shipyard_fallback_tool(utterance: &str, ctx: &ToolContext<'_>) -> Option<(String, Value)> {
     let low = utterance.trim().to_lowercase();
     if low.is_empty() {
+        return None;
+    }
+    if low.contains("fit in") || low.contains("fits in") || low.contains("fit on") || low.contains("fits on") || low.contains("what ships fit") || low.contains("what vehicles fit") {
+        return None;
+    }
+    if detect_location_fallback_tool(utterance, ctx).is_some() {
         return None;
     }
     let mentioned_ship = extract_ship_mention(utterance, ctx);
@@ -6442,8 +6932,15 @@ pub async fn process_chat_turn(
     messages.push(json!({"role": "user", "content": compiled.user_message}));
 
     let allow_tools = !compiled.truth.lie_detected && !compiled.truth.flipflop_detected;
+    let forced_party_fb = if allow_tools { detect_party_fallback_tool(utterance, ctx) } else { None };
+    let forced_cap_fb = if allow_tools { detect_ship_capability_fallback_tool(utterance, ctx) } else { None };
+    let forced_loc_fb = if allow_tools { detect_location_fallback_tool(utterance, ctx) } else { None };
     let potential_fallback = if allow_tools {
-        detect_shipyard_fallback_tool(utterance, ctx)
+        forced_party_fb
+            .clone()
+            .or_else(|| forced_cap_fb.clone())
+            .or_else(|| forced_loc_fb.clone())
+            .or_else(|| detect_shipyard_fallback_tool(utterance, ctx))
             .or_else(|| detect_quantum_route_fallback_tool(utterance, ctx))
             .or_else(|| detect_power_fallback_tool(utterance, ctx))
             .or_else(|| detect_industrial_fallback_tool(utterance, ctx))
@@ -6515,7 +7012,28 @@ pub async fn process_chat_turn(
         }
     };
 
-    let resp = match req.send().await {
+    let run_jev_parallel = allow_tools && cfg.jev_enabled && !cfg.openrouter_api_key.trim().is_empty();
+    let active_ship_ctx = resolve_active_ship(ctx);
+    let active_planet_ctx = resolve_active_planet(ctx);
+    let jev_fut = async {
+        if run_jev_parallel {
+            classify_pilot_intent(
+                ctx.http,
+                &cfg.openrouter_api_key,
+                &cfg.jev_model,
+                utterance,
+                &active_ship_ctx,
+                &active_planet_ctx,
+            )
+            .await
+            .ok()
+        } else {
+            None
+        }
+    };
+
+    let (jev_decision, send_res): (Option<JevIntentDecision>, _) = tokio::join!(jev_fut, req.send());
+    let resp = match send_res {
         Ok(r) => r,
         Err(e) => {
             let mut fb = demo_reply(compiled, ctx);
@@ -6668,6 +7186,55 @@ pub async fn process_chat_turn(
     let mut tool_results: Vec<(String, String, String)> = Vec::new();
 
     if allow_tools {
+        if let Some((fb_name, fb_args)) = forced_party_fb
+            .or(forced_cap_fb)
+            .or(forced_loc_fb)
+        {
+            let already_matching = tool_acc.iter().any(|(_, tn, _)| tn == &fb_name);
+            if !already_matching {
+                tool_acc = vec![(
+                    format!("call_intent_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                    fb_name,
+                    fb_args.to_string(),
+                )];
+            }
+        } else if let Some(ref jdec) = jev_decision {
+            if jdec.confidence >= 0.55 {
+                if jdec.intent == "universe_location"
+                    && !tool_acc.iter().any(|(_, tn, _)| tn == "inspect_universe_location")
+                {
+                    if let Some((row, _)) = ctx.atlas.extract_location_from_utterance(ctx.store, utterance) {
+                        tool_acc = vec![(
+                            format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                            "inspect_universe_location".into(),
+                            json!({"location": row.name, "action": "show_on_map"}).to_string(),
+                        )];
+                    }
+                } else if jdec.intent == "party_and_friends"
+                    && !tool_acc.iter().any(|(_, tn, _)| tn == "manage_party")
+                {
+                    tool_acc = vec![(
+                        format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                        "manage_party".into(),
+                        json!({"action": "explain_and_status"}).to_string(),
+                    )];
+                } else if jdec.intent == "ship_capabilities_or_fitment"
+                    && !tool_acc.iter().any(|(_, tn, _)| tn == "query_ship_capabilities")
+                {
+                    let sh = extract_ship_mention(utterance, ctx).unwrap_or_else(|| active_ship_ctx.clone());
+                    if !sh.is_empty() {
+                        tool_acc = vec![(
+                            format!("call_jev_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                            "query_ship_capabilities".into(),
+                            json!({"ship_name": sh}).to_string(),
+                        )];
+                    }
+                }
+            }
+        }
+    }
+
+    if allow_tools {
         if let Some((fb_name, fb_args)) = should_force_incompat_check(utterance, ctx)
             .or_else(|| should_force_hangar_lifecycle_tool(utterance, ctx))
         {
@@ -6734,6 +7301,9 @@ pub async fn process_chat_turn(
                 | "plan_industrial_operation"
                 | "plan_quantum_route"
                 | "analyze_combat_threat"
+                | "inspect_universe_location"
+                | "query_ship_capabilities"
+                | "manage_party"
         )
     };
 
@@ -7056,6 +7626,7 @@ pub async fn process_chat_turn(
             "saved_memories": [],
             "ui_commands": ui_commands,
             "pending_confirmations": pending,
+            "jev_decision": jev_decision,
         });
         let _ = tx.send(("done".into(), done_payload.clone()));
         return done_payload;
@@ -7069,6 +7640,7 @@ pub async fn process_chat_turn(
         "saved_memories": [],
         "ui_commands": ui_commands,
         "pending_confirmations": pending,
+        "jev_decision": jev_decision,
     })
 }
 

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { Crosshair, Minus, Navigation, Plus, RotateCcw, Skull, Users, X } from "lucide-react";
-import { AllyShipState, DeathMarker, HoloRouteDescriptor, ShipTelemetry } from "../types";
+import { Crosshair, MapPin, Minus, Navigation, Plus, RotateCcw, Skull, Users, X } from "lucide-react";
+import { AllyShipState, DeathMarker, HoloLocationDossier, HoloRouteDescriptor, ShipTelemetry } from "../types";
 import {
   attachWebGLContextGuards,
   createSafeWebGLRenderer,
@@ -18,6 +18,7 @@ export interface HologramCommand {
     | "focus_self"
     | "focus_ally"
     | "focus_planet"
+    | "focus_location"
     | "switch_system"
     | "focus_corpse"
     | "plot_route"
@@ -30,6 +31,7 @@ export interface HologramCommand {
   steps?: number;
   view_mode?: "fleet" | "ship";
   route?: HoloRouteDescriptor;
+  location_info?: HoloLocationDossier;
 }
 
 interface HoloDeck3DProps {
@@ -484,6 +486,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   const [viewMode, setViewMode] = useState<"fleet" | "ship">("fleet");
   const [activeSystem, setActiveSystem] = useState<StarSystemKey>(() => inferSystemForPlanet(ship.planet) || "Stanton");
   const [activeRoute, setActiveRoute] = useState<HoloRouteDescriptor | null>(null);
+  const [activeLocation, setActiveLocation] = useState<HoloLocationDossier | null>(null);
   const [focusLabel, setFocusLabel] = useState<string>("STANTON SYSTEM OVERVIEW");
   const [zoomBand, setZoomBand] = useState<string>("SYSTEM");
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
@@ -630,9 +633,12 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       return;
     }
 
-    if (holoCommand.action === "focus_planet") {
+    if (holoCommand.action === "focus_planet" || holoCommand.action === "focus_location") {
       setViewMode("fleet");
-      const rawT = (holoCommand.target || "Crusader").trim();
+      if (holoCommand.location_info) {
+        setActiveLocation(holoCommand.location_info);
+      }
+      const rawT = (holoCommand.target || holoCommand.location_info?.orbit_anchor || "Crusader").trim();
       const lowT = rawT.toLowerCase();
       if (lowT === "stanton" || lowT === "pyro" || lowT === "nyx") {
         const sysName = (lowT.charAt(0).toUpperCase() + lowT.slice(1)) as StarSystemKey;
@@ -653,13 +659,38 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         levski: "Delamar",
         orison: "Crusader",
         lorville: "Hurston",
+        herston: "Hurston",
+        "everus harbor": "Hurston",
+        "everest harbor": "Hurston",
+        "baijini point": "ArcCorp",
+        baijini: "ArcCorp",
         area18: "ArcCorp",
         "new babbage": "MicroTech",
+        "port tressler": "MicroTech",
+        tressler: "MicroTech",
+        seraphim: "Crusader",
+        "seraphim station": "Crusader",
+        "grim hex": "Yela",
+        kareah: "Cellin",
+        "security post kareah": "Cellin",
+        klescher: "Aberdeen",
+        "hur-l1": "Hurston",
+        "hur-l2": "Hurston",
+        "cru-l1": "Crusader",
+        "arc-l1": "ArcCorp",
+        "mic-l1": "MicroTech",
       };
       const canonical = aliasMap[lowT] || rawT;
-      const targetSys = inferSystemForPlanet(canonical) || dataRef.current.activeSystem;
+      const explicitSys = holoCommand.location_info?.star_system;
+      const targetSys =
+        explicitSys === "Stanton" || explicitSys === "Pyro" || explicitSys === "Nyx"
+          ? explicitSys
+          : inferSystemForPlanet(canonical) || dataRef.current.activeSystem;
       setActiveSystem(targetSys);
       const sysDef = STAR_SYSTEMS[targetSys];
+      const customLbl = holoCommand.location_info?.name
+        ? `${holoCommand.location_info.name.toUpperCase()} (${targetSys.toUpperCase()})`
+        : null;
 
       const pMatch = sysDef.bodies.find(
         (p) => p.name.toLowerCase() === canonical.toLowerCase() || canonical.toLowerCase().includes(p.name.toLowerCase())
@@ -667,9 +698,9 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
       if (pMatch) {
         ctrl.focusMode = "planet";
         ctrl.focusKey = pMatch.name;
-        ctrl.desiredDist = 6.2;
+        ctrl.desiredDist = holoCommand.location_info?.kind === "space_station" ? 4.8 : 6.0;
         ctrl.desiredPitch = 0.52;
-        setFocusLabel(`${pMatch.isJumpGate ? "JUMP GATEWAY" : "ORBIT"} · ${pMatch.name.toUpperCase()} (${targetSys.toUpperCase()})`);
+        setFocusLabel(customLbl || `${pMatch.isJumpGate ? "JUMP GATEWAY" : "ORBIT"} · ${pMatch.name.toUpperCase()} (${targetSys.toUpperCase()})`);
         return;
       }
 
@@ -682,7 +713,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           ctrl.focusKey = mMatch.name;
           ctrl.desiredDist = 3.2;
           ctrl.desiredPitch = 0.48;
-          setFocusLabel(`MOON ORBIT · ${mMatch.name.toUpperCase()} (${p.name.toUpperCase()})`);
+          setFocusLabel(customLbl || `MOON ORBIT · ${mMatch.name.toUpperCase()} (${p.name.toUpperCase()})`);
           return;
         }
       }
@@ -1737,6 +1768,62 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             </div>
           )}
         </div>
+
+        {activeLocation && viewMode === "fleet" && (
+          <div className="hud-glass-card" style={{ maxWidth: 360 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+              <div>
+                <div
+                  style={{
+                    fontSize: 9,
+                    color: "#67e8f9",
+                    letterSpacing: "0.14em",
+                    textTransform: "uppercase",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                >
+                  <MapPin size={10} /> {activeLocation.kind.replace(/_/g, " ")} · {activeLocation.star_system}
+                </div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: "#ecfeff", marginTop: 2 }}>
+                  {activeLocation.name}
+                </div>
+              </div>
+              <button className="btn icon-only" onClick={() => setActiveLocation(null)} title="Dismiss Location Card">
+                <X size={11} />
+              </button>
+            </div>
+            <div style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 3 }}>
+              {activeLocation.parent_body && activeLocation.parent_body !== activeLocation.name
+                ? `${activeLocation.parent_body} · `
+                : ""}
+              Pads: {activeLocation.pad_sizes || "Standard"}
+            </div>
+            {activeLocation.services?.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 5 }}>
+                {activeLocation.services.slice(0, 5).map((svc) => (
+                  <span
+                    key={svc}
+                    style={{
+                      fontSize: 9,
+                      padding: "1px 6px",
+                      borderRadius: 999,
+                      background: "rgba(34, 211, 238, 0.14)",
+                      border: "1px solid rgba(94, 234, 212, 0.25)",
+                      color: "#a5f3fc",
+                    }}
+                  >
+                    {svc}
+                  </span>
+                ))}
+              </div>
+            )}
+            <div style={{ fontSize: 10.5, color: "#cbd5e1", marginTop: 5, lineHeight: 1.35 }}>
+              {activeLocation.summary}
+            </div>
+          </div>
+        )}
 
         {activeRoute && viewMode === "fleet" && (
           <div className="hud-glass-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>

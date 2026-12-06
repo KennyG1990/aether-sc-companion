@@ -529,35 +529,15 @@ pub fn plan_industrial_operation(
         let l = s.to_lowercase();
         l.contains("vulture") || l.contains("fortune") || l.contains("reclaimer")
     };
-    let is_vehicle_carrier_name = |s: &str| {
-        let l = s.to_lowercase();
-        [
-            "cutlass",
-            "nomad",
-            "freelancer",
-            "constellation",
-            "connie",
-            "corsair",
-            "zeus",
-            "c1",
-            "spirit",
-            "starlancer",
-            "mercury",
-            "msr",
-            "c2",
-            "m2",
-            "a2",
-            "valkyrie",
-            "asgard",
-            "400i",
-            "600i",
-            "carrack",
-            "caterpillar",
-            "polaris",
-        ]
-        .iter()
-        .any(|k| l.contains(k))
+    let carrier_info = if ship_trim.is_empty() {
+        None
+    } else {
+        crate::integrations::carrier_fitment::classify_industrial_carrier(ship_trim)
     };
+    let is_ship_and_vehicle_carrier = carrier_info
+        .map(|(cls, _, _, _)| cls == "SHIP_AND_VEHICLE_CARRIER")
+        .unwrap_or(false);
+    let is_vehicle_carrier = carrier_info.is_some();
 
     let region_node = if !system_hint.trim().is_empty() {
         resolve_astro_node(system_hint, "crusader")
@@ -606,13 +586,36 @@ pub fn plan_industrial_operation(
                 "READY_SURFACE_MINER",
                 format!("{ship_trim} is set for surface gem mining — load it into a vehicle carrier (Cutlass, Nomad, or C1) before heading planetside for Hadanite."),
             )
+        } else if is_ship_and_vehicle_carrier {
+            let (_, disp, status, pads_note) = carrier_info.unwrap();
+            let concept_note = if status == "in_concept" {
+                " (note: in-concept carrier — check active LIVE/loaner hull)"
+            } else {
+                ""
+            };
+            let hangar_note = if let Some(ref miner) = owned_ship_miner {
+                format!("dock your hangar {miner} aboard")
+            } else {
+                "dock a rented/owned MISC Prospector (~51k aUEC/day) or Drake Golem aboard".to_string()
+            };
+            let roc_note = if let Some(ref roc) = owned_surface_miner {
+                format!("and load your {roc}")
+            } else {
+                "plus Greycat ROCs (~4.5k aUEC/day) in the vehicle bay".to_string()
+            };
+            (
+                "READY_FLEET_CARRIER",
+                format!(
+                    "{disp}{concept_note} is a mobile carrier ({pads_note}) — {hangar_note} {roc_note} for multi-run ore/Hadanite hauling."
+                ),
+            )
         } else if let Some(ref miner) = owned_ship_miner {
             (
                 "SWITCH_TO_HANGAR_MINER",
                 format!("Your active {ship_trim} has no mining laser, but you already own a {miner} in your hangar — pull the {miner} from ASOP and run that instead."),
             )
         } else if let Some(ref roc) = owned_surface_miner {
-            if is_vehicle_carrier_name(ship_trim) {
+            if is_vehicle_carrier {
                 (
                     "READY_ROC_CARRIER",
                     format!("Load your hangar {roc} directly into your {ship_trim} bay for high-margin Hadanite surface runs, or rent a Prospector (~51k aUEC/day) for asteroid ore."),
@@ -623,10 +626,10 @@ pub fn plan_industrial_operation(
                     format!("Your active {ship_trim} isn't a mining hull; pull your {roc} (with a carrier) or rent a MISC Prospector (~51k aUEC/day) at a Refinery Deck."),
                 )
             }
-        } else if is_vehicle_carrier_name(ship_trim) {
+        } else if is_vehicle_carrier {
             (
                 "NEEDS_MINER_OR_ROC",
-                format!("{ship_trim} cannot ship-mine directly, but it fits a Greycat ROC (~4.5k aUEC/day rental) for Hadanite gem runs, or rent a MISC Prospector (~51k aUEC/day) at a Refinery Deck."),
+                format!("{ship_trim} cannot ship-mine directly, but its bay carries a Greycat ROC / ATLS GEO (~4.5k aUEC/day rental) for Hadanite gem runs — or rent a MISC Prospector (~51k aUEC/day) at a Refinery Deck."),
             )
         } else {
             (
@@ -811,6 +814,22 @@ pub fn plan_industrial_operation(
                 format!("{ship_trim} is salvage-ready (fit dual Abrade heads for fast wide-beam RMC scraping — stack 12 SCU grid + 13 SCU buffer before selling)."),
             )
         }
+    } else if is_ship_and_vehicle_carrier {
+        let (_, disp, status, pads_note) = carrier_info.unwrap();
+        let concept_note = if status == "in_concept" {
+            " (in-concept hull — verify LIVE/loaner status)"
+        } else {
+            ""
+        };
+        let salv_note = if let Some(ref salv) = owned_salvager {
+            format!("carry your hangar {salv} aboard and offload scraped RMC SCU boxes directly onto your large cargo deck")
+        } else {
+            "stage a Drake Vulture or MISC Fortune on your carrier pad/hangar to offload scraped RMC into your bulk cargo grid".to_string()
+        };
+        (
+            "READY_FLEET_CARRIER",
+            format!("{disp}{concept_note} cannot scrape hull panels by itself, but ({pads_note}) — {salv_note}."),
+        )
     } else if let Some(ref salv) = owned_salvager {
         (
             "SWITCH_TO_HANGAR_SALVAGER",

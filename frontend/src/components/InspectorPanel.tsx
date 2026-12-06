@@ -84,6 +84,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [openRouterModel, setOpenRouterModel] = useState("anthropic/claude-3.7-sonnet");
   const [openRouterCustomModel, setOpenRouterCustomModel] = useState("");
   const [openRouterKey, setOpenRouterKey] = useState("");
+  const [jevEnabled, setJevEnabled] = useState(true);
+  const [jevModel, setJevModel] = useState("typesafe/jev-1.14");
+  const [jevTesting, setJevTesting] = useState(false);
+  const [jevTestNotice, setJevTestNotice] = useState<string | null>(null);
   const [player2Url, setPlayer2Url] = useState("http://127.0.0.1:4315");
   const [player2ModId, setPlayer2ModId] = useState("01a21115-8912-7b68-a847-f7b8e80a6afc");
 
@@ -200,6 +204,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       setScExePath(config.star_citizen_exe_path || config.game_link?.exe_path || "");
       setWakeWordEnabled(config.wake_word_enabled);
       setSpotifyClientId(config.spotify_client_id || "");
+      setJevEnabled(config.jev_enabled ?? true);
+      setJevModel(config.jev_model || "typesafe/jev-1.14");
       setPersonaDraft(config.persona);
       if (config.clock) setClockInfo(config.clock);
     }
@@ -693,6 +699,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       telemetry_mode: telemetryMode,
       star_citizen_exe_path: scExePath.trim(),
       wake_word_enabled: wakeWordEnabled,
+      jev_enabled: jevEnabled,
+      jev_model: jevModel.trim() || "typesafe/jev-1.14",
     };
     if (openRouterKey.trim()) patch.openrouter_api_key = openRouterKey.trim();
     if (elevenKey.trim()) patch.elevenlabs_api_key = elevenKey.trim();
@@ -1723,6 +1731,111 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                 </>
               )}
+
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  background: "rgba(6, 28, 34, 0.72)",
+                  border: "1px solid rgba(56, 189, 248, 0.28)",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, margin: 0, cursor: "pointer", fontSize: 11.5, color: "#e2e8f0" }}>
+                    <input
+                      type="checkbox"
+                      checked={jevEnabled}
+                      onChange={(e) => setJevEnabled(e.target.checked)}
+                    />
+                    <strong>Parallel Jev Intent Router (OpenRouter Decisions)</strong>
+                  </label>
+                  <button
+                    className="btn"
+                    type="button"
+                    disabled={jevTesting}
+                    style={{ fontSize: 10, padding: "3px 9px" }}
+                    onClick={async () => {
+                      setJevTesting(true);
+                      setJevTestNotice(null);
+                      try {
+                        if (openRouterKey.trim()) {
+                          await onSaveConfig({
+                            openrouter_api_key: openRouterKey.trim(),
+                            jev_enabled: jevEnabled,
+                            jev_model: jevModel.trim() || "typesafe/jev-1.14",
+                          });
+                          setOpenRouterKey("");
+                        }
+                        const res = await fetch("/api/llm/jev/test", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ utterance: "Hey Aether, show me Everus Harbor" }),
+                        });
+                        const data = await res.json();
+                        if (data.ok && data.decision) {
+                          setJevTestNotice(
+                            `Jev OK (${data.decision.latency_ms}ms): "${data.decision.intent}" (${Math.round((data.decision.confidence || 0) * 100)}% conf)`
+                          );
+                        } else {
+                          setJevTestNotice(data.error || "Jev test returned no decision.");
+                        }
+                      } catch {
+                        setJevTestNotice("Network error reaching /api/llm/jev/test.");
+                      } finally {
+                        setJevTesting(false);
+                      }
+                    }}
+                  >
+                    {jevTesting ? "TESTING..." : "TEST JEV"}
+                  </button>
+                </div>
+                <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.4 }}>
+                  Runs TypeSafe Jev (<code>/api/alpha/decisions</code>) in parallel with Player2 or OpenRouter to lock
+                  intent routing (locations, carrier fitment, power, party) without replacing your spoken LLM.
+                </div>
+                {jevEnabled && (
+                  <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+                    <div className="field-group" style={{ marginBottom: 0 }}>
+                      <label>Jev Decision Model</label>
+                      <input
+                        className="text-input"
+                        value={jevModel}
+                        onChange={(e) => setJevModel(e.target.value)}
+                        placeholder="typesafe/jev-1.14 or ~typesafe/jev-latest"
+                      />
+                    </div>
+                    {provider !== "openrouter" && (
+                      <div className="field-group" style={{ marginBottom: 0 }}>
+                        <label>
+                          OpenRouter Key for Parallel Jev{" "}
+                          <span style={{ color: config?.openrouter_api_key_set ? "#6ee7b7" : "#fbbf24" }}>
+                            ({config?.openrouter_api_key_set ? "KEY SAVED · DPAPI" : "Required for Jev calls"})
+                          </span>
+                        </label>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <input
+                            className="text-input"
+                            style={{ flex: 1, minWidth: 180 }}
+                            type="password"
+                            placeholder="sk-or-v1-... (keeps Player2 as spoken LLM)"
+                            value={openRouterKey}
+                            onChange={(e) => setOpenRouterKey(e.target.value)}
+                          />
+                          <button className="btn active" type="button" onClick={startOpenRouterOAuth}>
+                            OPENROUTER OAUTH
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {jevTestNotice && (
+                      <div style={{ fontSize: 10.5, color: jevTestNotice.startsWith("Jev OK") ? "#6ee7b7" : "#fca5a5" }}>
+                        {jevTestNotice}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="card">
