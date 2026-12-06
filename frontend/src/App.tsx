@@ -50,7 +50,7 @@ const PartyModal = lazy(() =>
 const PowerModal = lazy(() =>
   import("./components/PowerModal").then((m) => ({ default: m.PowerModal }))
 );
-import { InputSource, parseWakeWord } from "./utils/wakeWord";
+import { InputSource, isStopSpeechCommand, parseWakeWord, TranscriptMeta } from "./utils/wakeWord";
 import { AetherMicController } from "./utils/voiceCapture";
 import {
   AetherConfigData,
@@ -208,7 +208,7 @@ export default function App() {
   const [showPersonaModal, setShowPersonaModal] = useState(false);
 
   const micControllerRef = useRef<AetherMicController | null>(null);
-  const sendMessageRef = useRef<(text: string, source?: InputSource) => void>(() => {});
+  const sendMessageRef = useRef<(text: string, source?: InputSource, meta?: TranscriptMeta) => void>(() => {});
   const applyUiCommandRef = useRef<(cmd: any) => void>(() => {});
   const holoCmdSeqRef = useRef<number>(1);
   const shipyardCmdSeqRef = useRef<number>(1);
@@ -221,6 +221,9 @@ export default function App() {
   const ttsQueueRef = useRef<string[]>([]);
   const ttsPlayingRef = useRef<boolean>(false);
   const ttsEnabledRef = useRef<boolean>(true);
+  const speechGenRef = useRef<number>(0);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const ttsFetchAbortRef = useRef<AbortController | null>(null);
   const calibratingRef = useRef<boolean>(false);
   const calStripTimerRef = useRef<number | null>(null);
   const handsFreeListeningRef = useRef<boolean>(false);
@@ -271,12 +274,22 @@ export default function App() {
 
   useEffect(() => {
     const controller = new AetherMicController({
-      isAiSpeaking: () => ttsPlayingRef.current,
+      isAiSpeaking: () => ttsPlayingRef.current || busyRef.current,
+      getAiAudioLevel: () => audioLevelRef.current,
+      getBargeInSettings: () => ({
+        enabled: configRef.current?.barge_in_enabled ?? true,
+        holdMs: configRef.current?.barge_in_hold_ms ?? 1200,
+        sensitivityPct: configRef.current?.barge_in_sensitivity_pct ?? 55,
+      }),
+      onBargeIn: () => {
+        hardInterruptSpeechAndStream(false);
+        setSubtitleMeta("INTERRUPTED // LISTENING");
+      },
       onMicLevel: (lvl) => setMicLevel(lvl),
       onStateChange: (st) => setMicStatus(st),
-      onTranscript: (text, source) => {
+      onTranscript: (text, source, meta) => {
         if (text.trim()) {
-          sendMessageRef.current(text.trim(), source);
+          sendMessageRef.current(text.trim(), source, meta);
         }
       },
       onError: (msg) => {
@@ -292,7 +305,22 @@ export default function App() {
     };
   }, []);
 
-  const openWakeWindow = (ms = 18000) => {
+  const closeWakeWindow = () => {
+    if (wakeTimerRef.current) {
+      clearTimeout(wakeTimerRef.current);
+      wakeTimerRef.current = null;
+    }
+    wakeWindowRef.current = false;
+    setWakeWindowActive(false);
+  };
+
+  const openWakeWindow = (msOverride?: number) => {
+    const followMs = Math.max(0, (configRef.current?.wake_followup_sec ?? 6) * 1000);
+    const ms = msOverride !== undefined ? msOverride : followMs;
+    if (ms <= 0) {
+      closeWakeWindow();
+      return;
+    }
     wakeWindowRef.current = true;
     setWakeWindowActive(true);
     if (wakeTimerRef.current) clearTimeout(wakeTimerRef.current);
@@ -352,16 +380,26 @@ export default function App() {
     }).catch(() => undefined);
   };
 
-  const playElevenLabsAudio = async (text: string): Promise<boolean> => {
+  const playElevenLabsAudio = async (
+    text: string,
+    gen: number
+  ): Promise<"played" | "aborted" | "failed"> => {
+    if (speechGenRef.current !== gen) return "aborted";
+    const ac = new AbortController();
+    ttsFetchAbortRef.current = ac;
     try {
       const res = await fetch("/api/tts/speak", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text }),
+        signal: ac.signal,
       });
-      if (!res.ok) return false;
+      if (ttsFetchAbortRef.current === ac) ttsFetchAbortRef.current = null;
+      if (speechGenRef.current !== gen || ac.signal.aborted) return "aborted";
+      if (!res.ok) return "failed";
       const blob = await res.blob();
-      if (!blob || blob.size < 100) return false;
+      if (speechGenRef.current !== gen || ac.signal.aborted) return "aborted";
+      if (!blob || blob.size < 100) return "failed";
 
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
@@ -453,15 +491,22 @@ export default function App() {
         // Plain playback fallback
       }
 
-      return await new Promise<boolean>((resolve) => {
+      if (speechGenRef.current !== gen) {
+        if (rafId) cancelAnimationFrame(rafId);
+        URL.revokeObjectURL(url);
+        return "aborted";
+      }
+
+      return await new Promise<"played" | "aborted" | "failed">((resolve) => {
         let settled = false;
         setSpeaking(true);
-        const cleanup = (ok: boolean) => {
+        const cleanup = (outcome: "played" | "aborted" | "failed") => {
           if (settled) return;
           settled = true;
           activeAudioCleanupRef.current = null;
           if (rafId) cancelAnimationFrame(rafId);
-          if (ok && useRadioDsp && audioCtxRef.current) {
+          const effective = speechGenRef.current !== gen ? "aborted" : outcome;
+          if (effective === "played" && useRadioDsp && audioCtxRef.current) {
             try {
               const ctx = audioCtxRef.current;
               const osc = ctx.createOscillator();
@@ -496,20 +541,30 @@ export default function App() {
           audioFreqRef.current = null;
           setSpeaking(false);
           URL.revokeObjectURL(url);
-          resolve(ok);
+          resolve(effective);
         };
-        activeAudioCleanupRef.current = () => cleanup(false);
-        audio.onended = () => cleanup(true);
-        audio.onerror = () => cleanup(false);
-        audio.play().catch(() => cleanup(false));
+        activeAudioCleanupRef.current = () => cleanup("aborted");
+        audio.onended = () => cleanup("played");
+        audio.onerror = () => cleanup(speechGenRef.current !== gen ? "aborted" : "failed");
+        audio.play().catch(() => cleanup(speechGenRef.current !== gen ? "aborted" : "failed"));
       });
     } catch {
-      return false;
+      if (ttsFetchAbortRef.current === ac) ttsFetchAbortRef.current = null;
+      return speechGenRef.current !== gen || ac.signal.aborted ? "aborted" : "failed";
     }
   };
 
   const stopSpeechAndClearQueue = () => {
     ttsQueueRef.current = [];
+    ttsPlayingRef.current = false;
+    if (ttsFetchAbortRef.current) {
+      try {
+        ttsFetchAbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+      ttsFetchAbortRef.current = null;
+    }
     if (activeAudioCleanupRef.current) {
       activeAudioCleanupRef.current();
     }
@@ -526,35 +581,60 @@ export default function App() {
     setSpeaking(false);
   };
 
+  const hardInterruptSpeechAndStream = (closeFollowup: boolean = false) => {
+    speechGenRef.current += 1;
+    if (chatAbortRef.current) {
+      try {
+        chatAbortRef.current.abort();
+      } catch {
+        // ignore
+      }
+      chatAbortRef.current = null;
+    }
+    stopSpeechAndClearQueue();
+    busyRef.current = false;
+    setBusy(false);
+    if (closeFollowup) {
+      closeWakeWindow();
+    }
+  };
+
   const drainSpeechQueue = async () => {
     if (ttsPlayingRef.current) return;
+    const gen = speechGenRef.current;
     ttsPlayingRef.current = true;
     if (wakeWindowRef.current) pauseWakeWindowTimer();
     setDuckingState(true);
     try {
-      while (ttsQueueRef.current.length > 0) {
+      while (ttsQueueRef.current.length > 0 && speechGenRef.current === gen) {
         const nextText = ttsQueueRef.current.shift();
-        if (!nextText || !ttsEnabledRef.current) continue;
-        const played = await playElevenLabsAudio(nextText);
-        if (!played && ttsEnabledRef.current) {
+        if (!nextText || !ttsEnabledRef.current || speechGenRef.current !== gen) continue;
+        const outcome = await playElevenLabsAudio(nextText, gen);
+        if (outcome === "aborted" || speechGenRef.current !== gen) {
+          break;
+        }
+        if (outcome === "failed" && ttsEnabledRef.current && speechGenRef.current === gen) {
           await browserSpeakFallback(nextText);
         }
       }
     } finally {
-      setDuckingState(false);
-      ttsPlayingRef.current = false;
-      setSpeaking(false);
-      audioLevelRef.current = 0;
-      audioFreqRef.current = null;
-      // Start fresh 18s conversational follow-up window AFTER Aether finishes speaking!
-      if (wakeWindowRef.current) {
-        openWakeWindow(18000);
+      if (speechGenRef.current === gen) {
+        setDuckingState(false);
+        ttsPlayingRef.current = false;
+        setSpeaking(false);
+        audioLevelRef.current = 0;
+        audioFreqRef.current = null;
+        // Start configurable conversational follow-up window AFTER Aether finishes speaking!
+        if (wakeWindowRef.current) {
+          openWakeWindow();
+        }
       }
     }
   };
 
-  const speak = (text: string) => {
+  const speak = (text: string, genOverride?: number) => {
     if (!ttsEnabledRef.current || !text.trim()) return;
+    if (genOverride !== undefined && genOverride !== speechGenRef.current) return;
     ttsQueueRef.current.push(text.trim());
     void drainSpeechQueue();
   };
@@ -782,6 +862,7 @@ export default function App() {
             const ctrl = micControllerRef.current;
             if (ctrl) {
               if (data.pressed) {
+                hardInterruptSpeechAndStream(false);
                 setHandsFreeListening(false);
                 void ctrl.startPushToTalk().then((ok) => setListening(ok));
               } else {
@@ -890,16 +971,43 @@ export default function App() {
     }
   }, [fleet]);
 
-  const sendMessage = async (rawText: string, source: InputSource = "typed") => {
-    if (busyRef.current) return;
+  const sendMessage = async (
+    rawText: string,
+    source: InputSource = "typed",
+    meta?: TranscriptMeta
+  ) => {
     const activeCfg = configRef.current;
     const aiName = activeCfg?.persona?.ai_name || "Aether";
     const pilotName = activeCfg?.persona?.pilot_name || "Commander";
     const wakeEnabled = activeCfg?.wake_word_enabled ?? true;
 
-    const parsed = parseWakeWord(rawText, aiName, wakeEnabled, wakeWindowRef.current, source);
+    // 1. Instant Stop / Silence / Abort Command: stop AI talking immediately with zero extra chatter
+    if (isStopSpeechCommand(rawText, aiName)) {
+      hardInterruptSpeechAndStream(true);
+      setSubtitle("");
+      setSubtitleMeta("VOICE MUTED // STANDING BY");
+      return;
+    }
+
+    // 2. Short sub-threshold burst checked while AI was speaking:
+    //    Only allow through if the pilot explicitly addressed the AI by wake word!
+    if (meta?.shortBargeCheck) {
+      const wakeHit = parseWakeWord(rawText, aiName, true, false, "wake_vad");
+      if (!wakeHit.matched) {
+        return;
+      }
+    }
+
+    // 3. After sustained speech barge-in while wake-word gate is ON, require explicit wake word
+    //    so talking to a buddy for 2-3s stops AETHER without generating a reply to buddy chatter.
+    const inActiveWin = meta?.bargedIn && wakeEnabled ? false : wakeWindowRef.current;
+    const parsed = parseWakeWord(rawText, aiName, wakeEnabled, inActiveWin, source);
     if (!parsed.matched) {
       if (source === "wake_vad") {
+        if (meta?.bargedIn) {
+          closeWakeWindow();
+          setSubtitleMeta(`IGNORED BUDDY CHATTER (“${rawText.trim().slice(0, 36)}”)`);
+        }
         setLastIgnoredSpeech(rawText);
         if (ignoredTimerRef.current) clearTimeout(ignoredTimerRef.current);
         ignoredTimerRef.current = window.setTimeout(() => {
@@ -915,23 +1023,32 @@ export default function App() {
       ignoredTimerRef.current = null;
     }
 
+    // Cancel any in-flight stream or TTS before starting this new valid command
+    hardInterruptSpeechAndStream(false);
+    const turnGen = speechGenRef.current;
+
     if (parsed.kind === "wake_only") {
-      openWakeWindow(18000);
+      const wakeMs = Math.max(4000, (configRef.current?.wake_followup_sec ?? 6) * 1000);
+      openWakeWindow(wakeMs);
       const reply = `${pilotName}?`;
       setSubtitle(reply);
       setSubtitleMeta(`LISTENING TO ${pilotName.toUpperCase()}`);
-      speak(reply);
+      speak(reply, turnGen);
       return;
     }
 
+    const followSec = configRef.current?.wake_followup_sec ?? 6;
     const maintainWakeWindow =
-      source === "wake_vad" || handsFreeListeningRef.current || wakeWindowRef.current;
+      followSec > 0 && (source === "wake_vad" || handsFreeListeningRef.current || wakeWindowRef.current);
     if (maintainWakeWindow) {
-      // Keep conversation window open while Aether thinks & speaks; start 18s countdown AFTER he finishes talking!
+      // Keep conversation window open while Aether thinks & speaks; start countdown AFTER talking!
       pauseWakeWindowTimer();
+    } else if (source === "wake_vad" && followSec <= 0) {
+      closeWakeWindow();
     }
-    stopSpeechAndClearQueue();
     setShowCalStrip(false);
+    const chatAc = new AbortController();
+    chatAbortRef.current = chatAc;
     busyRef.current = true;
     setBusy(true);
     setSubtitleMeta(source === "typed" ? `YOU: “${parsed.command}”` : `HEARD: “${parsed.command}”`);
@@ -943,8 +1060,12 @@ export default function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message: parsed.command }),
+        signal: chatAc.signal,
       });
 
+      if (chatAc.signal.aborted || speechGenRef.current !== turnGen) {
+        return;
+      }
       if (!res.ok || !res.body) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -954,12 +1075,22 @@ export default function App() {
       let buf = "";
 
       while (true) {
+        if (chatAc.signal.aborted || speechGenRef.current !== turnGen) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          return;
+        }
         const { done, value } = await reader.read();
         if (done) break;
+        if (chatAc.signal.aborted || speechGenRef.current !== turnGen) return;
         buf += decoder.decode(value, { stream: true });
 
         let splitIdx: number;
         while ((splitIdx = buf.indexOf("\n\n")) !== -1) {
+          if (chatAc.signal.aborted || speechGenRef.current !== turnGen) return;
           const rawBlock = buf.slice(0, splitIdx).trim();
           buf = buf.slice(splitIdx + 2);
           if (!rawBlock) continue;
@@ -978,7 +1109,7 @@ export default function App() {
               setSubtitle(cleanDisplaySubtitle(payload.text));
             } else if (evName === "sentence" && typeof payload.text === "string" && payload.text.trim()) {
               spokeAnySentence = true;
-              speak(payload.text);
+              speak(payload.text, turnGen);
             } else if (evName === "ui_command") {
               applyUiCommand(payload);
             } else if (evName === "done") {
@@ -992,7 +1123,7 @@ export default function App() {
               );
               if (!spokeAnySentence && payload.reply) {
                 spokeAnySentence = true;
-                speak(payload.reply);
+                speak(payload.reply, turnGen);
               }
               setRefreshTick((t) => t + 1);
             }
@@ -1001,15 +1132,23 @@ export default function App() {
           }
         }
       }
-    } catch {
+    } catch (err: any) {
+      if (err?.name === "AbortError" || chatAc.signal.aborted || speechGenRef.current !== turnGen) {
+        return;
+      }
       setSubtitle("Backend link offline — verify AETHER is running.");
       setSubtitleMeta("DISCONNECTED");
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      // If TTS is muted or nothing was spoken during a wake session, start the 18s follow-up countdown right away
-      if (maintainWakeWindow && !ttsPlayingRef.current && ttsQueueRef.current.length === 0) {
-        openWakeWindow(18000);
+      if (chatAbortRef.current === chatAc) {
+        chatAbortRef.current = null;
+      }
+      if (speechGenRef.current === turnGen) {
+        busyRef.current = false;
+        setBusy(false);
+        // If TTS is muted or nothing was spoken during a wake session, start follow-up countdown right away
+        if (maintainWakeWindow && !ttsPlayingRef.current && ttsQueueRef.current.length === 0) {
+          openWakeWindow();
+        }
       }
     }
   };
@@ -1131,9 +1270,21 @@ export default function App() {
 
   applyUiCommandRef.current = applyUiCommand;
 
-  sendMessageRef.current = (txt: string, source: InputSource = "typed") => {
-    void sendMessage(txt, source);
+  sendMessageRef.current = (txt: string, source: InputSource = "typed", meta?: TranscriptMeta) => {
+    void sendMessage(txt, source, meta);
   };
+
+  useEffect(() => {
+    const onEscInterrupt = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      if (ttsPlayingRef.current || busyRef.current) {
+        hardInterruptSpeechAndStream(true);
+        setSubtitleMeta("VOICE MUTED (ESC)");
+      }
+    };
+    window.addEventListener("keydown", onEscInterrupt);
+    return () => window.removeEventListener("keydown", onEscInterrupt);
+  }, []);
 
   const toggleMic = async () => {
     const ctrl = micControllerRef.current;
@@ -1143,6 +1294,7 @@ export default function App() {
       await ctrl.stop();
       return;
     }
+    hardInterruptSpeechAndStream(false);
     setHandsFreeListening(false);
     const ok = await ctrl.startPushToTalk();
     setListening(ok);
@@ -1576,6 +1728,20 @@ export default function App() {
               </div>
             )}
 
+            {(subtitle || speaking || busy) && (
+              <button
+                className="subtitle-dismiss"
+                onClick={() => {
+                  hardInterruptSpeechAndStream(true);
+                  setSubtitle("");
+                  setSubtitleMeta(speaking || busy ? "VOICE MUTED // STANDING BY" : "");
+                }}
+                title={speaking || busy ? "Stop AETHER Speaking (Esc)" : "Dismiss subtitle"}
+                aria-label="Stop speech or dismiss subtitle"
+              >
+                <X size={10} />
+              </button>
+            )}
             {subtitle ? (
               <div className="subtitle-scroll-wrap">
                 <div className="subtitle-text">{subtitle}</div>
@@ -1627,12 +1793,16 @@ export default function App() {
           </ErrorBoundary>
           {(subtitle || busy) && (
             <div className="subtitle-stage stage-overlay-sub holo-sub">
-              {subtitle && (
+              {(subtitle || speaking || busy) && (
                 <button
                   className="subtitle-dismiss"
-                  onClick={() => setSubtitle("")}
-                  title="Dismiss subtitle"
-                  aria-label="Dismiss subtitle"
+                  onClick={() => {
+                    hardInterruptSpeechAndStream(true);
+                    setSubtitle("");
+                    setSubtitleMeta(speaking || busy ? "VOICE MUTED // STANDING BY" : "");
+                  }}
+                  title="Stop AETHER speaking & dismiss"
+                  aria-label="Stop speech or dismiss subtitle"
                 >
                   <X size={10} />
                 </button>
@@ -1697,12 +1867,16 @@ export default function App() {
           </ErrorBoundary>
           {(subtitle || busy) && (
             <div className="subtitle-stage stage-overlay-sub shipyard-sub">
-              {subtitle && (
+              {(subtitle || speaking || busy) && (
                 <button
                   className="subtitle-dismiss"
-                  onClick={() => setSubtitle("")}
-                  title="Dismiss subtitle"
-                  aria-label="Dismiss subtitle"
+                  onClick={() => {
+                    hardInterruptSpeechAndStream(true);
+                    setSubtitle("");
+                    setSubtitleMeta(speaking || busy ? "VOICE MUTED // STANDING BY" : "");
+                  }}
+                  title="Stop AETHER speaking & dismiss"
+                  aria-label="Stop speech or dismiss subtitle"
                 >
                   <X size={10} />
                 </button>

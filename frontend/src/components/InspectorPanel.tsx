@@ -98,6 +98,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [telemetryMode, setTelemetryMode] = useState("simulator");
   const [scExePath, setScExePath] = useState("");
   const [wakeWordEnabled, setWakeWordEnabled] = useState(true);
+  const [bargeInEnabled, setBargeInEnabled] = useState(true);
+  const [bargeInHoldMs, setBargeInHoldMs] = useState(1200);
+  const [bargeInSensitivityPct, setBargeInSensitivityPct] = useState(55);
+  const [wakeFollowupSec, setWakeFollowupSec] = useState(6);
   const [spotifyClientId, setSpotifyClientId] = useState("");
   const [spotifyTestSong, setSpotifyTestSong] = useState("Shoot to Thrill AC/DC");
   const [spotifyNotice, setSpotifyNotice] = useState<string | null>(null);
@@ -203,6 +207,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       setTelemetryMode(config.telemetry_mode);
       setScExePath(config.star_citizen_exe_path || config.game_link?.exe_path || "");
       setWakeWordEnabled(config.wake_word_enabled);
+      setBargeInEnabled(config.barge_in_enabled ?? true);
+      setBargeInHoldMs(config.barge_in_hold_ms ?? 1200);
+      setBargeInSensitivityPct(config.barge_in_sensitivity_pct ?? 55);
+      setWakeFollowupSec(config.wake_followup_sec ?? 6);
       setSpotifyClientId(config.spotify_client_id || "");
       setJevEnabled(config.jev_enabled ?? true);
       setJevModel(config.jev_model || "typesafe/jev-1.14");
@@ -699,6 +707,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       telemetry_mode: telemetryMode,
       star_citizen_exe_path: scExePath.trim(),
       wake_word_enabled: wakeWordEnabled,
+      barge_in_enabled: bargeInEnabled,
+      barge_in_hold_ms: bargeInHoldMs,
+      barge_in_sensitivity_pct: bargeInSensitivityPct,
+      wake_followup_sec: wakeFollowupSec,
       jev_enabled: jevEnabled,
       jev_model: jevModel.trim() || "typesafe/jev-1.14",
     };
@@ -1976,6 +1988,81 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   />
                   Hands-Free Voice Wake-Word Gate (Voice only — require "Hey {config?.persona.ai_name || "Aether"}"; typing &amp; PTT always send directly)
                 </label>
+              </div>
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  background: "rgba(4, 24, 28, 0.65)",
+                  border: "1px solid rgba(94, 234, 212, 0.2)",
+                  marginBottom: 10,
+                  display: "grid",
+                  gap: 8,
+                }}
+              >
+                <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", margin: 0, fontSize: 11.5, color: "#e2e8f0" }}>
+                  <input
+                    type="checkbox"
+                    checked={bargeInEnabled}
+                    onChange={(e) => setBargeInEnabled(e.target.checked)}
+                  />
+                  <strong>Voice Barge-In &amp; Instant Interrupt</strong> (speak over {config?.persona.ai_name || "Aether"} or say &ldquo;Shut up / Stop talking&rdquo; to cut speech)
+                </label>
+                {bargeInEnabled && (
+                  <>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <span style={{ fontSize: 10.5, color: "var(--text-muted)", minWidth: 165 }}>
+                        Interrupt Hold Duration: <strong style={{ color: "#5eead4" }}>{(bargeInHoldMs / 1000).toFixed(1)}s</strong>
+                      </span>
+                      <input
+                        type="range"
+                        aria-label="Interrupt Hold Duration"
+                        min={400}
+                        max={4000}
+                        step={200}
+                        value={bargeInHoldMs}
+                        onChange={(e) => setBargeInHoldMs(Number(e.target.value))}
+                        style={{ flex: 1, accentColor: "#2dd4bf" }}
+                      />
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <span style={{ fontSize: 10.5, color: "var(--text-muted)", minWidth: 165 }}>
+                        Barge-In Sensitivity: <strong style={{ color: "#5eead4" }}>{bargeInSensitivityPct}%</strong>
+                      </span>
+                      <input
+                        type="range"
+                        aria-label="Barge-In Sensitivity"
+                        min={10}
+                        max={95}
+                        step={5}
+                        value={bargeInSensitivityPct}
+                        onChange={(e) => setBargeInSensitivityPct(Number(e.target.value))}
+                        style={{ flex: 1, accentColor: "#2dd4bf" }}
+                      />
+                    </div>
+                  </>
+                )}
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <span style={{ fontSize: 10.5, color: "var(--text-muted)", minWidth: 165 }}>
+                    Post-Reply Listen Window:{" "}
+                    <strong style={{ color: wakeFollowupSec === 0 ? "#fde68a" : "#5eead4" }}>
+                      {wakeFollowupSec === 0 ? "0s (Strict Wake-Word)" : `${wakeFollowupSec}s`}
+                    </strong>
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="Post-Reply Follow-Up Window"
+                    min={0}
+                    max={20}
+                    step={2}
+                    value={wakeFollowupSec}
+                    onChange={(e) => setWakeFollowupSec(Number(e.target.value))}
+                    style={{ flex: 1, accentColor: "#2dd4bf" }}
+                  />
+                </div>
+                <div style={{ fontSize: 10, color: "var(--text-muted)", lineHeight: 1.35 }}>
+                  Speaking continuously past Hold Duration cuts AI voice cleanly; if no wake word was spoken (e.g. talking to a buddy on Discord), AETHER stays silent instead of answering. Set Follow-Up Window to 0s to always require &ldquo;Hey {config?.persona.ai_name || "Aether"}&rdquo;.
+                </div>
               </div>
               <div className="field-group">
                 <label>Star Citizen Telemetry Source</label>
