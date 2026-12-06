@@ -61,6 +61,20 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: Plasma-Feathered Gaussian Edge Blending for Holographic HUD Cards & 3D Scene Tags
+Lane: FULL | Status: SPECIFIED -> VERIFIED
+
+BASELINE: branch dev @ 2c43645 (origin/dev = origin/main = 2c43645) | live :8785 and user settings untouched; pre-existing .hud-glass-card, .holo-tag, .holo-top-controls .btn, .subtitle-stage.stage-overlay-sub, .shipyard-empty-stage, and .shipyard-callout used crisp 1px borders + unmasked rectangular backdrop-filter seams, and projected 3D planet labels could render directly behind right-hand HUD cards
+RECONCILE: searched frontend/src/components/HoloDeck3D.tsx, frontend/src/components/ShipBay3D.tsx, frontend/src/styles.css, and frontend/src/App.tsx for hud-glass-card, holo-tag, holo-bottom-hud, stage-overlay-sub, and shipyard-callout | reused existing isolation stacking and CSS custom-property structure | no capability-map delta | 3-strike: clean | hazard sweep: clean (CSS/layout-only change, zero network/spend/deletion/credential changes)
+PLAN: remove hard borders and unmasked rectangular backdrop clips across floating HoloDeck/Shipyard cards, service chips, card buttons, 3D scene labels, and overlay subtitles; replace with two-layer optical plasma (::before radial obsidian+cyan corona with hardware Gaussian blur + ::after intersected X*Y S-curve masked backdrop-filter blur) while preserving razor-sharp phosphor foreground typography; cull 3D projected labels entering .holo-bottom-hud rect and prevent activeLocation card from infringing on .holo-sub | validation: frontend npm run build, cargo test --offline, build-exe.ps1 + PE import check, isolated :8786 Chromium 1280x800 visual + style/overlap verification
+IMPLEMENT: frontend/src/components/HoloDeck3D.tsx (hudRef bounds culling for 3D labels, holo-service-chip class, interactive class on telemetry card, removed activeLocation maxWidth 360 override); frontend/src/styles.css (plasmaCloudBreathe + prefers-reduced-motion guard, borderless two-layer optical plasma on .hud-glass-card, .holo-service-chip, .hud-glass-card .btn, .subtitle-stage.stage-overlay-sub, .subtitle-dismiss, .holo-tag variants, .holo-top-controls .btn, .shipyard-empty-stage, and .shipyard-callout variants; widened .holo-sub clearance)
+VALIDATE: frontend npm run build -> exit 0 (5.04s, all chunks < 500 kB); cargo test --manifest-path backend-rs/Cargo.toml --offline -> 77 passed, 0 failed (exit 0); build-exe.ps1 -> exit 0 (dist/AETHER.exe 19.29 MB, --headless-smoke ok:true, CRT_DLL_IMPORTS=0); isolated :8786 1280x800 Chromium QA -> 0 console errors, 0 HTTP >=400, 0px overlap across all 4 .hud-glass-card cards & 7 HUD panels (38px clearance from .holo-sub to .holo-bottom-hud, 0 .holo-tag intersections), zero borders & verified ::before blur + ::after intersected-mask backdrop-filter in served stylesheet, visual inspection confirmed crisp text over smooth Gaussian plasma halos; :8786 cleaned up (LISTEN_8786=0)
+REVIEW: all requirements done (evidenced); honest visual tradeoff applied: kept foreground text unblurred and compensated contrast with obsidian Gaussian ::before cores behind text so 3D stars/planets do not wash out small HUD metrics
+CLOSE: dist/AETHER.exe built cleanly; committing & pushing source to dev and main (no GitHub Release created); suggested commit title: style(ui): blend holographic HUD cards and tags with Gaussian plasma edges
+AAR: triggers: none | sustain: separating ::before Gaussian glow from ::after intersected-mask backdrop-filter eliminates rectangular Chrome glass clipping without muddying text | improve approach: confirm Shipyard 3D callout rendering in future visual sweep if ShipBay3D is modified next | improve tools: none needed | No evidenced risk delta
+```
+
+```text
 Task: Configurable Voice Barge-In, Stop-Phrase Instant Interrupt & Buddy-Chatter Isolation
 Lane: FULL | Status: SPECIFIED -> VERIFIED
 
