@@ -141,14 +141,55 @@ pub struct ScannerSignature {
     pub overcharge_pct: f64,
 }
 
+fn default_contact_radius() -> f64 {
+    1.65
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RadarContact {
     pub contact_id: String,
+    #[serde(default)]
+    pub callsign: String,
     pub ship_name: String,
     pub hostile: bool,
+    #[serde(default)]
+    pub iff: String,
     pub bearing_clock: String,
     pub distance_m: f64,
     pub speed_mps: f64,
+    #[serde(default)]
+    pub planet: String,
+    #[serde(default)]
+    pub zone: String,
+    #[serde(default)]
+    pub orbit_angle_rad: f64,
+    #[serde(default = "default_contact_radius")]
+    pub orbit_radius: f64,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub telemetry_authority: String,
+}
+
+impl Default for RadarContact {
+    fn default() -> Self {
+        Self {
+            contact_id: String::new(),
+            callsign: String::new(),
+            ship_name: "Unknown Vessel".into(),
+            hostile: false,
+            iff: "unknown".into(),
+            bearing_clock: "12 o'clock".into(),
+            distance_m: 2500.0,
+            speed_mps: 0.0,
+            planet: "Crusader".into(),
+            zone: "Crusader Orbit".into(),
+            orbit_angle_rad: 0.75,
+            orbit_radius: 1.65,
+            locked: false,
+            telemetry_authority: "simulator".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -475,6 +516,121 @@ impl TelemetrySimulator {
             ally.orbit_angle_rad = (ally.orbit_angle_rad + 0.004) % std::f64::consts::TAU;
             ally.last_seen = self.ship.timestamp;
         }
+        for rc in &mut self.ship.radar_contacts {
+            rc.orbit_angle_rad = (rc.orbit_angle_rad + 0.0045) % std::f64::consts::TAU;
+        }
+    }
+
+    pub fn seed_f16_tactical_contacts(&mut self, authority: &str) -> Vec<String> {
+        self.ship
+            .radar_contacts
+            .retain(|c| c.telemetry_authority == "gamelog_kos");
+        let auth = if authority.trim().is_empty() {
+            "simulator"
+        } else {
+            authority.trim()
+        };
+        let tracks = vec![
+            RadarContact {
+                contact_id: "rad_f16_hostile_1".into(),
+                callsign: "BANDIT-1".into(),
+                ship_name: "NineTails F7A Hornet".into(),
+                hostile: true,
+                iff: "hostile".into(),
+                bearing_clock: "12 o'clock".into(),
+                distance_m: 1850.0,
+                speed_mps: 410.0,
+                planet: "Crusader".into(),
+                zone: "Grim HEX Asteroid Belt (Yela)".into(),
+                orbit_angle_rad: 0.72,
+                orbit_radius: 1.52,
+                locked: true,
+                telemetry_authority: auth.into(),
+            },
+            RadarContact {
+                contact_id: "rad_f16_hostile_2".into(),
+                callsign: "BANDIT-2".into(),
+                ship_name: "Drake Cutlass Blue".into(),
+                hostile: true,
+                iff: "hostile".into(),
+                bearing_clock: "2 o'clock".into(),
+                distance_m: 3100.0,
+                speed_mps: 325.0,
+                planet: "Crusader".into(),
+                zone: "Yela Belt".into(),
+                orbit_angle_rad: 1.48,
+                orbit_radius: 1.82,
+                locked: false,
+                telemetry_authority: auth.into(),
+            },
+            RadarContact {
+                contact_id: "rad_f16_friendly_1".into(),
+                callsign: "UEE-NAVY-4".into(),
+                ship_name: "Aegis Hammerhead".into(),
+                hostile: false,
+                iff: "friendly".into(),
+                bearing_clock: "9 o'clock".into(),
+                distance_m: 4400.0,
+                speed_mps: 145.0,
+                planet: "Hurston".into(),
+                zone: "Everus Harbor".into(),
+                orbit_angle_rad: 2.05,
+                orbit_radius: 1.58,
+                locked: false,
+                telemetry_authority: auth.into(),
+            },
+            RadarContact {
+                contact_id: "rad_f16_friendly_2".into(),
+                callsign: "CRUS-SEC-2".into(),
+                ship_name: "Crusader Ares Ion".into(),
+                hostile: false,
+                iff: "friendly".into(),
+                bearing_clock: "10 o'clock".into(),
+                distance_m: 3800.0,
+                speed_mps: 220.0,
+                planet: "Crusader".into(),
+                zone: "Seraphim Station".into(),
+                orbit_angle_rad: 3.35,
+                orbit_radius: 1.62,
+                locked: false,
+                telemetry_authority: auth.into(),
+            },
+            RadarContact {
+                contact_id: "rad_f16_unknown_1".into(),
+                callsign: "BOGEY-7".into(),
+                ship_name: "Unidentified Medium Signature".into(),
+                hostile: false,
+                iff: "unknown".into(),
+                bearing_clock: "1 o'clock".into(),
+                distance_m: 5900.0,
+                speed_mps: 275.0,
+                planet: "Crusader".into(),
+                zone: "Yela Asteroid Belt".into(),
+                orbit_angle_rad: 4.55,
+                orbit_radius: 2.05,
+                locked: false,
+                telemetry_authority: auth.into(),
+            },
+            RadarContact {
+                contact_id: "rad_f16_unknown_2".into(),
+                callsign: "TRACK-19".into(),
+                ship_name: "Uncorrelated FCR Brick".into(),
+                hostile: false,
+                iff: "unknown".into(),
+                bearing_clock: "5 o'clock".into(),
+                distance_m: 7200.0,
+                speed_mps: 190.0,
+                planet: "Hurston".into(),
+                zone: "HUR-L1 Corridor".into(),
+                orbit_angle_rad: 5.15,
+                orbit_radius: 2.12,
+                locked: false,
+                telemetry_authority: auth.into(),
+            },
+        ];
+        let ids: Vec<String> = tracks.iter().map(|t| t.contact_id.clone()).collect();
+        self.ship.radar_contacts.extend(tracks);
+        ids
     }
 
     pub fn trigger_scenario(&mut self, scenario: &str) -> String {
@@ -488,6 +644,24 @@ impl TelemetrySimulator {
                 self.ship.hull_pct = 86.0;
                 self.ship.zone = "Yela Asteroid Belt".into();
                 self.ship.planet = "Crusader".into();
+                if self.ship.radar_contacts.is_empty() {
+                    self.ship.radar_contacts.push(RadarContact {
+                        contact_id: "rad_ambush_1".into(),
+                        callsign: "BANDIT-1".into(),
+                        ship_name: "NineTails F7A Hornet".into(),
+                        hostile: true,
+                        iff: "hostile".into(),
+                        bearing_clock: "12 o'clock".into(),
+                        distance_m: 1450.0,
+                        speed_mps: 430.0,
+                        planet: "Crusader".into(),
+                        zone: "Yela Asteroid Belt".into(),
+                        orbit_angle_rad: 0.72,
+                        orbit_radius: 1.52,
+                        locked: true,
+                        telemetry_authority: "simulator".into(),
+                    });
+                }
                 "Simulated hostile pirate ambush — front shields dropped to 18%, under fire!".into()
             }
             "low_fuel" => {
@@ -526,6 +700,24 @@ impl TelemetrySimulator {
                     distance_m: 1800.0,
                     closing_speed_mps: 490.0,
                 }];
+                if self.ship.radar_contacts.is_empty() {
+                    self.ship.radar_contacts.push(RadarContact {
+                        contact_id: "rad_lock_1".into(),
+                        callsign: "BANDIT-1".into(),
+                        ship_name: "NineTails F7A Hornet".into(),
+                        hostile: true,
+                        iff: "hostile".into(),
+                        bearing_clock: "4 o'clock".into(),
+                        distance_m: 1800.0,
+                        speed_mps: 490.0,
+                        planet: self.ship.planet.clone(),
+                        zone: self.ship.zone.clone(),
+                        orbit_angle_rad: 1.05,
+                        orbit_radius: 1.56,
+                        locked: true,
+                        telemetry_authority: "simulator".into(),
+                    });
+                }
                 "Simulated enemy missile lock on your 4 o'clock.".into()
             }
             "mining_scan" => {
@@ -563,13 +755,30 @@ impl TelemetrySimulator {
                 self.ship.alert_level = "CAUTION".into();
                 self.ship.radar_contacts = vec![RadarContact {
                     contact_id: "rad_sim_1".into(),
+                    callsign: "BANDIT-1".into(),
                     ship_name: "Drake Cutlass Blue".into(),
                     hostile: true,
+                    iff: "hostile".into(),
                     bearing_clock: "2 o'clock".into(),
                     distance_m: 2600.0,
                     speed_mps: 320.0,
+                    planet: self.ship.planet.clone(),
+                    zone: self.ship.zone.clone(),
+                    orbit_angle_rad: 0.85,
+                    orbit_radius: 1.55,
+                    locked: true,
+                    telemetry_authority: "simulator".into(),
                 }];
                 "Simulated hostile Drake Cutlass Blue radar contact at 2 o'clock.".into()
+            }
+            "f16_iff_demo" | "tactical_contacts" => {
+                let _ = self.seed_f16_tactical_contacts("simulator");
+                "Seeded F-16 HSD/FCR IFF contacts (Hostile Red, Friendly Blue, Unknown Yellow).".into()
+            }
+            "clear_contacts" => {
+                self.ship.radar_contacts.clear();
+                self.ship.radar_locks.clear();
+                "Cleared tactical radar contacts.".into()
             }
             "incoming_call" => {
                 self.ship.incoming_calls = vec![IncomingCall {

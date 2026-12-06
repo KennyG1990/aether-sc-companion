@@ -198,6 +198,14 @@ impl ProactiveTriggerEngine {
         }
     }
 
+    pub fn mark_radar_seen(&mut self, ids: &[String]) {
+        for id in ids {
+            if !id.trim().is_empty() {
+                self.seen_radar_ids.insert(id.clone());
+            }
+        }
+    }
+
     fn can_fire(&mut self, key: &str, now: f64, cooldown_override: Option<f64>) -> bool {
         let cd = cooldown_override.unwrap_or(self.cooldown_seconds);
         let last = self.last_fired.get(key).copied().unwrap_or(0.0);
