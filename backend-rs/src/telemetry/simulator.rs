@@ -358,6 +358,14 @@ pub struct AllyShipState {
     #[serde(default)]
     pub incapacitated: bool,
     pub shard_id: String,
+    #[serde(default)]
+    pub kos_alert_handle: String,
+    #[serde(default)]
+    pub rally_planet: String,
+    #[serde(default)]
+    pub rally_zone: String,
+    #[serde(default)]
+    pub rally_note: String,
     pub last_seen: f64,
     pub relay_source: String,
 }
@@ -398,6 +406,10 @@ impl Default for AllyShipState {
             incoming_missile: false,
             incapacitated: false,
             shard_id: String::new(),
+            kos_alert_handle: String::new(),
+            rally_planet: String::new(),
+            rally_zone: String::new(),
+            rally_note: String::new(),
             last_seen: now_epoch(),
             relay_source: "simulated".into(),
         }

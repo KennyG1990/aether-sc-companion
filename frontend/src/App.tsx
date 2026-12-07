@@ -67,6 +67,8 @@ import {
   PendingConfirmation,
   PendingPartyInvite,
   PersonaProfile,
+  RallyPinData,
+  RefineryJobItem,
   ShipTelemetry,
   ShipyardCommand,
   TelemetryEvent,
@@ -173,6 +175,8 @@ export default function App() {
   } | null>(null);
   const [lastDeath, setLastDeath] = useState<DeathMarker | null>(null);
   const [localShard, setLocalShard] = useState<string>("");
+  const [rallyPin, setRallyPin] = useState<RallyPinData | null>(null);
+  const [refineryJobs, setRefineryJobs] = useState<RefineryJobItem[]>([]);
   const [serverStall, setServerStall] = useState<{ active: boolean; elapsed_sec: number; reason: string } | null>(null);
   const [config, setConfig] = useState<AetherConfigData | null>(null);
   const [heartbeat, setHeartbeat] = useState<HeartbeatState | null>(null);
@@ -660,9 +664,44 @@ export default function App() {
         const data: PartyStatusData = await res.json();
         setPartyStatus(data);
         setPendingPartyInvites(data.pending_invites || []);
+        setRallyPin(data.rally_pin || null);
       }
     } catch {
       // Backend starting or offline
+    }
+  };
+
+  const handleSetRallyPin = async (planet: string, zone: string, note = "") => {
+    try {
+      const res = await fetch("/api/party/rally", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "set", planet, zone, note }),
+      });
+      if (res.ok) {
+        const data: PartyStatusData = await res.json();
+        setPartyStatus(data);
+        setRallyPin(data.rally_pin || null);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleClearRallyPin = async () => {
+    try {
+      const res = await fetch("/api/party/rally", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "clear" }),
+      });
+      if (res.ok) {
+        const data: PartyStatusData = await res.json();
+        setPartyStatus(data);
+        setRallyPin(null);
+      }
+    } catch {
+      // ignore
     }
   };
 
@@ -708,6 +747,7 @@ export default function App() {
         if (data.player2_status?.heartbeat) setHeartbeat(data.player2_status.heartbeat);
         if (data.game_link) setGameLink(data.game_link);
         if (data.timers?.quantanium) setQuantaniumTimer(data.timers.quantanium);
+        if (Array.isArray(data.timers?.refinery_jobs)) setRefineryJobs(data.timers.refinery_jobs);
         if (data.gamelog?.last_death) setLastDeath(data.gamelog.last_death);
         if (data.gamelog?.detected_shard) setLocalShard(data.gamelog.detected_shard);
         if (data.mood) setMood(data.mood);
@@ -903,6 +943,8 @@ export default function App() {
             setPendingConfirmations(data.pending_confirmations || []);
             if (typeof data.overlay_visible === "boolean") setOverlayActive(data.overlay_visible);
             if (data.quantanium_timer) setQuantaniumTimer(data.quantanium_timer);
+            if (Array.isArray(data.refinery_jobs)) setRefineryJobs(data.refinery_jobs);
+            if (data.rally_pin !== undefined) setRallyPin(data.rally_pin || null);
             if (data.server_stall !== undefined) setServerStall(data.server_stall);
             if (data.last_death !== undefined) setLastDeath(data.last_death);
             if (data.local_shard !== undefined) setLocalShard(data.local_shard || "");
@@ -1449,25 +1491,83 @@ export default function App() {
         (ship.shields?.right ?? 100)) /
         4
     );
-    const hudCrit = ship.alert_level === "COMBAT" || (quantaniumTimer?.active && quantaniumTimer.remaining_sec <= 180);
+    const hostileContacts = (ship.radar_contacts || []).filter(
+      (c) => c.hostile || String(c.iff || "").toLowerCase() === "hostile"
+    );
+    const distressedAllies = fleet.filter((a) => a.under_fire || a.incapacitated || a.status === "DISTRESS");
+    const readyRefinery = refineryJobs.filter((j) => j.ready);
+    const nextRefinery = refineryJobs[0] || null;
+    const voiceStateLabel = listening || wakeWindowActive ? "LISTENING" : speaking ? "SPEAKING" : "STANDBY";
+    const hudCrit =
+      ship.alert_level === "COMBAT" ||
+      hostileContacts.length > 0 ||
+      distressedAllies.length > 0 ||
+      (quantaniumTimer?.active && quantaniumTimer.remaining_sec <= 180);
     return (
       <div className="sc-hud-overlay">
         <div className={`sc-hud-pill ${hudCrit ? "crit" : ship.alert_level === "CAUTION" ? "warn" : ""}`}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
             <span
               className={`ambient-dot ${gameDotClass}`}
-              style={{ width: 8, height: 8, borderRadius: "50%", display: "inline-block" }}
+              style={{ width: 8, height: 8, borderRadius: "50%", display: "inline-block", flexShrink: 0 }}
             />
-            <strong>{(persona.ai_name || "AETHER").toUpperCase()} HUD</strong>
+            <strong style={{ whiteSpace: "nowrap" }}>{(persona.ai_name || "AETHER").toUpperCase()}</strong>
+            <span className="sc-hud-badge">{voiceStateLabel}</span>
+            {config?.ship_name && (
+              <span style={{ fontSize: 10, color: "#99f6e4", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {config.ship_name}
+              </span>
+            )}
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <span style={{ fontSize: 10.5, opacity: 0.9 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <span style={{ fontSize: 10.5, opacity: 0.92, fontFamily: "Consolas, monospace" }}>
               {ship.master_mode} · SHLD {avgShield}% · H2 {Math.round(ship.hydrogen_fuel_pct)}% · QF{" "}
               {Math.round(ship.quantum_fuel_pct)}%
             </span>
-            {(listening || wakeWindowActive) && <span className="sc-hud-badge">PTT LIVE</span>}
           </div>
         </div>
+
+        {(hostileContacts.length > 0 || distressedAllies.length > 0) && (
+          <div className="sc-hud-pill crit">
+            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <AlertTriangle size={12} />
+              <strong>
+                {hostileContacts.length > 0
+                  ? `◇ HOSTILE ${hostileContacts[0].callsign || hostileContacts[0].ship_name}`
+                  : `● WINGMAN DISTRESS: ${distressedAllies[0].callsign}`}
+              </strong>
+            </span>
+            <span className="sc-hud-badge">
+              {hostileContacts.length > 0
+                ? `${hostileContacts.length} TRACK${hostileContacts.length > 1 ? "S" : ""}`
+                : distressedAllies[0].zone}
+            </span>
+          </div>
+        )}
+
+        {rallyPin && (
+          <div className="sc-hud-pill rally">
+            <span>
+              <strong>◈ RALLY · {(rallyPin.zone || rallyPin.planet).toUpperCase()}</strong>
+              {rallyPin.note ? ` — ${rallyPin.note}` : ""}
+            </span>
+            <span className="sc-hud-badge">{rallyPin.set_by || "LEAD"}</span>
+          </div>
+        )}
+
+        {nextRefinery && (
+          <div className={`sc-hud-pill ${readyRefinery.length > 0 ? "" : "warn"}`}>
+            <span>
+              <strong>
+                REFINERY {readyRefinery.length > 0 ? "READY" : "QUEUE"}: {nextRefinery.station}
+              </strong>{" "}
+              · {nextRefinery.scu} SCU {nextRefinery.ore_name}
+            </span>
+            <span className="sc-hud-badge">
+              {nextRefinery.formatted || (nextRefinery.ready ? "READY" : `${Math.ceil(nextRefinery.remaining_sec / 60)}m`)}
+            </span>
+          </div>
+        )}
 
         {quantaniumTimer?.active && (
           <div className={`sc-hud-pill ${quantaniumTimer.remaining_sec <= 180 ? "crit" : "warn"}`}>
@@ -1781,6 +1881,9 @@ export default function App() {
                 holoCommand={holoCommand}
                 lastDeath={lastDeath}
                 localShard={localShard}
+                rallyPin={rallyPin}
+                onSetRallyPin={handleSetRallyPin}
+                onClearRallyPin={handleClearRallyPin}
                 onOpenParty={() => setPartyOpen(true)}
                 onOpenPower={() => setPowerOpen(true)}
                 onInspectAllyInShipyard={(shipNm) => {

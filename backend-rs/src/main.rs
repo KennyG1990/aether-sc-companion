@@ -35,7 +35,7 @@ use futures_util::{SinkExt, StreamExt};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -154,6 +154,9 @@ struct AppState {
     bound_port: AtomicU16,
     api_doc_path: PathBuf,
     spa_dist_dir: PathBuf,
+    rally_pin: Mutex<Option<Value>>,
+    active_kos_broadcast: Mutex<String>,
+    notified_refinery_ids: Mutex<HashSet<String>>,
 }
 
 impl AppState {
@@ -225,6 +228,9 @@ impl AppState {
             bound_port: AtomicU16::new(port),
             api_doc_path,
             spa_dist_dir,
+            rally_pin: Mutex::new(None),
+            active_kos_broadcast: Mutex::new(String::new()),
+            notified_refinery_ids: Mutex::new(HashSet::new()),
         });
         st.desktop_ui.minimize_to_tray.store(min_tray, Ordering::Relaxed);
         st
@@ -288,6 +294,27 @@ impl AppState {
         } else {
             self.simulator.lock().unwrap_or_else(|e| e.into_inner()).allies.clone()
         }
+    }
+
+    fn effective_rally_pin(&self) -> Option<Value> {
+        if let Some(pin) = self.rally_pin.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(pin);
+        }
+        let fleet = self.effective_fleet();
+        fleet
+            .into_iter()
+            .filter(|a| !a.rally_planet.trim().is_empty() || !a.rally_zone.trim().is_empty())
+            .max_by(|a, b| a.last_seen.partial_cmp(&b.last_seen).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|a| {
+                json!({
+                    "planet": a.rally_planet,
+                    "zone": a.rally_zone,
+                    "note": a.rally_note,
+                    "set_by": a.callsign,
+                    "timestamp": a.last_seen,
+                    "source": "party_mesh",
+                })
+            })
     }
 
     fn effective_local_location(&self) -> Value {
@@ -583,6 +610,18 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             }
             if let Some(s) = obj.get("orb_style").and_then(Value::as_str) { cfg.orb_style = s.to_string(); }
             if let Some(s) = obj.get("pilot_callsign").and_then(Value::as_str) { cfg.pilot_callsign = s.to_string(); }
+            if let Some(s) = obj.get("pilot_role").and_then(Value::as_str) {
+                let role_clean: String = s.trim().to_uppercase().chars().take(24).collect();
+                if !role_clean.is_empty() {
+                    cfg.pilot_role = role_clean;
+                }
+            }
+            if let Some(s) = obj.get("pilot_squad").and_then(Value::as_str) {
+                let sq_clean: String = s.trim().chars().take(24).collect();
+                if !sq_clean.is_empty() {
+                    cfg.pilot_squad = sq_clean;
+                }
+            }
             if let Some(s) = obj.get("ship_name").and_then(Value::as_str) { cfg.ship_name = s.to_string(); }
             if let Some(s) = obj.get("global_ptt_key").and_then(Value::as_str) { cfg.global_ptt_key = s.to_string(); }
             if let Some(s) = obj.get("hosas_ptt_device").and_then(Value::as_str) { cfg.hosas_ptt_device = s.to_string(); }
@@ -1645,7 +1684,14 @@ async fn api_tts_speak(State(st): State<Arc<AppState>>, Json(req): Json<SpeakReq
     let bounded_text: String = req.text.chars().take(2000).collect();
     let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match st.voice.synthesize_mp3(&st.http, &cfg, &bounded_text, req.voice_id.as_deref()).await {
-        Ok((bytes, _prov)) => ([(header::CONTENT_TYPE, "audio/mpeg")], bytes).into_response(),
+        Ok((bytes, prov)) => {
+            let ctype = if prov == "windows_native" || bytes.starts_with(b"RIFF") {
+                "audio/wav"
+            } else {
+                "audio/mpeg"
+            };
+            ([(header::CONTENT_TYPE, ctype)], bytes).into_response()
+        }
         Err(reason) if reason == "invalid_voice_id" => {
             (StatusCode::BAD_REQUEST, Json(json!({"detail": "Invalid voice_id format."}))).into_response()
         }
@@ -2178,6 +2224,87 @@ async fn api_post_timers(State(st): State<Arc<AppState>>, Json(req): Json<TimerA
 }
 
 #[derive(Deserialize)]
+struct RefineryAddReq {
+    station: String,
+    ore_name: String,
+    #[serde(default = "def_ref_method")]
+    method: String,
+    scu: f64,
+    #[serde(default = "def_60")]
+    duration_minutes: f64,
+}
+fn def_ref_method() -> String { "Dinyx Solvention".into() }
+fn def_60() -> f64 { 60.0 }
+
+#[derive(Deserialize)]
+struct RefineryRemoveReq {
+    id: String,
+}
+
+async fn api_refinery_list(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let jobs = st.store.list_refinery_jobs(false);
+    let total_scu: f64 = jobs.iter().filter_map(|j| j["scu"].as_f64()).sum();
+    let ready_count = jobs.iter().filter(|j| j["ready"].as_bool() == Some(true)).count();
+    Json(json!({
+        "ok": true,
+        "jobs": jobs,
+        "total_scu": total_scu,
+        "ready_count": ready_count,
+    }))
+}
+
+async fn api_refinery_add(State(st): State<Arc<AppState>>, Json(req): Json<RefineryAddReq>) -> impl IntoResponse {
+    let station = req.station.trim();
+    let ore = req.ore_name.trim();
+    let method = if req.method.trim().is_empty() { "Dinyx Solvention" } else { req.method.trim() };
+    if station.is_empty() || ore.is_empty() || !req.scu.is_finite() || req.scu <= 0.0 || req.scu > 10000.0 || !req.duration_minutes.is_finite() || req.duration_minutes <= 0.0 || req.duration_minutes > 20160.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "detail": "Provide a valid station, ore, SCU (1–10000), and duration in minutes."})),
+        )
+            .into_response();
+    }
+    let job = st.store.add_refinery_job(station, ore, method, req.scu, req.duration_minutes);
+    let jobs = st.store.list_refinery_jobs(false);
+    let total_scu: f64 = jobs.iter().filter_map(|j| j["scu"].as_f64()).sum();
+    let ready_count = jobs.iter().filter(|j| j["ready"].as_bool() == Some(true)).count();
+    Json(json!({
+        "ok": true,
+        "job": job,
+        "jobs": jobs,
+        "total_scu": total_scu,
+        "ready_count": ready_count,
+    }))
+        .into_response()
+}
+
+async fn api_refinery_remove(State(st): State<Arc<AppState>>, Json(req): Json<RefineryRemoveReq>) -> impl IntoResponse {
+    let id = req.id.trim();
+    if id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "detail": "Specify a refinery job id or station to clear."})),
+        )
+            .into_response();
+    }
+    let removed = st.store.remove_refinery_job(id);
+    if removed > 0 {
+        st.notified_refinery_ids.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+    let jobs = st.store.list_refinery_jobs(false);
+    let total_scu: f64 = jobs.iter().filter_map(|j| j["scu"].as_f64()).sum();
+    let ready_count = jobs.iter().filter(|j| j["ready"].as_bool() == Some(true)).count();
+    Json(json!({
+        "ok": true,
+        "removed": removed,
+        "jobs": jobs,
+        "total_scu": total_scu,
+        "ready_count": ready_count,
+    }))
+        .into_response()
+}
+
+#[derive(Deserialize)]
 struct AsopReq {
     #[serde(default = "def_start")]
     action: String,
@@ -2481,13 +2608,25 @@ struct KosUpsertReq {
     last_ship: String,
     #[serde(default)]
     last_zone: String,
+    #[serde(default)]
+    broadcast_party: Option<bool>,
 }
 fn def_hostile() -> String { "Hostile engagement".into() }
 fn def_kos() -> String { "KOS".into() }
 
 async fn api_upsert_kos(State(st): State<Arc<AppState>>, Json(req): Json<KosUpsertReq>) -> impl IntoResponse {
     match st.store.upsert_kos_entry(&req.handle, &req.reason, &req.threat_level, &req.last_ship, &req.last_zone, "pilot_ui") {
-        Ok(entry) => Json(json!({"entry": entry, "items": st.store.list_kos_dossier(50)})).into_response(),
+        Ok(entry) => {
+            let bcast = req.broadcast_party.unwrap_or_else(|| {
+                matches!(req.threat_level.trim().to_uppercase().as_str(), "HIGH" | "CRITICAL" | "KOS")
+            });
+            let handle_clean = entry["handle"].as_str().unwrap_or(req.handle.trim()).to_string();
+            if bcast && !handle_clean.is_empty() {
+                *st.active_kos_broadcast.lock().unwrap_or_else(|e| e.into_inner()) = handle_clean.clone();
+            }
+            let active_kos = st.active_kos_broadcast.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            Json(json!({"entry": entry, "items": st.store.list_kos_dossier(50), "active_kos_broadcast": active_kos})).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))).into_response(),
     }
 }
@@ -2499,6 +2638,12 @@ struct KosRemoveReq {
 
 async fn api_remove_kos(State(st): State<Arc<AppState>>, Json(req): Json<KosRemoveReq>) -> Json<Value> {
     let removed = st.store.remove_kos_entry(&req.handle);
+    {
+        let mut cur = st.active_kos_broadcast.lock().unwrap_or_else(|e| e.into_inner());
+        if cur.eq_ignore_ascii_case(req.handle.trim()) {
+            cur.clear();
+        }
+    }
     Json(json!({"removed": removed, "items": st.store.list_kos_dossier(50)}))
 }
 
@@ -2742,6 +2887,49 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
         && gl_last_death
             .as_ref()
             .map_or(false, |d| now_ts - d.timestamp <= 60.0);
+    let recent_killer_kos = gl_last_death
+        .as_ref()
+        .filter(|d| {
+            (now_ts - d.timestamp).abs() < 1800.0
+                && d.autopsy_kind == "PVP_OR_HOSTILE"
+                && !d.killer.trim().is_empty()
+                && !d.killer.eq_ignore_ascii_case("Unknown")
+                && !d.killer.eq_ignore_ascii_case("Environment")
+        })
+        .map(|d| d.killer.clone())
+        .unwrap_or_default();
+    let active_kos = st.active_kos_broadcast.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let kos_alert_handle = if !active_kos.is_empty() {
+        active_kos
+    } else {
+        recent_killer_kos
+    };
+    let rally_opt = st.rally_pin.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rally_planet = rally_opt
+        .as_ref()
+        .and_then(|v| v["planet"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let rally_zone = rally_opt
+        .as_ref()
+        .and_then(|v| v["zone"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let rally_note = rally_opt
+        .as_ref()
+        .and_then(|v| v["note"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let pilot_squad = if cfg.pilot_squad.trim().is_empty() {
+        "Alpha Wing".to_string()
+    } else {
+        cfg.pilot_squad.trim().to_string()
+    };
+    let pilot_role = if cfg.pilot_role.trim().is_empty() {
+        "PILOT".to_string()
+    } else {
+        cfg.pilot_role.trim().to_uppercase()
+    };
     let incapacitated = recent_death || ship.vitals.health_pct <= 0.0;
     let status = if incapacitated {
         "INCAPACITATED"
@@ -2771,8 +2959,8 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
         pilot_name: cfg.persona.pilot_name,
         ship_name: active_ship,
         ship_class: if resolved_cls.is_empty() { "Co-Pilot".into() } else { resolved_cls },
-        squad: "Party Wing".into(),
-        role: "PILOT".into(),
+        squad: pilot_squad,
+        role: pilot_role,
         planet,
         zone,
         orbit_angle_rad,
@@ -2802,10 +2990,84 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
         incoming_missile: !ship.incoming_missiles.is_empty(),
         incapacitated,
         shard_id: shard,
-        kos_alert_handle: String::new(),
+        kos_alert_handle,
+        rally_planet,
+        rally_zone,
+        rally_note,
         timestamp: now_ts,
     };
     raw.clone().sanitized().unwrap_or(raw)
+}
+
+fn inject_tactical_kos_contacts(
+    ship: &mut crate::telemetry::simulator::ShipTelemetry,
+    fleet: &[AllyShipState],
+    gl_status: &Value,
+    pilot_name: &str,
+) {
+    if let Some(killer) = gl_status["last_death"]["killer"]
+        .as_str()
+        .map(str::trim)
+        .filter(|k| {
+            !k.is_empty()
+                && !k.eq_ignore_ascii_case("Unknown")
+                && !k.eq_ignore_ascii_case("Environment")
+                && !k.eq_ignore_ascii_case(pilot_name)
+        })
+    {
+        if !ship.radar_contacts.iter().any(|c| c.callsign.eq_ignore_ascii_case(killer)) {
+            let d_planet = gl_status["last_death"]["planet"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ship.planet);
+            let d_zone = gl_status["last_death"]["zone"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ship.zone);
+            ship.radar_contacts.push(RadarContact {
+                contact_id: format!("kos_{}", killer.to_lowercase().replace(' ', "_")),
+                callsign: killer.to_string(),
+                ship_name: "Hostile Attacker".to_string(),
+                hostile: true,
+                iff: "hostile".to_string(),
+                bearing_clock: "Last Known".to_string(),
+                distance_m: 0.0,
+                speed_mps: 0.0,
+                planet: d_planet.to_string(),
+                zone: d_zone.to_string(),
+                orbit_angle_rad: 2.8,
+                orbit_radius: 1.42,
+                locked: false,
+                telemetry_authority: "gamelog_kos".to_string(),
+            });
+        }
+    }
+
+    for ally in fleet {
+        let h = ally.kos_alert_handle.trim();
+        if h.is_empty()
+            || h.eq_ignore_ascii_case(pilot_name)
+            || ship.radar_contacts.iter().any(|c| c.callsign.eq_ignore_ascii_case(h))
+        {
+            continue;
+        }
+        ship.radar_contacts.push(RadarContact {
+            contact_id: format!("party_kos_{}", h.to_lowercase().replace(' ', "_")),
+            callsign: h.to_string(),
+            ship_name: format!("Party KOS (via {})", ally.callsign),
+            hostile: true,
+            iff: "hostile".to_string(),
+            bearing_clock: "Party Link".to_string(),
+            distance_m: 0.0,
+            speed_mps: 0.0,
+            planet: if ally.planet.is_empty() { ship.planet.clone() } else { ally.planet.clone() },
+            zone: if ally.zone.is_empty() { ship.zone.clone() } else { ally.zone.clone() },
+            orbit_angle_rad: ally.orbit_angle_rad + 0.28,
+            orbit_radius: 1.56,
+            locked: false,
+            telemetry_authority: "party_kos".to_string(),
+        });
+    }
 }
 
 fn resolve_party_relay_target(st: &AppState, override_relay: Option<&str>) -> String {
@@ -2822,10 +3084,13 @@ fn resolve_party_relay_target(st: &AppState, override_relay: Option<&str>) -> St
 
 fn party_status_payload(st: &AppState, reveal: bool) -> Value {
     let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let active_kos = st.active_kos_broadcast.lock().unwrap_or_else(|e| e.into_inner()).clone();
     json!({
         "ok": true,
         "my_friend_code": cfg.friend_code,
         "pilot_callsign": cfg.pilot_callsign,
+        "pilot_role": cfg.pilot_role,
+        "pilot_squad": cfg.pilot_squad,
         "party_relay_mode": cfg.party_relay_mode,
         "custom_relay_url": cfg.custom_relay_url,
         "inbox": st.friend_inbox.status_json(),
@@ -2835,7 +3100,58 @@ fn party_status_payload(st: &AppState, reveal: bool) -> Value {
         "friends": st.store.list_party_friends(),
         "pending_invites": st.friend_inbox.list_invites(),
         "local_location": st.effective_local_location(),
+        "rally_pin": st.effective_rally_pin(),
+        "active_kos_broadcast": active_kos,
     })
+}
+
+#[derive(Deserialize, Default)]
+struct PartyRallyReq {
+    #[serde(default = "def_set")]
+    action: String,
+    #[serde(default)]
+    planet: String,
+    #[serde(default)]
+    zone: String,
+    #[serde(default)]
+    note: String,
+}
+fn def_set() -> String { "set".into() }
+
+async fn api_party_rally(State(st): State<Arc<AppState>>, Json(req): Json<PartyRallyReq>) -> impl IntoResponse {
+    let act = req.action.trim().to_lowercase();
+    if act == "clear" || act == "off" || act == "remove" {
+        *st.rally_pin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    } else {
+        let mut planet = req.planet.trim().chars().take(32).collect::<String>();
+        let zone = req.zone.trim().chars().take(64).collect::<String>();
+        let note = req.note.trim().chars().take(80).collect::<String>();
+        if planet.is_empty() && zone.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": "Specify a rally planet or zone."})),
+            )
+                .into_response();
+        }
+        if planet.is_empty() {
+            planet = st.active_planet();
+        }
+        let callsign = st.config.lock().unwrap_or_else(|e| e.into_inner()).pilot_callsign.clone();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        *st.rally_pin.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+            "planet": planet,
+            "zone": if zone.is_empty() { planet.clone() } else { zone },
+            "note": note,
+            "set_by": callsign,
+            "timestamp": ts,
+            "source": "local",
+        }));
+    }
+    let _ = st.ws_tx.send(json!({"type": "ui_command", "command": {"type": "config_updated"}}).to_string());
+    Json(party_status_payload(&st, true)).into_response()
 }
 
 async fn api_party_status(State(st): State<Arc<AppState>>, Query(p): Query<HashMap<String, String>>) -> Json<Value> {
@@ -3737,6 +4053,197 @@ async fn api_shipyard_swap(State(st): State<Arc<AppState>>, Json(req): Json<Valu
     }
 }
 
+async fn api_shipyard_hangar_import(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<Value>,
+) -> impl IntoResponse {
+    let raw = req["raw_payload"]
+        .as_str()
+        .or_else(|| req["payload"].as_str())
+        .or_else(|| req["text"].as_str())
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "imported_count": 0, "error": "Paste HangarXPLOR JSON, Fleetyards JSON, or ship names to import."})),
+        )
+            .into_response();
+    }
+    if raw.len() > 512_000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "imported_count": 0, "error": "Import payload exceeds 512 KB limit."})),
+        )
+            .into_response();
+    }
+
+    let loc = req["location"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| st.active_planet());
+    let set_first_active = req["set_first_active"].as_bool().unwrap_or(false);
+
+    fn push_hangar_candidate(s: &str, candidates: &mut Vec<String>, seen_cand: &mut HashSet<String>) {
+        let mut clean = s.trim().to_string();
+        for (open, close) in [('(', ')'), ('[', ']')] {
+            while let (Some(a), Some(b)) = (clean.find(open), clean.find(close)) {
+                if b > a {
+                    clean.replace_range(a..=b, " ");
+                } else {
+                    break;
+                }
+            }
+        }
+        clean = clean
+            .trim_start_matches(|c: char| c == '-' || c == '*' || c == '•' || c.is_ascii_digit() || c == '.' || c == ')')
+            .replace('_', " ");
+        let low = clean.to_lowercase();
+        if let Some(rest) = low.strip_prefix("x ") {
+            clean = clean[clean.len() - rest.len()..].to_string();
+        }
+        let clean_trimmed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean_trimmed.len() >= 2 && clean_trimmed.len() <= 80 && seen_cand.insert(clean_trimmed.to_lowercase()) {
+            candidates.push(clean_trimmed);
+        }
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen_cand: HashSet<String> = HashSet::new();
+
+    if let Ok(parsed_json) = serde_json::from_str::<Value>(raw) {
+        let extract_arr = |arr: &[Value], cands: &mut Vec<String>, seen: &mut HashSet<String>| {
+            for item in arr.iter().take(200) {
+                if let Some(s) = item.as_str() {
+                    push_hangar_candidate(s, cands, seen);
+                } else if item.is_object() {
+                    if let Some(s) = item["name"]
+                        .as_str()
+                        .or_else(|| item["ship_name"].as_str())
+                        .or_else(|| item["model"]["name"].as_str())
+                        .or_else(|| item["vehicle"]["name"].as_str())
+                        .or_else(|| item["title"].as_str())
+                        .or_else(|| item["ship_code"].as_str())
+                        .or_else(|| item["slug"].as_str())
+                    {
+                        push_hangar_candidate(s, cands, seen);
+                    }
+                }
+            }
+        };
+        if let Some(arr) = parsed_json.as_array() {
+            extract_arr(arr, &mut candidates, &mut seen_cand);
+        } else if let Some(arr) = parsed_json["ships"]
+            .as_array()
+            .or_else(|| parsed_json["vehicles"].as_array())
+            .or_else(|| parsed_json["fleet"].as_array())
+            .or_else(|| parsed_json["data"].as_array())
+        {
+            extract_arr(arr, &mut candidates, &mut seen_cand);
+        } else if let Some(s) = parsed_json["ship"]["localName"]
+            .as_str()
+            .or_else(|| parsed_json["ship"]["name"].as_str())
+            .or_else(|| parsed_json["data"]["vehicle"]["name"].as_str())
+            .or_else(|| parsed_json["name"].as_str())
+        {
+            push_hangar_candidate(s, &mut candidates, &mut seen_cand);
+        }
+    }
+
+    if candidates.is_empty() {
+        for line in raw.lines().take(200) {
+            for part in line.split(&[',', ';'][..]) {
+                push_hangar_candidate(part, &mut candidates, &mut seen_cand);
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "imported_count": 0, "error": "No ship names could be extracted from payload."})),
+        )
+            .into_response();
+    }
+
+    let _ = st.shipyard.ensure_vehicle_index_synced(&st.http, &st.store).await;
+    let mut imported: Vec<Value> = Vec::new();
+    let mut unmatched: Vec<String> = Vec::new();
+    let mut imported_slugs: HashSet<String> = HashSet::new();
+
+    for cand in candidates.into_iter().take(150) {
+        let resolved_opt = if let Some(sp) = st.shipyard.resolve_ship_if_known_offline(&st.store, &cand, &loc) {
+            Some(sp)
+        } else {
+            tokio::time::timeout(
+                Duration::from_millis(3200),
+                st.shipyard.resolve_ship_strict(&st.http, &st.store, &cand, &loc),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        };
+        match resolved_opt {
+            Some(spec) => {
+                if imported_slugs.insert(spec.slug.clone()) {
+                    let is_first = imported.is_empty() && set_first_active;
+                    let env = format_hardpoint_envelope(&spec);
+                    let row = st.store.upsert_hangar_ship(
+                        &spec.slug,
+                        &spec.name,
+                        if is_first { "ACTIVE" } else { "STORED" },
+                        &loc,
+                        &env,
+                    );
+                    if is_first {
+                        let mut c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+                        c.ship_name = spec.name.clone();
+                        c.save_to_disk();
+                    }
+                    imported.push(row);
+                }
+            }
+            None => unmatched.push(cand),
+        }
+    }
+
+    if imported.is_empty() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "ok": false,
+                "imported_count": 0,
+                "unmatched": unmatched,
+                "error": "No valid Star Citizen vehicles matched from that fleet list.",
+            })),
+        )
+            .into_response();
+    }
+
+    let first_name = imported[0]["ship_name"].as_str().unwrap_or("").to_string();
+    let _ = st.ws_tx.send(
+        json!({"type": "ui_command", "command": {"type": "shipyard_command", "action": if set_first_active { "set_active" } else { "refresh" }, "ship_name": first_name, "refresh": true}})
+            .to_string(),
+    );
+    if set_first_active {
+        let _ = st.ws_tx.send(json!({"type": "ui_command", "command": {"type": "config_updated"}}).to_string());
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "imported_count": imported.len(),
+            "imported": imported,
+            "unmatched": unmatched,
+            "hangar_ships": st.store.list_hangar_ships(),
+        })),
+    )
+        .into_response()
+}
+
 async fn api_shipyard_cart_get(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(build_cart_response(&st))
 }
@@ -4101,6 +4608,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/power/control", post(api_power_control))
         .route("/api/timers", get(api_get_timers).post(api_post_timers))
         .route("/api/timers/asop", post(api_post_asop))
+        .route("/api/refinery", get(api_refinery_list).post(api_refinery_add))
+        .route("/api/refinery/remove", post(api_refinery_remove))
         .route("/api/tactical/route", get(api_tactical_route))
         .route("/api/tactical/mining", post(api_tactical_mining))
         .route("/api/tactical/combat", get(api_tactical_combat))
@@ -4128,6 +4637,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/party/join", post(api_party_join))
         .route("/api/party/leave", post(api_party_leave))
         .route("/api/party/simulate", post(api_party_simulate))
+        .route("/api/party/rally", post(api_party_rally))
         .route("/api/party/friend-code/regenerate", post(api_party_friend_code_regen))
         .route("/api/party/friends", post(api_party_friends_add))
         .route("/api/party/friends/remove", post(api_party_friends_remove))
@@ -4135,6 +4645,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/party/invites/respond", post(api_party_invites_respond))
         .route("/api/shipyard/state", get(api_shipyard_state))
         .route("/api/shipyard/hangar", get(api_shipyard_hangar).post(api_shipyard_hangar_post))
+        .route("/api/shipyard/hangar/import", post(api_shipyard_hangar_import))
         .route("/api/shipyard/components", get(api_shipyard_components))
         .route("/api/shipyard/swap", post(api_shipyard_swap))
         .route("/api/shipyard/cart", get(api_shipyard_cart_get).post(api_shipyard_cart_post))
@@ -4444,6 +4955,26 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                                         .to_string(),
                                 );
                             }
+                            for rj in st_loop.store.list_refinery_jobs(false) {
+                                if rj["ready"].as_bool() == Some(true) {
+                                    if let Some(jid) = rj["id"].as_str() {
+                                        let mut seen_r = st_loop.notified_refinery_ids.lock().unwrap_or_else(|e| e.into_inner());
+                                        if seen_r.insert(jid.to_string()) {
+                                            let stn = rj["station"].as_str().unwrap_or("Refinery");
+                                            let ore = rj["ore_name"].as_str().unwrap_or("Ore");
+                                            let scu = rj["scu"].as_f64().unwrap_or(0.0);
+                                            let _ = st_loop.ws_tx.send(json!({
+                                                "type": "proactive_followup",
+                                                "event": {
+                                                    "event_id": format!("ref_ready_{jid}"),
+                                                    "mood": "HAPPY",
+                                                    "summary": format!("Refinery work order ready at {stn}, {pilot_name}: {scu:.0} SCU of refined {ore} is ready for hauling."),
+                                                }
+                                            }).to_string());
+                                        }
+                                    }
+                                }
+                            }
                             for due in st_loop.store.pop_due_friend_followups(30.0) {
                                 let fnm = due["friend_name"].as_str().unwrap_or("your wingman");
                                 let zone = due["zone"].as_str().unwrap_or("their last sector");
@@ -4525,43 +5056,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                         if st_loop.ws_tx.receiver_count() > 0 || !events.is_empty() {
                             let pending: Vec<Value> = st_loop.executor.list_pending().into_iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
                             let gl_status = st_loop.gamelog.lock().unwrap_or_else(|e| e.into_inner()).status_json();
-                            if let Some(killer) = gl_status["last_death"]["killer"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|k| {
-                                    !k.is_empty()
-                                        && !k.eq_ignore_ascii_case("Unknown")
-                                        && !k.eq_ignore_ascii_case("Environment")
-                                        && !k.eq_ignore_ascii_case(&pilot_name)
-                                })
-                            {
-                                if !ship.radar_contacts.iter().any(|c| c.callsign.eq_ignore_ascii_case(killer)) {
-                                    let d_planet = gl_status["last_death"]["planet"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or(&ship.planet);
-                                    let d_zone = gl_status["last_death"]["zone"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or(&ship.zone);
-                                    ship.radar_contacts.push(RadarContact {
-                                        contact_id: format!("kos_{}", killer.to_lowercase().replace(' ', "_")),
-                                        callsign: killer.to_string(),
-                                        ship_name: "Hostile Attacker".to_string(),
-                                        hostile: true,
-                                        iff: "hostile".to_string(),
-                                        bearing_clock: "Last Known".to_string(),
-                                        distance_m: 0.0,
-                                        speed_mps: 0.0,
-                                        planet: d_planet.to_string(),
-                                        zone: d_zone.to_string(),
-                                        orbit_angle_rad: 2.8,
-                                        orbit_radius: 1.42,
-                                        locked: false,
-                                        telemetry_authority: "gamelog_kos".to_string(),
-                                    });
-                                }
-                            }
+                            inject_tactical_kos_contacts(&mut ship, &fleet, &gl_status, &pilot_name);
                             let pkt = json!({
                                 "type": "telemetry_frame",
                                 "ship": ship,
@@ -4572,6 +5067,10 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                                 "clock": st_loop.config.lock().unwrap_or_else(|e| e.into_inner()).current_clock_info(),
                                 "quantanium_timer": st_loop.quantanium.lock().unwrap_or_else(|e| e.into_inner()).status_json(),
                                 "asop_claims": st_loop.quantanium.lock().unwrap_or_else(|e| e.into_inner()).list_asop_claims(),
+                                "refinery_jobs": st_loop.store.list_refinery_jobs(false),
+                                "rally_pin": st_loop.effective_rally_pin(),
+                                "recent_combat_events": gl_status["recent_combat_events"],
+                                "active_kos_broadcast": st_loop.active_kos_broadcast.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                                 "server_stall": gl_status["server_stall"],
                                 "last_death": gl_status["last_death"],
                                 "local_shard": gl_status["detected_shard"],
@@ -5125,6 +5624,9 @@ mod tests {
             bound_port: AtomicU16::new(port),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
+            rally_pin: Mutex::new(None),
+            active_kos_broadcast: Mutex::new(String::new()),
+            notified_refinery_ids: Mutex::new(HashSet::new()),
         })
     }
 
@@ -6415,6 +6917,9 @@ mod tests {
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
+            rally_pin: Mutex::new(None),
+            active_kos_broadcast: Mutex::new(String::new()),
+            notified_refinery_ids: Mutex::new(HashSet::new()),
         });
         let ctx = st.tool_ctx();
 
@@ -6557,6 +7062,9 @@ mod tests {
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
+            rally_pin: Mutex::new(None),
+            active_kos_broadcast: Mutex::new(String::new()),
+            notified_refinery_ids: Mutex::new(HashSet::new()),
         });
         let ctx = st.tool_ctx();
 
@@ -6728,6 +7236,9 @@ mod tests {
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
+            rally_pin: Mutex::new(None),
+            active_kos_broadcast: Mutex::new(String::new()),
+            notified_refinery_ids: Mutex::new(HashSet::new()),
         });
         let ctx = st.tool_ctx();
 
@@ -6847,6 +7358,9 @@ mod tests {
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
+            rally_pin: Mutex::new(None),
+            active_kos_broadcast: Mutex::new(String::new()),
+            notified_refinery_ids: Mutex::new(HashSet::new()),
         });
         let ctx = st.tool_ctx();
 
@@ -6980,6 +7494,9 @@ mod tests {
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
+            rally_pin: Mutex::new(None),
+            active_kos_broadcast: Mutex::new(String::new()),
+            notified_refinery_ids: Mutex::new(HashSet::new()),
         });
         store.set_hangar_ship_status("drak-cutlass-black", "Cutlass Black", "DESTROYED", false, Some("Yela"), Some("Yela"), Some("combat"), None, false, "");
         store.set_hangar_ship_status("aegs-gladius", "Gladius", "ACTIVE", true, Some("Crusader"), None, None, None, false, "");
@@ -7039,6 +7556,9 @@ mod tests {
             bound_port: AtomicU16::new(8786),
             api_doc_path: PathBuf::new(),
             spa_dist_dir: PathBuf::new(),
+            rally_pin: Mutex::new(None),
+            active_kos_broadcast: Mutex::new(String::new()),
+            notified_refinery_ids: Mutex::new(HashSet::new()),
         });
         let ctx = st.tool_ctx();
 
@@ -9461,5 +9981,196 @@ mod tests {
         assert!(st.store.list_kos_dossier(50).is_empty());
         assert!(st.store.list_party_friends().is_empty());
         assert!(st.store.list_trade_plans(10).is_empty());
+        assert!(st.store.list_refinery_jobs(true).is_empty());
+        assert!(st.effective_rally_pin().is_none());
+        assert!(st.gamelog.lock().unwrap().recent_combat_events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_v105_hangar_import_refinery_queue_local_tts_party_kos_rally_and_clean_boot() {
+        let st = test_app_state(8786);
+
+        // 1. Hangar Importer: empty (400) + bogus offline ship (422) + HangarXPLOR JSON + deduplication
+        let empty_resp = api_shipyard_hangar_import(
+            State(Arc::clone(&st)),
+            Json(json!({"raw_payload": "   "})),
+        )
+        .await
+        .into_response();
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+        let bogus_resp = api_shipyard_hangar_import(
+            State(Arc::clone(&st)),
+            Json(json!({"raw_payload": "ZZZ_NOT_A_REAL_STAR_CITIZEN_HULL_999"})),
+        )
+        .await
+        .into_response();
+        assert_eq!(bogus_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let json_payload = serde_json::to_string(&json!([
+            {"name": "Drake Cutlass Black"},
+            {"ship_code": "MISC Prospector"},
+            {"title": "Drake Corsair (LTI)"},
+            {"name": "Cutlass Black"}
+        ]))
+        .unwrap();
+        let imp_resp = api_shipyard_hangar_import(
+            State(Arc::clone(&st)),
+            Json(json!({
+                "raw_payload": json_payload,
+                "location": "Crusader",
+                "set_first_active": true
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(imp_resp.status(), StatusCode::OK);
+        let imp_bytes = axum::body::to_bytes(imp_resp.into_body(), 1024 * 1024).await.unwrap();
+        let imp_json: Value = serde_json::from_slice(&imp_bytes).unwrap();
+        assert_eq!(imp_json["ok"], true);
+        assert_eq!(imp_json["imported_count"], 3);
+        assert_eq!(st.store.list_hangar_ships().len(), 3);
+        assert!(!st.config.lock().unwrap().ship_name.is_empty());
+
+        // 2. Zero-account local voice (`windows_native` SAPI WAV synthesis)
+        let mut q = HashMap::new();
+        q.insert("provider".to_string(), "windows_native".to_string());
+        let win_voices = api_tts_voices(State(Arc::clone(&st)), Query(q)).await;
+        assert_eq!(win_voices.0["provider"], "windows_native");
+        assert_eq!(win_voices.0["account_connected"], true);
+        assert_eq!(win_voices.0["zero_key_local"], true);
+        assert!(!win_voices.0["voices"].as_array().unwrap().is_empty());
+
+        {
+            let mut c = st.config.lock().unwrap();
+            c.tts_provider = "windows_native".to_string();
+        }
+        let speak_resp = api_tts_speak(
+            State(Arc::clone(&st)),
+            Json(SpeakReq {
+                text: "All systems nominal, Commander.".into(),
+                voice_id: Some("default".into()),
+            }),
+        )
+        .await;
+        assert_eq!(speak_resp.status(), StatusCode::OK);
+        assert_eq!(
+            speak_resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "audio/wav"
+        );
+        let wav_bytes = axum::body::to_bytes(speak_resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        assert!(wav_bytes.len() > 44 && wav_bytes.starts_with(b"RIFF"));
+
+        // 3. Refinery queue: validation (400), add (200), list, remove
+        let bad_ref = api_refinery_add(
+            State(Arc::clone(&st)),
+            Json(RefineryAddReq {
+                station: "CRU-L1".into(),
+                ore_name: "Quantanium".into(),
+                method: "Dinyx Solvention".into(),
+                scu: 0.0,
+                duration_minutes: 45.0,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(bad_ref.status(), StatusCode::BAD_REQUEST);
+
+        let add_ref = api_refinery_add(
+            State(Arc::clone(&st)),
+            Json(RefineryAddReq {
+                station: "CRU-L1".into(),
+                ore_name: "Quantanium".into(),
+                method: "Dinyx Solvention".into(),
+                scu: 32.0,
+                duration_minutes: 45.0,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(add_ref.status(), StatusCode::OK);
+        let ref_bytes = axum::body::to_bytes(add_ref.into_body(), 1024 * 1024).await.unwrap();
+        let ref_json: Value = serde_json::from_slice(&ref_bytes).unwrap();
+        assert_eq!(ref_json["total_scu"], 32.0);
+        let job_id = ref_json["job"]["id"].as_str().unwrap().to_string();
+        assert_eq!(api_refinery_list(State(Arc::clone(&st))).await.0["jobs"].as_array().unwrap().len(), 1);
+
+        let rem_ref = api_refinery_remove(State(Arc::clone(&st)), Json(RefineryRemoveReq { id: job_id }))
+            .await
+            .into_response();
+        assert_eq!(rem_ref.status(), StatusCode::OK);
+        assert!(api_refinery_list(State(Arc::clone(&st))).await.0["jobs"].as_array().unwrap().is_empty());
+
+        // 4. Game.log Combat Autopsy + Party KOS Broadcast + Squad Rally Pin
+        {
+            let mut gl = st.gamelog.lock().unwrap();
+            let cb_none: Option<fn(&str) -> Option<Value>> = None;
+            let parsed = gl.parse_lines(
+                &["<2026-12-06T00:00:00Z> <Actor Death> CActor::Kill: 'CMDR-01' [999] in zone 'GrimHEX_01' killed by 'Griefer_99'"],
+                true,
+                cb_none.as_ref(),
+            );
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(gl.recent_combat_events.len(), 1);
+            assert_eq!(gl.recent_combat_events[0]["killer"], "Griefer_99");
+            assert_eq!(gl.recent_combat_events[0]["is_player_killer"], true);
+        }
+
+        let kos_resp = api_upsert_kos(
+            State(Arc::clone(&st)),
+            Json(KosUpsertReq {
+                handle: "Griefer_99".into(),
+                reason: "Grim HEX pad camper".into(),
+                threat_level: "KOS".into(),
+                last_ship: "Sabre".into(),
+                last_zone: "Grim HEX".into(),
+                broadcast_party: Some(true),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(kos_resp.status(), StatusCode::OK);
+
+        let rally_resp = api_party_rally(
+            State(Arc::clone(&st)),
+            Json(PartyRallyReq {
+                action: "set".into(),
+                planet: "Crusader".into(),
+                zone: "Grim HEX".into(),
+                note: "Form up for sweep".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(rally_resp.status(), StatusCode::OK);
+        let eff_rally = st.effective_rally_pin().unwrap();
+        assert_eq!(eff_rally["zone"], "Grim HEX");
+
+        {
+            let mut cfg = st.config.lock().unwrap();
+            cfg.pilot_role = "FLIGHT LEAD".into();
+        }
+        let local_pkt = build_local_squad_pkt(&st, "peer_alpha1", None);
+        assert_eq!(local_pkt.role, "FLIGHT LEAD");
+        assert_eq!(local_pkt.kos_alert_handle, "Griefer_99");
+        assert_eq!(local_pkt.rally_planet, "Crusader");
+        assert_eq!(local_pkt.rally_zone, "Grim HEX");
+
+        // Verify wingman receiving a peer's KOS broadcast gets an F-16 Red Hostile contact
+        let mut wingman_ship = TelemetrySimulator::default().ship;
+        let peer_fleet = vec![AllyShipState {
+            callsign: "WING-2".into(),
+            kos_alert_handle: "PirateBoss_77".into(),
+            planet: "Hurston".into(),
+            zone: "Everus Harbor".into(),
+            ..AllyShipState::default()
+        }];
+        inject_tactical_kos_contacts(&mut wingman_ship, &peer_fleet, &json!({}), "WingmanSelf");
+        assert!(wingman_ship.radar_contacts.iter().any(|c| {
+            c.callsign == "PirateBoss_77"
+                && c.iff == "hostile"
+                && c.hostile
+                && c.telemetry_authority == "party_kos"
+        }));
     }
 }

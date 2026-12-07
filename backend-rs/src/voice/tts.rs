@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 fn now_epoch() -> f64 {
     SystemTime::now()
@@ -31,6 +32,7 @@ pub struct VoiceEngine {
     pub heartbeat: Mutex<HeartbeatState>,
     cached_p2_voices: Mutex<Vec<Value>>,
     cached_direct_voices: Mutex<Vec<Value>>,
+    cached_win_voices: Mutex<Vec<Value>>,
     cached_probe: Mutex<Option<Value>>,
 }
 
@@ -48,6 +50,7 @@ impl VoiceEngine {
             }),
             cached_p2_voices: Mutex::new(Vec::new()),
             cached_direct_voices: Mutex::new(Vec::new()),
+            cached_win_voices: Mutex::new(Vec::new()),
             cached_probe: Mutex::new(None),
         }
     }
@@ -204,8 +207,166 @@ impl VoiceEngine {
         items
     }
 
+    fn apply_no_window_flags(cmd: &mut std::process::Command) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(not(windows))]
+        let _ = cmd;
+    }
+
+    pub fn enumerate_windows_sapi_voices() -> Vec<Value> {
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            Self::apply_no_window_flags(&mut cmd);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { ($_.VoiceInfo.Name) + '|' + ($_.VoiceInfo.Culture.Name) + '|' + ($_.VoiceInfo.Gender) }; $s.Dispose()",
+            ]);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let mut parsed = Vec::new();
+                    let mut seen = HashSet::new();
+                    for line in stdout.lines() {
+                        let parts: Vec<&str> = line.trim().split('|').collect();
+                        let name = parts.first().copied().unwrap_or("").trim();
+                        if name.is_empty() || !seen.insert(name.to_string()) {
+                            continue;
+                        }
+                        let culture = parts.get(1).copied().unwrap_or("en-US").trim();
+                        let gender = parts.get(2).copied().unwrap_or("").trim().to_lowercase();
+                        parsed.push(json!({
+                            "voice_id": name,
+                            "name": name,
+                            "display_name": if gender.is_empty() { format!("{name} ({culture})") } else { format!("{name} ({culture}, {gender})") },
+                            "accent": culture,
+                            "gender": gender,
+                            "category": "windows_sapi",
+                        }));
+                    }
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+        }
+        vec![
+            json!({
+                "voice_id": "Microsoft David Desktop",
+                "name": "Microsoft David Desktop",
+                "display_name": "Microsoft David Desktop (en-US, male)",
+                "accent": "en-US",
+                "gender": "male",
+                "category": "windows_sapi",
+            }),
+            json!({
+                "voice_id": "Microsoft Zira Desktop",
+                "name": "Microsoft Zira Desktop",
+                "display_name": "Microsoft Zira Desktop (en-US, female)",
+                "accent": "en-US",
+                "gender": "female",
+                "category": "windows_sapi",
+            }),
+        ]
+    }
+
+    pub async fn synthesize_windows_native_wav(cleaned_text: &str, voice_id: &str) -> Result<Vec<u8>, String> {
+        #[cfg(not(windows))]
+        {
+            let _ = (cleaned_text, voice_id);
+            return Err("windows_native_unsupported_os".into());
+        }
+        #[cfg(windows)]
+        {
+            let safe_text: String = cleaned_text
+                .chars()
+                .filter(|c| !c.is_control() || *c == ' ')
+                .take(1200)
+                .collect();
+            if safe_text.trim().is_empty() {
+                return Err("empty".into());
+            }
+            // Only forward an explicit Windows voice name (ignore ElevenLabs UUIDs/IDs or "default")
+            let trimmed_vid = voice_id.trim();
+            let safe_voice: String = if trimmed_vid.eq_ignore_ascii_case("default")
+                || trimmed_vid.is_empty()
+                || (trimmed_vid.len() >= 18 && !trimmed_vid.contains(' '))
+            {
+                String::new()
+            } else {
+                trimmed_vid
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
+                    .take(80)
+                    .collect()
+            };
+            let out_path = std::env::temp_dir().join(format!("aether_sapi_{}.wav", Uuid::new_v4().simple()));
+            let out_path_str = out_path.to_string_lossy().to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                let mut cmd = std::process::Command::new("powershell.exe");
+                Self::apply_no_window_flags(&mut cmd);
+                cmd.env("AETHER_TTS_TEXT", &safe_text)
+                    .env("AETHER_TTS_VOICE", &safe_voice)
+                    .env("AETHER_TTS_OUT", &out_path_str)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $v = $env:AETHER_TTS_VOICE; if ($v) { try { $s.SelectVoice($v) } catch {} }; $s.SetOutputToWaveFile($env:AETHER_TTS_OUT); $s.Speak($env:AETHER_TTS_TEXT); $s.Dispose()",
+                    ]);
+                let output = cmd.output().map_err(|e| format!("windows_native_spawn:{e}"))?;
+                let bytes = std::fs::read(&out_path).unwrap_or_default();
+                let _ = std::fs::remove_file(&out_path);
+                if !output.status.success() || bytes.len() < 44 || !bytes.starts_with(b"RIFF") {
+                    let err_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    return Err(if err_txt.is_empty() {
+                        "windows_native_synth_failed".to_string()
+                    } else {
+                        format!("windows_native_synth_failed:{err_txt}")
+                    });
+                }
+                Ok(bytes)
+            })
+            .await
+            .map_err(|e| format!("windows_native_join:{e}"))?;
+            res
+        }
+    }
+
     pub async fn list_voices(&self, http: &reqwest::Client, cfg: &AetherConfig, provider_override: Option<&str>) -> Value {
         let provider = provider_override.unwrap_or(&cfg.tts_provider).trim().to_lowercase();
+        if provider == "windows_native" {
+            let cached = self.cached_win_voices.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let voices = if cached.is_empty() {
+                let probed = tokio::task::spawn_blocking(Self::enumerate_windows_sapi_voices)
+                    .await
+                    .unwrap_or_default();
+                if !probed.is_empty() {
+                    *self.cached_win_voices.lock().unwrap_or_else(|e| e.into_inner()) = probed.clone();
+                }
+                probed
+            } else {
+                cached
+            };
+            return json!({
+                "provider": "windows_native",
+                "account_connected": true,
+                "zero_key_local": true,
+                "voices": voices,
+                "note": "Offline Windows SAPI Speech Synthesizer ($0 cost, zero account required).",
+            });
+        }
         if provider == "elevenlabs_direct" {
             if cfg.elevenlabs_api_key.trim().is_empty() {
                 let cached = self.cached_direct_voices.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -314,7 +475,10 @@ impl VoiceEngine {
                 json!({"provider": cfg_snap.tts_provider}),
             );
         }
-        if target_prov != "player2_elevenlabs" && target_prov != "elevenlabs_direct" {
+        if target_prov != "player2_elevenlabs"
+            && target_prov != "elevenlabs_direct"
+            && target_prov != "windows_native"
+        {
             target_prov = if !cfg_snap.elevenlabs_api_key.trim().is_empty() {
                 "elevenlabs_direct".into()
             } else {
@@ -435,12 +599,16 @@ impl VoiceEngine {
             return Err("empty".into());
         }
         let prov = cfg.tts_provider.trim().to_lowercase();
-        let vid = voice_id_override.unwrap_or(&cfg.elevenlabs_voice_id).trim();
-        if !crate::security::is_valid_voice_id(vid) {
-            return Err("invalid_voice_id".into());
-        }
         if prov == "browser" {
             return Err("browser_selected".into());
+        }
+        let vid = voice_id_override.unwrap_or(&cfg.elevenlabs_voice_id).trim();
+        if prov == "windows_native" {
+            let wav = Self::synthesize_windows_native_wav(cleaned, vid).await?;
+            return Ok((wav, "windows_native"));
+        }
+        if !crate::security::is_valid_voice_id(vid) {
+            return Err("invalid_voice_id".into());
         }
         let direct = prov == "elevenlabs_direct";
         if direct && cfg.elevenlabs_api_key.trim().is_empty() {

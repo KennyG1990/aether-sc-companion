@@ -806,6 +806,11 @@ body,
   filter: drop-shadow(0 0 4px rgba(250, 204, 21, 0.55));
 }
 
+.f16-blip-rally {
+  color: #67e8f9;
+  filter: drop-shadow(0 0 6px rgba(103, 232, 249, 0.72));
+}
+
 .f16-blip-self {
   color: #e2e8f0;
   filter: drop-shadow(0 0 4px rgba(226, 232, 240, 0.5));
@@ -949,6 +954,16 @@ body,
 }
 .holo-tag-unknown .holo-tag-title {
   color: #facc15;
+}
+
+.holo-tag-rally {
+  --tag-glow: rgba(103, 232, 249, 0.44);
+}
+.holo-tag-rally .holo-tag-title {
+  color: #67e8f9;
+}
+.holo-tag-rally .holo-tag-sub {
+  color: #fde68a;
 }
 
 /* Conditional volatile Quantanium timer HUD pill (ONLY visible when Quantanium countdown is active!) */
@@ -1332,6 +1347,7 @@ body,
   position: fixed;
   inset: 0;
   z-index: 40;
+  pointer-events: auto;
   background: rgba(1, 5, 7, 0.72);
   backdrop-filter: blur(10px);
   display: flex;
@@ -2118,7 +2134,7 @@ body,
   position: fixed;
   top: 12px;
   right: 14px;
-  width: 404px;
+  width: 468px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2126,6 +2142,12 @@ body,
   user-select: none;
   background: transparent;
   z-index: 9999;
+}
+
+.sc-hud-pill.rally {
+  border-color: rgba(103, 232, 249, 0.65);
+  background: rgba(6, 26, 34, 0.78);
+  color: #cffafe;
 }
 
 .sc-hud-pill {
@@ -2187,6 +2209,10 @@ body,
   inset: 0;
   z-index: 6;
   pointer-events: none;
+}
+
+.shipyard-root.modal-open {
+  z-index: 50;
 }
 
 .shipyard-top-ribbon {
@@ -2282,12 +2308,18 @@ body,
   pointer-events: auto;
 }
 
+.shipyard-stage > canvas {
+  position: relative;
+  z-index: 1;
+}
+
 .shipyard-empty-stage {
   position: absolute;
   top: 46%;
   left: 50%;
   transform: translate(-50%, -50%);
   isolation: isolate;
+  z-index: 12;
   text-align: center;
   padding: 16px 24px;
   border-radius: 22px;
@@ -2296,7 +2328,7 @@ body,
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   box-shadow: none;
-  pointer-events: none;
+  pointer-events: auto;
   max-width: 340px;
   text-shadow: 0 1px 10px rgba(1, 6, 9, 0.92);
 }

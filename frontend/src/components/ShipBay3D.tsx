@@ -14,6 +14,7 @@ import {
   ShoppingBag,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -502,6 +503,15 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
   const [cartOpen, setCartOpen] = useState<boolean>(false);
   const [shipPickerOpen, setShipPickerOpen] = useState<boolean>(false);
   const [shipSearch, setShipSearch] = useState<string>("");
+  const [importOpen, setImportOpen] = useState<boolean>(false);
+  const [importText, setImportText] = useState<string>("");
+  const [importBusy, setImportBusy] = useState<boolean>(false);
+  const [importResult, setImportResult] = useState<{
+    ok: boolean;
+    imported_count?: number;
+    unmatched?: string[];
+    error?: string;
+  } | null>(null);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [statusError, setStatusError] = useState<string>("");
   const [webglFallback, setWebglFallback] = useState<boolean>(false);
@@ -723,7 +733,11 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
     renderer.setClearColor(0x000000, 0);
-    container.appendChild(renderer.domElement);
+    if (container.firstChild) {
+      container.insertBefore(renderer.domElement, container.firstChild);
+    } else {
+      container.appendChild(renderer.domElement);
+    }
 
     let contextLost = false;
     const detachContextGuards = attachWebGLContextGuards(
@@ -1215,6 +1229,37 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
     }
   };
 
+  const handleImportFleet = async () => {
+    const raw = importText.trim();
+    if (!raw) return;
+    setImportBusy(true);
+    setImportResult(null);
+    setStatusError("");
+    try {
+      const res = await fetch("/api/shipyard/hangar/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          raw_payload: raw,
+          location: shipTelemetry.planet || "Crusader",
+          set_first_active: !configuredShipName && !shipSpec,
+        }),
+      });
+      const d = await res.json();
+      setImportResult(d);
+      if (res.ok && d.ok) {
+        if (Array.isArray(d.hangar_ships)) setOwnedHangarShips(d.hangar_ships);
+        const firstShip = d.imported?.[0]?.ship_name;
+        await fetchState(firstShip || undefined);
+        onAnnounce?.(`HANGAR // IMPORTED ${d.imported_count} VESSEL(S)`);
+      }
+    } catch {
+      setImportResult({ ok: false, error: "Could not reach Hangar Fleet Importer." });
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   const handleSyncCatalog = async () => {
     setSyncing(true);
     try {
@@ -1261,7 +1306,7 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
   const dQt = cur && base ? Math.round(cur.qt_speed_mms - base.qt_speed_mms) : 0;
 
   return (
-    <div className="shipyard-root">
+    <div className={`shipyard-root${importOpen ? " modal-open" : ""}`}>
       {/* === 1. TOP WHISPER STAT STRIP === */}
       {/* === 1. MINIMALIST TOP FLOATING HEADER RIBBON === */}
       <div className="shipyard-top-ribbon">
@@ -1443,6 +1488,16 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
               </div>
             )}
           </div>
+          <button
+            className={`shipyard-chip-btn ${importOpen ? "active" : ""}`}
+            onClick={() => {
+              setImportOpen((v) => !v);
+              setShipPickerOpen(false);
+            }}
+            title="Import owned ships from HangarXPLOR JSON, Fleetyards JSON, or text list"
+          >
+            <Upload size={10} /> Import Fleet
+          </button>
           {(shipSpec?.planned_slots || 0) > 0 && (
             <button
               className="shipyard-chip-btn active"
@@ -1527,8 +1582,15 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
           <div className="shipyard-empty-stage">
             <div className="shipyard-empty-title">NO ACTIVE VESSEL</div>
             <div className="shipyard-empty-sub">
-              Tell Aether what you are flying (for example, “We’re in a Cutlass Black”) or pick a ship above.
+              Tell Aether what you are flying (for example, “We’re in a Cutlass Black”), pick a ship above, or 1-click import your owned fleet.
             </div>
+            <button
+              className="shipyard-chip-btn active"
+              style={{ marginTop: 10 }}
+              onClick={() => setImportOpen(true)}
+            >
+              <Upload size={11} /> 1-Click Import Fleet
+            </button>
           </div>
         )}
         <svg className="shipyard-leader-svg">
@@ -1971,6 +2033,88 @@ export const ShipBay3D: React.FC<ShipBay3DProps> = ({
       </div>
 
       {/* === 4. BOTTOM-LEFT SLEEK COLLAPSIBLE SHOPPING LIST PILL === */}
+      {importOpen && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 45 }}
+          onClick={() => setImportOpen(false)}
+        >
+          <div
+            className="modal-panel"
+            style={{ maxWidth: 520, padding: 16 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <div className="card-title" style={{ marginBottom: 0, display: "flex", alignItems: "center", gap: 6 }}>
+                <Upload size={13} color="#5eead4" /> 1-Click Hangar Fleet Importer
+              </div>
+              <button className="btn icon-only" onClick={() => setImportOpen(false)} aria-label="Close Importer">
+                <X size={13} />
+              </button>
+            </div>
+            <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45, marginBottom: 8 }}>
+              Paste exported JSON from <strong>HangarXPLOR</strong>, <strong>Fleetyards</strong>, or <strong>Erkul</strong>, or list your ships one per line / comma-separated.
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8, flexWrap: "wrap" }}>
+              <label className="shipyard-chip-btn active" style={{ cursor: "pointer" }}>
+                <Upload size={10} /> Choose .json / .txt File
+                <input
+                  type="file"
+                  accept=".json,.txt,.csv"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (!f) return;
+                    const reader = new FileReader();
+                    reader.onload = () => setImportText(String(reader.result || ""));
+                    reader.readAsText(f);
+                  }}
+                />
+              </label>
+              <span style={{ fontSize: 10, color: "#94a3b8" }}>Zero ships pre-loaded until you import.</span>
+            </div>
+            <textarea
+              className="text-input"
+              rows={5}
+              style={{ width: "100%", fontFamily: "Consolas, monospace", fontSize: 11, marginBottom: 8 }}
+              placeholder={'Cutlass Black, MISC Prospector, Anvil Carrack\n— OR paste HangarXPLOR [{"name": "..."}] JSON'}
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+              <button className="btn" onClick={() => setImportOpen(false)}>
+                Close
+              </button>
+              <button
+                className="btn active"
+                disabled={importBusy || !importText.trim()}
+                onClick={() => void handleImportFleet()}
+              >
+                {importBusy ? "Importing..." : "Import Into My Hangar"}
+              </button>
+            </div>
+            {importResult && (
+              <div
+                style={{
+                  marginTop: 8,
+                  fontSize: 11,
+                  color: importResult.ok ? "#6ee7b7" : "#fca5a5",
+                  lineHeight: 1.4,
+                }}
+              >
+                {importResult.ok
+                  ? `Imported ${importResult.imported_count} ship(s) into My Hangar.${
+                      importResult.unmatched?.length
+                        ? ` Unmatched: ${importResult.unmatched.join(", ")}`
+                        : ""
+                    }`
+                  : importResult.error || "No ships matched."}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {(cart.length > 0 || cartOpen) && (
         <div className="shipyard-cart-dock">
           <button

@@ -137,6 +137,12 @@ pub struct SquadStatePacket {
     pub shard_id: String,
     #[serde(default)]
     pub kos_alert_handle: String,
+    #[serde(default)]
+    pub rally_planet: String,
+    #[serde(default)]
+    pub rally_zone: String,
+    #[serde(default)]
+    pub rally_note: String,
     #[serde(default = "now_epoch")]
     pub timestamp: f64,
 }
@@ -181,6 +187,9 @@ impl Default for SquadStatePacket {
             incapacitated: false,
             shard_id: String::new(),
             kos_alert_handle: String::new(),
+            rally_planet: String::new(),
+            rally_zone: String::new(),
+            rally_note: String::new(),
             timestamp: now_epoch(),
         }
     }
@@ -216,6 +225,9 @@ impl SquadStatePacket {
         self.status = sanitize_squad_token(&self.status, 24);
         self.shard_id = sanitize_squad_token(&self.shard_id, 48);
         self.kos_alert_handle = sanitize_squad_token(&self.kos_alert_handle, 32);
+        self.rally_planet = sanitize_squad_token(&self.rally_planet, 32);
+        self.rally_zone = sanitize_squad_token(&self.rally_zone, 64);
+        self.rally_note = sanitize_squad_token(&self.rally_note, 80);
         self.weapons_summary = sanitize_squad_token(&self.weapons_summary, 140);
         self.missiles_summary = sanitize_squad_token(&self.missiles_summary, 120);
         self.shields_summary = sanitize_squad_token(&self.shields_summary, 80);
@@ -826,6 +838,10 @@ fn ingest_encrypted_wire_bytes(client: &EncryptedLobbyClient, norm_code: &str, r
                 incoming_missile: pkt.incoming_missile,
                 incapacitated: pkt.incapacitated,
                 shard_id: pkt.shard_id.clone(),
+                kos_alert_handle: pkt.kos_alert_handle.clone(),
+                rally_planet: pkt.rally_planet.clone(),
+                rally_zone: pkt.rally_zone.clone(),
+                rally_note: pkt.rally_note.clone(),
                 last_seen: now_epoch(),
                 relay_source: "encrypted_lobby".into(),
             };
@@ -838,21 +854,23 @@ fn ingest_encrypted_wire_bytes(client: &EncryptedLobbyClient, norm_code: &str, r
     }
 }
 
-fn packet_sync_sig(
-    p: &SquadStatePacket,
-) -> (String, String, String, String, bool, bool, String, i32, i32, u16, String) {
-    (
-        p.planet.clone(),
-        p.zone.clone(),
-        p.ship_name.clone(),
-        p.status.clone(),
+fn packet_sync_sig(p: &SquadStatePacket) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        p.planet,
+        p.zone,
+        p.ship_name,
+        p.status,
         p.under_fire,
         p.incapacitated,
-        p.shard_id.clone(),
+        p.shard_id,
         (p.shields_pct as i32) / 3,
         (p.hull_pct as i32) / 3,
         p.missiles_remaining,
-        p.weapons_summary.clone(),
+        p.weapons_summary,
+        p.kos_alert_handle,
+        p.rally_planet,
+        p.rally_zone,
     )
 }
 

@@ -56,6 +56,10 @@ export const PartyModal: React.FC<PartyModalProps> = ({
   const [friendNickInput, setFriendNickInput] = useState("");
   const [peerSearch, setPeerSearch] = useState("");
   const [callsignDraft, setCallsignDraft] = useState(config?.pilot_callsign || "CMDR-01");
+  const [roleDraft, setRoleDraft] = useState(config?.pilot_role || "PILOT");
+  const [rallyPlanetDraft, setRallyPlanetDraft] = useState("");
+  const [rallyZoneDraft, setRallyZoneDraft] = useState("");
+  const [rallyNoteDraft, setRallyNoteDraft] = useState("");
   const [customRelayDraft, setCustomRelayDraft] = useState(status?.custom_relay_url || "");
   const [relayModeDraft, setRelayModeDraft] = useState(
     status?.party_relay_mode || config?.party_relay_mode || "internet_free"
@@ -68,6 +72,7 @@ export const PartyModal: React.FC<PartyModalProps> = ({
   useEffect(() => {
     if (visible) {
       setCallsignDraft(config?.pilot_callsign || status?.pilot_callsign || "CMDR-01");
+      setRoleDraft(config?.pilot_role || status?.pilot_role || "PILOT");
       setCustomRelayDraft(status?.custom_relay_url || config?.custom_relay_url || "");
       setRelayModeDraft(status?.party_relay_mode || config?.party_relay_mode || "internet_free");
       void onRefresh();
@@ -439,20 +444,41 @@ export const PartyModal: React.FC<PartyModalProps> = ({
             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
               <input
                 className="text-input"
-                style={{ maxWidth: 180 }}
+                style={{ maxWidth: 165 }}
                 value={callsignDraft}
                 onChange={(e) => setCallsignDraft(e.target.value)}
                 placeholder="Pilot Callsign"
               />
-              <button
-                className="btn"
-                onClick={async () => {
-                  await onSaveConfig({ pilot_callsign: callsignDraft.trim() || "CMDR-01" });
-                  setNotice("Updated callsign.");
+              <select
+                className="select-input"
+                aria-label="Squad Role"
+                style={{ maxWidth: 135 }}
+                value={roleDraft}
+                onChange={async (e) => {
+                  const nextRole = e.target.value;
+                  setRoleDraft(nextRole);
+                  await onSaveConfig({ pilot_role: nextRole });
+                  setNotice(`Role updated to ${nextRole}.`);
                   await onRefresh();
                 }}
               >
-                Save Callsign
+                <option value="PILOT">Role: PILOT</option>
+                <option value="FLIGHT LEAD">Role: FLIGHT LEAD</option>
+                <option value="CAP ESCORT">Role: CAP ESCORT</option>
+                <option value="MINER">Role: MINER</option>
+                <option value="SALVAGE">Role: SALVAGE</option>
+                <option value="MEDEVAC">Role: MEDEVAC</option>
+                <option value="HAULER">Role: HAULER</option>
+              </select>
+              <button
+                className="btn"
+                onClick={async () => {
+                  await onSaveConfig({ pilot_callsign: callsignDraft.trim() || "CMDR-01", pilot_role: roleDraft });
+                  setNotice("Updated callsign & role.");
+                  await onRefresh();
+                }}
+              >
+                Save Identity
               </button>
               <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
                 Broadcasting:{" "}
@@ -461,6 +487,79 @@ export const PartyModal: React.FC<PartyModalProps> = ({
                 </strong>
                 {localLoc?.ship_name ? ` · ${localLoc.ship_name}` : ""}
               </span>
+            </div>
+
+            {/* Squad Leader Rally Waypoint Pin */}
+            <div
+              style={{
+                marginTop: 10,
+                paddingTop: 8,
+                borderTop: "1px solid rgba(94, 234, 212, 0.14)",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <span style={{ fontSize: 10.5, fontWeight: 700, color: "#67e8f9", letterSpacing: "0.08em" }}>
+                  ◈ SQUAD RALLY WAYPOINT
+                </span>
+                {status?.rally_pin && (
+                  <span style={{ fontSize: 10, color: "#fbbf24" }}>
+                    ACTIVE: {status.rally_pin.zone} ({status.rally_pin.planet})
+                  </span>
+                )}
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1.2fr 1.2fr auto auto", gap: 6, alignItems: "center" }}>
+                <input
+                  className="text-input"
+                  value={rallyPlanetDraft}
+                  onChange={(e) => setRallyPlanetDraft(e.target.value)}
+                  placeholder="Planet (e.g. Crusader)"
+                />
+                <input
+                  className="text-input"
+                  value={rallyZoneDraft}
+                  onChange={(e) => setRallyZoneDraft(e.target.value)}
+                  placeholder="Rally zone (e.g. Grim HEX)"
+                />
+                <input
+                  className="text-input"
+                  value={rallyNoteDraft}
+                  onChange={(e) => setRallyNoteDraft(e.target.value)}
+                  placeholder="Order / note..."
+                />
+                <button
+                  className="btn active"
+                  disabled={busy}
+                  onClick={async () => {
+                    const pl = rallyPlanetDraft.trim() || localLoc?.planet || "Crusader";
+                    const zn = rallyZoneDraft.trim() || localLoc?.zone || pl;
+                    await fetch("/api/party/rally", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ action: "set", planet: pl, zone: zn, note: rallyNoteDraft.trim() }),
+                    });
+                    setNotice(`Broadcasted ◈ RALLY waypoint: ${zn} (${pl}).`);
+                    await onRefresh();
+                  }}
+                >
+                  Broadcast Rally
+                </button>
+                {status?.rally_pin && (
+                  <button
+                    className="btn"
+                    onClick={async () => {
+                      await fetch("/api/party/rally", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ action: "clear" }),
+                      });
+                      setNotice("Cleared Squad Rally waypoint.");
+                      await onRefresh();
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
