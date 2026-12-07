@@ -63,6 +63,28 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: Purge Pre-Populated User/Party/Flight/Form Defaults on Clean Factory Boot & Deliver Honest Product-Appeal Roadmap
+Lane: FULL | Timestamp: 2026-12-06 19:26 America/Toronto | Status: SPECIFIED -> VERIFIED
+
+BASELINE: branch dev @ c626779 (origin/dev = origin/main = c626779) | live :8785 & user settings untouched; audit reproduced pre-populated user/session state: (1) TelemetrySimulator::default().allies populated fake wingmen Valkyrie-2/Atlas-4 causing "Party (2)" and fake blips on solo boot; (2) ShipTelemetry::default() + App.tsx DEFAULT_SHIP set speed_mps=185, radar_altitude_m=4200, H2/QT 78%/64%, and projected an orbiting YOU beacon without an active ship; (3) InspectorPanel.tsx pre-filled logDelta=185000, kosReason, splitGross=850000/250000, klescher 1h30m, and auto-ran calculators on Tactical tab open; (4) installer.rs copied portable data without is_packaged_release() check.
+RECONCILE: audited simulator.rs, installer.rs, main.rs, compiler.rs, App.tsx, HoloDeck3D.tsx, and InspectorPanel.tsx; separated immutable game reference catalogs (Stanton/Pyro/Nyx Atlas, 95+ carrier/vehicle fitments, component specs, UEX base commodities) from mutable user/session defaults; no capability-map delta; 3-strike & hazard sweep: clean.
+PLAN: zero ShipTelemetry idle speed/alt and restore 100% tanks, clear default simulator.allies (sim allies now created only on explicit distress/party simulation), guard portable installer copy behind is_packaged_release() && source_exe_override.is_none(), add test_v104_clean_factory_boot_zero_prepopulated_user_or_party_data, gate ownGroup.visible on configured ship/live/party/focus in HoloDeck3D, clear InspectorPanel form defaults + auto-calculations (adding Analyze button on Combat Advisor), verify dist/ only contains AETHER.exe, run 80 offline Rust tests + :8786 clean-boot 1280x800 QA, push dev/main (no Release) & sync Issue #1 + Project #8.
+IMPLEMENT:
+- backend-rs/src/telemetry/simulator.rs: zeroed default speed_mps/radar_altitude_m/yaw_deg, 100% H2/QT, allies=Vec::new(), explicit SIM-WING-1 creation for ally_critical scenario, and clean reset in all_clear.
+- backend-rs/src/installer.rs: guarded portable DB/settings copy with is_packaged_release() && source_exe_override.is_none().
+- backend-rs/src/main.rs: added test_v104_clean_factory_boot_zero_prepopulated_user_or_party_data and updated test_zero_signup_mqtt_ws_party_sync_friend_invites_and_gamelog_location:8860 after plan review to assert empty clean-boot effective_fleet().
+- frontend/src/{App.tsx,components/HoloDeck3D.tsx,components/InspectorPanel.tsx}: zeroed DEFAULT_SHIP idle motion/alt, gated ownGroup.visible on active vessel/telemetry/party, emptied Tactical inputs & removed mount auto-calcs (added Combat Advisor Analyze button).
+VALIDATE:
+- Frontend (`npm run build`): exit 0, 0 TS errors (3.87s, chunks < 500 kB).
+- Offline Rust suite (`cargo test --offline` with NO_PROXY=127.0.0.1,localhost): 80 passed, 0 failed (6.04s).
+- Packaging (`build-exe.ps1` + `pefile` + `Get-ChildItem dist`): removed stale AETHER-latest.exe; dist/ contains solely AETHER.exe (19.69 MB, CRT_DLL_IMPORTS=0, --headless-smoke ok:true).
+- Isolated :8786 Chromium 1280x800 Clean-Boot QA (fresh temp AETHER_DATA_DIR, no simulation triggered): 0 console/uncaught errors, 0 HTTP >=400, Party button="Party" (no (2)), 0 .f16-blip icons, 0 Valkyrie-2/Atlas-4 matches, 0 m/s & 100%/100% H2/QT; RAG tab=0 episodic memories; Tactical tab=0 KOS items, empty inputs, 0 auto-calculated results; tagOverlapCount=0, hudOverlapCount=0 (final_step_888.png). Teardown verified LISTEN_8786=0, TEMP_QA_EXISTS=False, live settings hash unchanged.
+REVIEW: all clean-boot requirements done (evidenced); immutable Star Citizen game reference data cleanly separated from mutable user state; delivered prioritized 6-feature appeal roadmap for follow-up.
+CLOSE: privacy scan clean; pushing dev & fast-forwarding main (no GitHub Release); updating GitHub Issue #1 & Project #8. Suggested commit title: chore(defaults): purge pre-populated fake user, party, flight, and form defaults on clean boot
+AAR: Triggers: (1) Existing test_zero_signup_mqtt_ws_party_sync_friend_invites_and_gamelog_location:8860 explicitly asserted pre-populated simulator allies existed on boot -> handed back via enter_plan_mode and updated contract cleanly to assert empty factory fleet; (2) Discovered stale dist/AETHER-latest.exe artifact left in dist/ -> removed so dist/ ships strictly AETHER.exe. Sustain: Isolating a fresh temp AETHER_DATA_DIR in Chromium QA proves true first-run UX cleanly. Improve approach: Check dist/ cleanliness on every release build. No evidenced risk delta.
+```
+
+```text
 Task: F-16 HSD / FCR 4-Color IFF Blip System (Party Green, Friendly Blue, Hostile Red, Unknown Yellow) & Target Acquisition Box
 Lane: FULL | Timestamp: 2026-12-06 17:00 America/Toronto | Status: SPECIFIED -> VERIFIED (for code, 79/79 Rust tests, dist\AETHER.exe packaging, and 1280x800 Chromium simulated 4-IFF verification; live CIG gRPC radar tracks remain hardware/session-dependent)
 

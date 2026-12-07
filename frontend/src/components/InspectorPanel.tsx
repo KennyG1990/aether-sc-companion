@@ -151,26 +151,26 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [logbook, setLogbook] = useState<any>(null);
   const [logCat, setLogCat] = useState("cargo_sell");
   const [logSum, setLogSum] = useState("");
-  const [logDelta, setLogDelta] = useState<string>("185000");
+  const [logDelta, setLogDelta] = useState<string>("");
   const [keybindProfile, setKeybindProfile] = useState<any>(null);
 
   // Survival, KOS Dossier, Fixer Ops, Mo.Trader Crew Split, ASOP/Klescher & Quantum Radio state
   const [kosItems, setKosItems] = useState<any[]>([]);
   const [aboardCrew, setAboardCrew] = useState<string[]>([]);
   const [kosHandle, setKosHandle] = useState("");
-  const [kosReason, setKosReason] = useState("Mantis snare pirate / pad-rammer");
+  const [kosReason, setKosReason] = useState("");
   const [kosThreat, setKosThreat] = useState("KOS");
 
   const [fixerOp, setFixerOp] = useState<any>(null);
   const [fixerStyle, setFixerStyle] = useState("auto");
 
-  const [splitGross, setSplitGross] = useState<number>(850000);
-  const [splitCost, setSplitCost] = useState<number>(250000);
+  const [splitGross, setSplitGross] = useState<number>(0);
+  const [splitCost, setSplitCost] = useState<number>(0);
   const [splitHandlesInput, setSplitHandlesInput] = useState<string>("");
   const [splitResult, setSplitResult] = useState<any>(null);
 
-  const [klescherHours, setKlescherHours] = useState<number>(1);
-  const [klescherMins, setKlescherMins] = useState<number>(30);
+  const [klescherHours, setKlescherHours] = useState<number>(0);
+  const [klescherMins, setKlescherMins] = useState<number>(0);
   const [klescherResult, setKlescherResult] = useState<any>(null);
   const [asopShip, setAsopShip] = useState<string>("");
   const [asopClaims, setAsopClaims] = useState<any[]>([]);
@@ -422,15 +422,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         .catch(() => undefined);
     }
     if (tab === "tactical") {
-      void runRouteCalc(false);
-      void runMiningCalc();
-      void runCombatCalc(combatEnemy);
       void loadLogbook();
       void loadKeybindProfile();
       void loadKosAndCrew();
       void loadFixer();
-      void runCrewSplit();
-      void runKlescherCalc();
     }
     if (tab === "api") loadApiDoc();
   }, [tab, refreshTick]);
@@ -2984,6 +2979,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <option value="Aegis Hammerhead">Aegis Hammerhead</option>
                   <option value="Aegis Polaris">Aegis Polaris (Capital)</option>
                 </select>
+                <button className="btn active" onClick={() => void runCombatCalc(combatEnemy)}>
+                  Analyze
+                </button>
               </div>
               {combatResult && (
                 <div style={{ fontSize: 11.5, lineHeight: 1.5, color: "#cbd5e1" }}>

@@ -8856,8 +8856,8 @@ mod tests {
             gl.detected_shard = "pub_us_042".to_string();
         }
 
-        // Before party starts, simulator allies are visible; once active, fake allies hide until live peer syncs
-        assert!(!st_a.effective_fleet().is_empty());
+        // Clean factory boot starts with zero pre-populated fake allies; fleet populates strictly from live party sync
+        assert!(st_a.effective_fleet().is_empty());
 
         st_a.friend_inbox.start(&fc_a, Some(&broker_url), st_a.ws_tx.clone());
         let mut ws_rx_a = st_a.ws_tx.subscribe();
@@ -9438,5 +9438,28 @@ mod tests {
             .radar_contacts
             .iter()
             .all(|c| c.telemetry_authority != "party_sim"));
+    }
+
+    #[test]
+    fn test_v104_clean_factory_boot_zero_prepopulated_user_or_party_data() {
+        let st = test_app_state(8786);
+        assert!(st.config.lock().unwrap().ship_name.is_empty());
+        assert!(
+            st.effective_fleet().is_empty(),
+            "clean boot must have zero pre-populated party wingmen"
+        );
+        {
+            let sim = st.simulator.lock().unwrap();
+            assert!(sim.allies.is_empty());
+            assert!(sim.ship.radar_contacts.is_empty());
+            assert_eq!(sim.ship.speed_mps, 0.0);
+            assert_eq!(sim.ship.radar_altitude_m, 0.0);
+        }
+        assert!(st.store.list_memories(50, None).is_empty());
+        assert!(st.store.list_hangar_ships().is_empty());
+        assert!(st.store.list_shopping_items(true).is_empty());
+        assert!(st.store.list_kos_dossier(50).is_empty());
+        assert!(st.store.list_party_friends().is_empty());
+        assert!(st.store.list_trade_plans(10).is_empty());
     }
 }
