@@ -385,12 +385,14 @@ pub fn install_aether_to_directory(
         let _ = fs::write(&flag_file, "Store AETHER persistent data in ./data\n");
         let d = resolved.join("data");
         let _ = fs::create_dir_all(&d);
-        let src_data = resolve_data_dir();
-        for fname in ["aether_memory.db", "aether_settings.json"] {
-            let s = src_data.join(fname);
-            let dst = d.join(fname);
-            if s.is_file() && !dst.is_file() {
-                let _ = fs::copy(&s, &dst);
+        if crate::config::is_packaged_release() && source_exe_override.is_none() {
+            let src_data = resolve_data_dir();
+            for fname in ["aether_memory.db", "aether_settings.json"] {
+                let s = src_data.join(fname);
+                let dst = d.join(fname);
+                if s.is_file() && !dst.is_file() {
+                    let _ = fs::copy(&s, &dst);
+                }
             }
         }
         d

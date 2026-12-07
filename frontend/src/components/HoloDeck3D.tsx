@@ -1528,9 +1528,18 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
           corpseGroup.visible = false;
         }
 
-        // Own ship position (only shown in the system where the pilot actually is!)
+        // Own ship position (only shown when vessel configured, telemetry live/active, party active, or explicitly focused!)
         const ownSys = inferSystemForPlanet(s.zone) || inferSystemForPlanet(s.planet) || "Stanton";
-        ownGroup.visible = ownSys === curSys;
+        const hasActiveOwnship = Boolean(
+          (sName && sName.trim().length > 0) ||
+            (s.source !== "simulator" && s.source !== "rust_simulator") ||
+            s.speed_mps > 0 ||
+            s.under_fire ||
+            (s.radar_contacts?.length ?? 0) > 0 ||
+            f.length > 0 ||
+            ctrl.focusMode === "self"
+        );
+        ownGroup.visible = hasActiveOwnship && ownSys === curSys;
         let ownAngle = t * 0.18 + 0.9;
         if (ownGroup.visible) {
           const ownAnchor = resolveBodyAnchor(s.planet, s.zone, planetPositions, moonPositions);

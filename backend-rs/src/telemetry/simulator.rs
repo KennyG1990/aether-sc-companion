@@ -255,15 +255,15 @@ impl Default for ShipTelemetry {
             source: "rust_simulator".to_string(),
             zone: "Crusader Orbit".to_string(),
             planet: "Crusader".to_string(),
-            speed_mps: 185.0,
+            speed_mps: 0.0,
             vertical_speed_mps: 0.0,
-            radar_altitude_m: 4200.0,
+            radar_altitude_m: 0.0,
             pitch_deg: 0.0,
             roll_deg: 0.0,
-            yaw_deg: 140.0,
+            yaw_deg: 0.0,
             g_force: 1.0,
-            hydrogen_fuel_pct: 78.0,
-            quantum_fuel_pct: 64.0,
+            hydrogen_fuel_pct: 100.0,
+            quantum_fuel_pct: 100.0,
             hull_pct: 100.0,
             shields: ShieldQuadrants {
                 front: 100.0,
@@ -416,85 +416,9 @@ pub struct TelemetrySimulator {
 
 impl Default for TelemetrySimulator {
     fn default() -> Self {
-        let ts = now_epoch();
         Self {
             ship: ShipTelemetry::default(),
-            allies: vec![
-                AllyShipState {
-                    callsign: "Valkyrie-2".into(),
-                    pilot_name: "Steve".into(),
-                    ship_name: "Aegis Sabre".into(),
-                    ship_class: "Stealth Fighter".into(),
-                    squad: "Alpha Wing".into(),
-                    role: "ESCORT".into(),
-                    planet: "Crusader".into(),
-                    zone: "Yela Asteroid Belt".into(),
-                    orbit_angle_rad: 0.9,
-                    orbit_radius: 1.5,
-                    shields_pct: 94.0,
-                    hull_pct: 100.0,
-                    fuel_pct: 82.0,
-                    quantum_fuel_pct: 88.0,
-                    shield_front_pct: 90.0,
-                    shield_back_pct: 98.0,
-                    shield_left_pct: 94.0,
-                    shield_right_pct: 94.0,
-                    ammo_pct: 100.0,
-                    health_pct: 100.0,
-                    oxygen_pct: 100.0,
-                    missiles_remaining: 4,
-                    missiles_max: 4,
-                    weapons_summary: "4x CF-337 Panther Laser Repeater (S3)".into(),
-                    missiles_summary: "4/4Dominator II (S2 EM)".into(),
-                    shields_summary: "2x FR-66 (S1 Military)".into(),
-                    power_summary: "BALANCED W33/T34/S33".into(),
-                    telemetry_authority: "simulator".into(),
-                    status: "PATROL".into(),
-                    under_fire: false,
-                    incoming_missile: false,
-                    incapacitated: false,
-                    shard_id: String::new(),
-                    last_seen: ts,
-                    relay_source: "simulated".into(),
-                },
-                AllyShipState {
-                    callsign: "Atlas-4".into(),
-                    pilot_name: "Elena".into(),
-                    ship_name: "Crusader C2 Hercules".into(),
-                    ship_class: "Heavy Freight".into(),
-                    squad: "Alpha Wing".into(),
-                    role: "CARGO".into(),
-                    planet: "Hurston".into(),
-                    zone: "Everus Harbor".into(),
-                    orbit_angle_rad: 2.6,
-                    orbit_radius: 1.8,
-                    shields_pct: 100.0,
-                    hull_pct: 100.0,
-                    fuel_pct: 71.0,
-                    quantum_fuel_pct: 91.0,
-                    shield_front_pct: 100.0,
-                    shield_back_pct: 100.0,
-                    shield_left_pct: 100.0,
-                    shield_right_pct: 100.0,
-                    ammo_pct: 100.0,
-                    health_pct: 100.0,
-                    oxygen_pct: 100.0,
-                    missiles_remaining: 0,
-                    missiles_max: 0,
-                    weapons_summary: "2x AD5B + 2x Dual Rhino Turrets".into(),
-                    missiles_summary: "None (Cargo Transport)".into(),
-                    shields_summary: "2x FR-86 (S3 Military)".into(),
-                    power_summary: "BALANCED W33/T34/S33".into(),
-                    telemetry_authority: "simulator".into(),
-                    status: "DOCKED".into(),
-                    under_fire: false,
-                    incoming_missile: false,
-                    incapacitated: false,
-                    shard_id: String::new(),
-                    last_seen: ts,
-                    relay_source: "simulated".into(),
-                },
-            ],
+            allies: Vec::new(),
             tick: 0,
         }
     }
@@ -790,7 +714,24 @@ impl TelemetrySimulator {
                 "Simulated incoming ATC hail on Channel 121.5.".into()
             }
             "ally_critical" | "ally_distress" => {
-                if let Some(a) = self.allies.first_mut() {
+                if self.allies.is_empty() {
+                    self.allies.push(AllyShipState {
+                        callsign: "SIM-WING-1".into(),
+                        pilot_name: "Sim Wingman".into(),
+                        ship_name: "Aegis Sabre".into(),
+                        ship_class: "Light Fighter".into(),
+                        squad: "Sim Flight".into(),
+                        role: "ESCORT".into(),
+                        planet: "Crusader".into(),
+                        zone: "Grim HEX Approaches".into(),
+                        shields_pct: 12.0,
+                        hull_pct: 21.0,
+                        health_pct: 24.0,
+                        under_fire: true,
+                        status: "DISTRESS".into(),
+                        ..AllyShipState::default()
+                    });
+                } else if let Some(a) = self.allies.first_mut() {
                     a.shields_pct = 12.0;
                     a.hull_pct = 21.0;
                     a.health_pct = 24.0;
@@ -803,8 +744,9 @@ impl TelemetrySimulator {
             "all_clear" | "nominal" => {
                 self.ship.under_fire = false;
                 self.ship.alert_level = "NOMINAL".into();
-                self.ship.hydrogen_fuel_pct = 82.0;
-                self.ship.quantum_fuel_pct = 68.0;
+                self.ship.speed_mps = 0.0;
+                self.ship.hydrogen_fuel_pct = 100.0;
+                self.ship.quantum_fuel_pct = 100.0;
                 self.ship.hull_pct = 100.0;
                 self.ship.shields = ShieldQuadrants { front: 100.0, back: 100.0, left: 100.0, right: 100.0 };
                 self.ship.incoming_missiles.clear();
@@ -812,15 +754,7 @@ impl TelemetrySimulator {
                 self.ship.scanner_signatures.clear();
                 self.ship.radar_contacts.clear();
                 self.ship.incoming_calls.clear();
-                for a in &mut self.allies {
-                    a.shields_pct = 96.0;
-                    a.hull_pct = 100.0;
-                    a.health_pct = 100.0;
-                    a.under_fire = false;
-                    a.incapacitated = false;
-                    a.incoming_missile = false;
-                    a.status = "PATROL".into();
-                }
+                self.allies.clear();
                 "All simulator alerts cleared — ship and allied wing back to NOMINAL.".into()
             }
             other => format!("Unknown scenario '{other}'."),
