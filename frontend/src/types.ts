@@ -134,8 +134,49 @@ export interface AllyShipState {
   incoming_missile?: boolean;
   incapacitated?: boolean;
   shard_id?: string;
+  kos_alert_handle?: string;
+  rally_planet?: string;
+  rally_zone?: string;
+  rally_note?: string;
   last_seen: number;
   relay_source: string;
+}
+
+export interface RallyPinData {
+  planet: string;
+  zone: string;
+  note?: string;
+  set_by?: string;
+  timestamp?: number;
+  source?: string;
+}
+
+export interface RefineryJobItem {
+  id: string;
+  station: string;
+  ore_name: string;
+  method: string;
+  scu: number;
+  ready_at?: number;
+  remaining_sec: number;
+  formatted?: string;
+  ready: boolean;
+}
+
+export interface CombatAutopsyEvent {
+  id?: string;
+  kind: string;
+  zone?: string;
+  planet?: string;
+  killer?: string;
+  raw_killer?: string;
+  handle?: string;
+  autopsy_kind?: string;
+  is_player_killer?: boolean;
+  vehicle_class?: string;
+  cause?: string;
+  timestamp?: number;
+  summary: string;
 }
 
 export interface HoloRouteDescriptor {
@@ -526,7 +567,17 @@ export interface AetherConfigData {
   barge_in_sensitivity_pct?: number;
   wake_followup_sec?: number;
   pilot_callsign: string;
+  pilot_role?: string;
+  pilot_squad?: string;
   ship_name: string;
+  local_whisper?: {
+    cli_path?: string;
+    cli_ready?: boolean;
+    model_path?: string;
+    model_ready?: boolean;
+    url?: string;
+    ready?: boolean;
+  };
   orb_style?: OrbStyle;
   gamelog_enabled?: boolean;
   keybind_bridge_enabled?: boolean;
@@ -585,6 +636,7 @@ export interface AetherConfigData {
     detected_zone: string;
     in_quantum?: boolean;
     last_death?: DeathMarker | null;
+    recent_combat_events?: CombatAutopsyEvent[];
     events_parsed: number;
   };
   keybinds?: {
@@ -610,15 +662,7 @@ export interface AetherConfigData {
   };
   timers?: {
     quantanium: { active: boolean; remaining_sec: number; formatted: string; scu: number };
-    refinery_jobs: Array<{
-      id: string;
-      station: string;
-      ore_name: string;
-      method: string;
-      scu: number;
-      remaining_sec: number;
-      ready: boolean;
-    }>;
+    refinery_jobs: RefineryJobItem[];
   };
   clock?: ClockInfo;
   codex_count?: number;
@@ -985,8 +1029,12 @@ export interface PartyStatusData {
   ok: boolean;
   my_friend_code: string;
   pilot_callsign: string;
+  pilot_role?: string;
+  pilot_squad?: string;
   party_relay_mode: string;
   custom_relay_url?: string;
+  rally_pin?: RallyPinData | null;
+  active_kos_broadcast?: string;
   inbox_connected: boolean;
   inbox?: {
     active?: boolean;

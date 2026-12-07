@@ -1453,18 +1453,50 @@ impl MemoryStore {
             let ready_at: f64 = r.get(5)?;
             let completed: i64 = r.get(6)?;
             let rem = (ready_at - now).max(0.0);
+            let rem_sec = rem.round() as u64;
+            let formatted = if completed != 0 || rem_sec == 0 {
+                "READY".to_string()
+            } else if rem_sec >= 3600 {
+                let hrs = rem_sec / 3600;
+                let mins = (rem_sec % 3600) / 60;
+                format!("{hrs}h {mins:02}m")
+            } else {
+                let mins = rem_sec / 60;
+                let secs = rem_sec % 60;
+                format!("{mins:02}:{secs:02}")
+            };
             Ok(json!({
                 "id": r.get::<_, String>(0)?,
                 "station": r.get::<_, String>(1)?,
                 "ore_name": r.get::<_, String>(2)?,
                 "method": r.get::<_, String>(3)?,
                 "scu": r.get::<_, f64>(4)?,
-                "remaining_sec": rem.round(),
+                "ready_at": ready_at,
+                "remaining_sec": rem_sec,
+                "formatted": formatted,
                 "ready": completed != 0 || rem <= 0.0,
             }))
         })
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
+    }
+
+    pub fn remove_refinery_job(&self, id_or_station: &str) -> usize {
+        let key = id_or_station.trim();
+        if key.is_empty() {
+            return 0;
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if key.starts_with("ref_") {
+            conn.execute("DELETE FROM refinery_jobs WHERE id = ?1", params![key])
+                .unwrap_or(0)
+        } else {
+            conn.execute(
+                "DELETE FROM refinery_jobs WHERE id = ?1 OR LOWER(station) = LOWER(?1)",
+                params![key],
+            )
+            .unwrap_or(0)
+        }
     }
 
     pub fn upsert_cached_components(&self, rows: &[(String, String, i64, String, String, String)]) {

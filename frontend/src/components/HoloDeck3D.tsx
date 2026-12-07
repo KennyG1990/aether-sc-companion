@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { Crosshair, MapPin, Minus, Navigation, Plus, RotateCcw, Skull, Users, X } from "lucide-react";
-import { AllyShipState, DeathMarker, HoloLocationDossier, HoloRouteDescriptor, RadarContact, ShipTelemetry } from "../types";
+import { AllyShipState, DeathMarker, HoloLocationDossier, HoloRouteDescriptor, RadarContact, RallyPinData, ShipTelemetry } from "../types";
 import {
   attachWebGLContextGuards,
   createSafeWebGLRenderer,
@@ -44,6 +44,9 @@ interface HoloDeck3DProps {
   holoCommand?: HologramCommand | null;
   lastDeath?: DeathMarker | null;
   localShard?: string;
+  rallyPin?: RallyPinData | null;
+  onSetRallyPin?: (planet: string, zone: string, note?: string) => Promise<void> | void;
+  onClearRallyPin?: () => Promise<void> | void;
   onOpenParty?: () => void;
   onRequestRouteToAlly?: (ally: AllyShipState) => void;
   onOpenPower?: () => void;
@@ -480,7 +483,7 @@ interface ProjectedLabel {
   id: string;
   text: string;
   sub?: string;
-  kind: "star" | "planet" | "moon" | "self" | "party" | "friendly" | "hostile" | "unknown" | "ally" | "alert" | "gate" | "corpse";
+  kind: "star" | "planet" | "moon" | "self" | "party" | "friendly" | "hostile" | "unknown" | "ally" | "alert" | "gate" | "corpse" | "rally";
   x: number;
   y: number;
   visible: boolean;
@@ -488,7 +491,7 @@ interface ProjectedLabel {
 
 interface ProjectedBlip {
   id: string;
-  iff: "self" | "party" | "friendly" | "hostile" | "unknown";
+  iff: "self" | "party" | "friendly" | "hostile" | "unknown" | "rally";
   callsign: string;
   sub: string;
   x: number;
@@ -510,6 +513,9 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   holoCommand,
   lastDeath,
   localShard,
+  rallyPin,
+  onSetRallyPin,
+  onClearRallyPin,
   onOpenParty,
   onRequestRouteToAlly,
   onOpenPower,
@@ -530,7 +536,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
 
   const mountRef = useRef<HTMLDivElement | null>(null);
   const hudRef = useRef<HTMLDivElement | null>(null);
-  const dataRef = useRef({ ship, fleet, viewMode, selectedAlly, selectedContact, shipName, activeSystem, activeRoute, lastDeath });
+  const dataRef = useRef({ ship, fleet, viewMode, selectedAlly, selectedContact, shipName, activeSystem, activeRoute, lastDeath, rallyPin });
 
   const camCtrlRef = useRef({
     focusMode: "system" as "system" | "self" | "ally" | "contact" | "planet" | "moon" | "corpse",
@@ -548,8 +554,8 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
   });
 
   useEffect(() => {
-    dataRef.current = { ship, fleet, viewMode, selectedAlly, selectedContact, shipName, activeSystem, activeRoute, lastDeath };
-  }, [ship, fleet, viewMode, selectedAlly, selectedContact, shipName, activeSystem, activeRoute, lastDeath]);
+    dataRef.current = { ship, fleet, viewMode, selectedAlly, selectedContact, shipName, activeSystem, activeRoute, lastDeath, rallyPin };
+  }, [ship, fleet, viewMode, selectedAlly, selectedContact, shipName, activeSystem, activeRoute, lastDeath, rallyPin]);
 
   useEffect(() => {
     if (!selectedContact) return;
@@ -1446,6 +1452,7 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
         activeSystem: curSys,
         activeRoute: rt,
         lastDeath: deathMk,
+        rallyPin: activeRally,
       } = dataRef.current;
       const ctrl = camCtrlRef.current;
 
@@ -1821,6 +1828,37 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             pushLabel("corpse-mk", corpseGroup.position, "CORPSE BEACON", "corpse", deathMk.zone, 0.48);
           }
 
+          if (activeRally && (activeRally.planet || activeRally.zone)) {
+            const rSys = inferSystemForPlanet(activeRally.zone) || inferSystemForPlanet(activeRally.planet) || "Stanton";
+            if (rSys === curSys) {
+              const rAnchor = resolveBodyAnchor(activeRally.planet || "", activeRally.zone || "", planetPositions, moonPositions);
+              const rPos = new THREE.Vector3(rAnchor.pos.x + 0.55, 0.44, rAnchor.pos.z - 0.52);
+              const { visible, sx, sy, inHudZone } = projScreen(rPos, 0);
+              if (visible && !inHudZone && sx > 24 && sx < w - 24 && sy > 54 && sy < h - 78) {
+                nextBlips.push({
+                  id: "squad-rally-pin",
+                  iff: "rally",
+                  callsign: `◈ RALLY: ${(activeRally.zone || activeRally.planet).toUpperCase()}`,
+                  sub: activeRally.note || `Set by ${activeRally.set_by || "Squad Lead"}`,
+                  x: sx,
+                  y: sy,
+                  vx: 0,
+                  vy: -1,
+                  locked: false,
+                  distressed: false,
+                });
+              }
+              pushLabel(
+                "squad-rally-pin",
+                rPos,
+                `◈ RALLY · ${(activeRally.zone || activeRally.planet).toUpperCase()}`,
+                "rally",
+                activeRally.note || (activeRally.set_by ? `By ${activeRally.set_by}` : undefined),
+                0.35
+              );
+            }
+          }
+
           const totalTracks = f.length + rcs.length;
 
           if (ownGroup.visible) {
@@ -2093,6 +2131,12 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
                   <>
                     <path d="M6.5 16V6.5H15.5V16" />
                     <rect x="9.6" y="9.6" width="2.8" height="2.8" fill="currentColor" stroke="none" />
+                  </>
+                )}
+                {bp.iff === "rally" && (
+                  <>
+                    <polygon points="11,3.5 18.5,11 11,18.5 3.5,11" fill="currentColor" fillOpacity="0.2" strokeWidth="1.6" />
+                    <circle cx="11" cy="11" r="2.1" fill="#fbbf24" stroke="none" />
                   </>
                 )}
                 {bp.locked && (
@@ -2491,6 +2535,37 @@ export const HoloDeck3D: React.FC<HoloDeck3DProps> = ({
             <div style={{ fontSize: 10.5, color: "#cbd5e1", marginTop: 5, lineHeight: 1.35 }}>
               {activeLocation.summary}
             </div>
+            {onSetRallyPin && (
+              <div style={{ marginTop: 7, display: "flex", gap: 6 }}>
+                <button
+                  className="btn active"
+                  style={{ fontSize: 9.5, padding: "3px 9px" }}
+                  onClick={() => void onSetRallyPin(activeLocation.parent_body || activeLocation.name, activeLocation.name)}
+                >
+                  ◈ Pin Squad Rally
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {rallyPin && viewMode === "fleet" && (
+          <div className="hud-glass-card" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div>
+              <div style={{ fontSize: 9, color: "#fbbf24", letterSpacing: "0.14em", fontWeight: 700 }}>
+                ◈ SQUAD RALLY PIN {rallyPin.set_by ? `· BY ${rallyPin.set_by.toUpperCase()}` : ""}
+              </div>
+              <div style={{ fontSize: 11, fontWeight: 600, color: "#ecfeff", marginTop: 2 }}>
+                {rallyPin.zone || rallyPin.planet}
+                {rallyPin.zone && rallyPin.planet && rallyPin.zone !== rallyPin.planet ? ` (${rallyPin.planet})` : ""}
+                {rallyPin.note ? ` · ${rallyPin.note}` : ""}
+              </div>
+            </div>
+            {onClearRallyPin && (
+              <button className="btn icon-only" onClick={() => void onClearRallyPin()} title="Clear Squad Rally Pin">
+                <X size={11} />
+              </button>
+            )}
           </div>
         )}
 

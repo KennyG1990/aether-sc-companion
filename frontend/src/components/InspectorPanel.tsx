@@ -4,11 +4,13 @@ import {
   ActionReceipt,
   AetherConfigData,
   ClockInfo,
+  CombatAutopsyEvent,
   GameLinkStatus,
   HeartbeatState,
   HoloRouteDescriptor,
   LLMModelOption,
   PersonaProfile,
+  RefineryJobItem,
   RetrievedMemoryHit,
   ShipTelemetry,
   VoiceOption,
@@ -174,6 +176,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [klescherResult, setKlescherResult] = useState<any>(null);
   const [asopShip, setAsopShip] = useState<string>("");
   const [asopClaims, setAsopClaims] = useState<any[]>([]);
+  const [refineryJobs, setRefineryJobs] = useState<RefineryJobItem[]>([]);
+  const [refineryTotalScu, setRefineryTotalScu] = useState<number>(0);
+  const [refStation, setRefStation] = useState<string>("CRU-L1");
+  const [refOre, setRefOre] = useState<string>("Quantanium");
+  const [refMethod, setRefMethod] = useState<string>("Dinyx Solvention");
+  const [refScuInput, setRefScuInput] = useState<string>("");
+  const [refMinsInput, setRefMinsInput] = useState<string>("");
+  const [refineryNotice, setRefineryNotice] = useState<string | null>(null);
+  const [combatEvents, setCombatEvents] = useState<CombatAutopsyEvent[]>([]);
   const [radioLine, setRadioLine] = useState<string>("");
   const [macroNotice, setMacroNotice] = useState<string>("");
   const [p2pState, setP2pState] = useState<any>(null);
@@ -426,6 +437,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       void loadKeybindProfile();
       void loadKosAndCrew();
       void loadFixer();
+      void loadRefineryJobs();
+      void loadCombatEvents();
     }
     if (tab === "api") loadApiDoc();
   }, [tab, refreshTick]);
@@ -513,6 +526,87 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     }
   };
 
+  const loadRefineryJobs = async () => {
+    const res = await fetch("/api/refinery");
+    if (res.ok) {
+      const d = await res.json();
+      setRefineryJobs(d.jobs || []);
+      setRefineryTotalScu(Number(d.total_scu || 0));
+    }
+  };
+
+  const addRefineryJobUi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const scu = Number(refScuInput);
+    const mins = Number(refMinsInput || "45");
+    if (!Number.isFinite(scu) || scu <= 0) {
+      setRefineryNotice("Enter cargo SCU (> 0) to log a work order.");
+      return;
+    }
+    setRefineryNotice(null);
+    const res = await fetch("/api/refinery", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        station: refStation,
+        ore_name: refOre,
+        method: refMethod,
+        scu,
+        duration_minutes: Number.isFinite(mins) && mins > 0 ? mins : 45,
+      }),
+    });
+    const d = await res.json();
+    if (res.ok && d.ok) {
+      setRefineryJobs(d.jobs || []);
+      setRefineryTotalScu(Number(d.total_scu || 0));
+      setRefScuInput("");
+      setRefMinsInput("");
+      setRefineryNotice(`Logged ${scu} SCU ${refOre} at ${refStation}.`);
+    } else {
+      setRefineryNotice(d.detail || "Could not log refinery work order.");
+    }
+  };
+
+  const removeRefineryJobUi = async (id: string) => {
+    const res = await fetch("/api/refinery/remove", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (res.ok) {
+      const d = await res.json();
+      setRefineryJobs(d.jobs || []);
+      setRefineryTotalScu(Number(d.total_scu || 0));
+    }
+  };
+
+  const loadCombatEvents = async () => {
+    const res = await fetch("/api/gamelog/status");
+    if (res.ok) {
+      const d = await res.json();
+      setCombatEvents(Array.isArray(d.recent_combat_events) ? d.recent_combat_events : []);
+    }
+  };
+
+  const markKillerKosAndBroadcast = async (handle: string, zone?: string) => {
+    if (!handle.trim()) return;
+    const res = await fetch("/api/kos", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        handle: handle.trim(),
+        reason: zone ? `Combat Autopsy @ ${zone}` : "Hostile combatant",
+        threat_level: "KOS",
+        last_zone: zone || "",
+        broadcast_party: true,
+      }),
+    });
+    if (res.ok) {
+      const d = await res.json();
+      setKosItems(d.items || []);
+    }
+  };
+
   const submitKosEntry = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!kosHandle.trim()) return;
@@ -523,6 +617,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         handle: kosHandle.trim(),
         reason: kosReason.trim() || "Marked KOS",
         threat_level: kosThreat,
+        broadcast_party: true,
       }),
     });
     if (res.ok) {
@@ -1917,6 +2012,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <select className="select-input" value={ttsProvider} onChange={(e) => setTtsProvider(e.target.value)}>
                   <option value="elevenlabs_direct">My Own ElevenLabs Account (Direct API Key)</option>
                   <option value="player2_elevenlabs">ElevenLabs via Player2 (Uses Joules)</option>
+                  <option value="windows_native">Windows Native SAPI (Free · Offline · $0)</option>
                   <option value="browser">Browser SpeechSynthesis (Free Fallback)</option>
                 </select>
               </div>
@@ -2680,6 +2776,132 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <button className="btn" style={{ padding: "2px 8px", fontSize: 9.5 }} onClick={() => void removeKosEntry(k.handle)}>
                     Clear
                   </button>
+                </div>
+              ))}
+              <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid rgba(94, 234, 212, 0.14)" }}>
+                <div style={{ fontSize: 10, fontWeight: 700, color: "#94a3b8", letterSpacing: "0.08em", marginBottom: 4 }}>
+                  LIVE GAME.LOG COMBAT AUTOPSY FEED
+                </div>
+                {combatEvents.length === 0 ? (
+                  <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                    No combat deaths or hostile ship-channel boardings logged in this session yet.
+                  </div>
+                ) : (
+                  combatEvents.slice(0, 5).map((ce, idx) => (
+                    <div
+                      key={ce.id || `${ce.kind}_${idx}`}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 10.5,
+                        padding: "4px 0",
+                        borderBottom: "1px solid rgba(255,255,255,0.05)",
+                      }}
+                    >
+                      <span style={{ color: ce.kind === "KOS_STOWAWAY_ALERT" ? "#fca5a5" : "#cbd5e1", flex: 1 }}>
+                        <strong style={{ color: "#5eead4" }}>[{ce.kind.replace(/_/g, " ")}]</strong> {ce.summary}
+                      </span>
+                      {ce.killer && ce.is_player_killer && (
+                        <button
+                          className="btn danger"
+                          style={{ padding: "2px 7px", fontSize: 9.5, whiteSpace: "nowrap" }}
+                          onClick={() => void markKillerKosAndBroadcast(ce.killer!, ce.zone)}
+                        >
+                          + KOS &amp; Party
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* 0c-2. Multi-Station Refinery Work-Order & Hauling Queue Tracker */}
+            <div className="card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <div className="card-title" style={{ marginBottom: 0 }}>
+                  Refinery Work-Order &amp; Hauling Queue
+                </div>
+                <span style={{ fontSize: 10, fontWeight: 700, color: refineryJobs.length ? "#5eead4" : "var(--text-muted)" }}>
+                  {refineryJobs.length ? `${refineryJobs.length} ACTIVE · ${refineryTotalScu.toFixed(0)} SCU` : "QUEUE EMPTY"}
+                </span>
+              </div>
+              <form onSubmit={addRefineryJobUi} style={{ display: "grid", gridTemplateColumns: "95px 1fr 1fr 68px 68px auto", gap: 6, marginBottom: 8 }}>
+                <select className="select-input" value={refStation} onChange={(e) => setRefStation(e.target.value)}>
+                  <option value="CRU-L1">CRU-L1</option>
+                  <option value="HUR-L1">HUR-L1</option>
+                  <option value="HUR-L2">HUR-L2</option>
+                  <option value="ARC-L1">ARC-L1</option>
+                  <option value="ARC-L2">ARC-L2</option>
+                  <option value="MIC-L1">MIC-L1</option>
+                  <option value="MIC-L2">MIC-L2</option>
+                  <option value="Ruin Station">Ruin Station</option>
+                </select>
+                <select className="select-input" value={refOre} onChange={(e) => setRefOre(e.target.value)}>
+                  <option value="Quantanium">Quantanium</option>
+                  <option value="Bexalite">Bexalite</option>
+                  <option value="Taranite">Taranite</option>
+                  <option value="Gold">Gold</option>
+                  <option value="Agricium">Agricium</option>
+                  <option value="Hephaestanite">Hephaestanite</option>
+                </select>
+                <select className="select-input" value={refMethod} onChange={(e) => setRefMethod(e.target.value)}>
+                  <option value="Dinyx Solvention">Dinyx Solvention</option>
+                  <option value="Ferron Exchange">Ferron Exchange</option>
+                  <option value="Pyrometric Chromalysis">Pyrometric</option>
+                  <option value="Thermonatic Deposition">Thermonatic</option>
+                </select>
+                <input
+                  className="text-input"
+                  type="number"
+                  placeholder="SCU"
+                  value={refScuInput}
+                  onChange={(e) => setRefScuInput(e.target.value)}
+                />
+                <input
+                  className="text-input"
+                  type="number"
+                  placeholder="Mins"
+                  value={refMinsInput}
+                  onChange={(e) => setRefMinsInput(e.target.value)}
+                />
+                <button className="btn active" type="submit">
+                  + Job
+                </button>
+              </form>
+              {refineryNotice && (
+                <div style={{ fontSize: 10.5, color: "#6ee7b7", marginBottom: 6 }}>{refineryNotice}</div>
+              )}
+              {refineryJobs.map((rj) => (
+                <div
+                  key={rj.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    fontSize: 11,
+                    padding: "4px 0",
+                    borderBottom: "1px solid rgba(94, 234, 212, 0.12)",
+                  }}
+                >
+                  <span>
+                    <strong style={{ color: "#5eead4" }}>{rj.station}</strong> · {rj.scu} SCU {rj.ore_name}{" "}
+                    <span style={{ color: "var(--text-muted)" }}>({rj.method})</span>
+                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span style={{ fontFamily: "Consolas, monospace", fontSize: 10, color: rj.ready ? "#6ee7b7" : "#fbbf24" }}>
+                      {rj.formatted || (rj.ready ? "READY" : `${Math.ceil(rj.remaining_sec / 60)}m`)}
+                    </span>
+                    <button
+                      className="btn"
+                      style={{ padding: "2px 8px", fontSize: 9.5 }}
+                      onClick={() => void removeRefineryJobUi(rj.id)}
+                    >
+                      Collected
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>

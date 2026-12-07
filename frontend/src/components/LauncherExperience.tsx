@@ -165,6 +165,9 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
   const [jevModel, setJevModel] = useState<string>(config?.jev_model || "typesafe/jev-1.14");
   const [jevTesting, setJevTesting] = useState(false);
   const [jevTestResult, setJevTestResult] = useState<string | null>(null);
+  const [whisperState, setWhisperState] = useState<any>(config?.local_whisper || null);
+  const [whisperBusy, setWhisperBusy] = useState(false);
+  const [whisperNote, setWhisperNote] = useState<string | null>(null);
   const [showOnStartup, setShowOnStartup] = useState<boolean>(config?.show_launcher_on_startup ?? true);
 
   const fetchPreflight = async () => {
@@ -192,6 +195,12 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
 
   useEffect(() => {
     void fetchPreflight();
+    fetch("/api/audio/whisper/status")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setWhisperState(d);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -854,7 +863,8 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
                       >
                         <option value="player2_elevenlabs">Player2 ElevenLabs (Included w/ Player2)</option>
                         <option value="elevenlabs_direct">Own ElevenLabs Account (API Key)</option>
-                        <option value="browser">Windows / Browser Speech (Offline Free)</option>
+                        <option value="windows_native">Windows Native SAPI (Free · Offline · $0)</option>
+                        <option value="browser">Browser Speech (Fallback)</option>
                       </select>
                     </div>
 
@@ -915,8 +925,63 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
                     <div style={{ marginTop: 9, fontSize: 11, color: "var(--text-muted)" }}>
                       {voicesNote
                         ? voicesNote
-                        : "Clicking Test Voice fires real audio through ElevenLabs (or Browser Speech fallback) and drives the 3D avatar's live Web Audio FFT."}
+                        : "Clicking Test Voice fires real audio through ElevenLabs or Windows Native SAPI and drives the 3D avatar's live Web Audio FFT."}
                     </div>
+
+                    <div
+                      style={{
+                        marginTop: 10,
+                        paddingTop: 8,
+                        borderTop: "1px solid rgba(94, 234, 212, 0.14)",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: "#cbd5e1" }}>
+                        <strong>Offline Mic STT (Whisper.cpp):</strong>{" "}
+                        <span style={{ color: whisperState?.ready ? "#6ee7b7" : "#fbbf24" }}>
+                          {whisperState?.ready
+                            ? "Ready Offline ($0)"
+                            : whisperState?.model_ready
+                              ? "Model Cached"
+                              : "Optional 75 MB Model"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="avatar-btn"
+                        disabled={whisperBusy}
+                        style={{ padding: "4px 10px", fontSize: 9.5 }}
+                        onClick={async () => {
+                          setWhisperBusy(true);
+                          setWhisperNote(null);
+                          try {
+                            const res = await fetch("/api/audio/whisper/download-model", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({ model: "tiny.en" }),
+                            });
+                            const d = await res.json();
+                            setWhisperNote(d.detail || (d.ok ? "Whisper tiny.en model downloaded." : "Download failed."));
+                            const stR = await fetch("/api/audio/whisper/status");
+                            if (stR.ok) setWhisperState(await stR.json());
+                          } catch {
+                            setWhisperNote("Offline download unavailable right now.");
+                          } finally {
+                            setWhisperBusy(false);
+                          }
+                        }}
+                      >
+                        <Download size={10} />
+                        <span>{whisperBusy ? "Downloading..." : whisperState?.model_ready ? "Verify Whisper.cpp" : "Download tiny.en"}</span>
+                      </button>
+                    </div>
+                    {whisperNote && (
+                      <div style={{ marginTop: 4, fontSize: 10, color: "#99f6e4" }}>{whisperNote}</div>
+                    )}
                   </div>
                 </div>
 

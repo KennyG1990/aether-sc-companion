@@ -552,7 +552,7 @@ pub fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"},
-                        "tts_provider": {"type": "string", "enum": ["player2_elevenlabs", "elevenlabs_direct"]},
+                        "tts_provider": {"type": "string", "enum": ["player2_elevenlabs", "elevenlabs_direct", "windows_native"]},
                         "spoken_reply": spoken,
                     },
                     "required": ["query"],
@@ -638,12 +638,13 @@ pub fn tool_definitions() -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["start_quantanium", "stop_quantanium", "add_refinery_job", "list"]},
+                        "action": {"type": "string", "enum": ["start_quantanium", "stop_quantanium", "add_refinery_job", "complete_refinery_job", "list"]},
                         "scu": {"type": "number"},
                         "station": {"type": "string"},
                         "ore_name": {"type": "string"},
                         "method": {"type": "string"},
                         "duration_minutes": {"type": "number"},
+                        "job_id": {"type": "string"},
                         "spoken_reply": spoken,
                     },
                     "required": ["action"],
@@ -1795,10 +1796,45 @@ pub async fn execute_single_tool_with_utterance(
                     ctx.store.add_refinery_job(st, ore, meth, scu, mins);
                     format!("Logged {scu:.0} SCU {ore} refinery work order at {st} ({mins:.0}m).")
                 }
+                "complete_refinery_job" => {
+                    let key = args["job_id"]
+                        .as_str()
+                        .or_else(|| args["station"].as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let removed = ctx.store.remove_refinery_job(key);
+                    if removed > 0 {
+                        format!("Marked {removed} refinery work order(s) collected for {key}.")
+                    } else {
+                        format!("No active refinery work order found matching '{key}'.")
+                    }
+                }
                 _ => {
                     let qt = ctx.quantanium.lock().unwrap_or_else(|e| e.into_inner()).status_json();
-                    let jobs = ctx.store.list_refinery_jobs(true);
-                    format!("Quantanium: {}, Active Refinery Jobs: {}.", qt["formatted"].as_str().unwrap_or("INACTIVE"), jobs.len())
+                    let jobs = ctx.store.list_refinery_jobs(false);
+                    if jobs.is_empty() {
+                        format!("Quantanium: {}, Active Refinery Jobs: 0.", qt["formatted"].as_str().unwrap_or("INACTIVE"))
+                    } else {
+                        let summary: Vec<String> = jobs
+                            .iter()
+                            .take(6)
+                            .map(|j| {
+                                format!(
+                                    "{} {:.0} SCU {} ({})",
+                                    j["station"].as_str().unwrap_or("Station"),
+                                    j["scu"].as_f64().unwrap_or(0.0),
+                                    j["ore_name"].as_str().unwrap_or("Ore"),
+                                    j["formatted"].as_str().unwrap_or("ACTIVE"),
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "Quantanium: {}, Active Refinery Jobs ({}): {}.",
+                            qt["formatted"].as_str().unwrap_or("INACTIVE"),
+                            jobs.len(),
+                            summary.join("; ")
+                        )
+                    }
                 }
             };
             let rcpt = ctx.store.record_receipt("manage_timers", args, "CONFIRMED", &msg, "llm_tool");

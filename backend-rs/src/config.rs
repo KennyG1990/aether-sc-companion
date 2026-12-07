@@ -423,7 +423,19 @@ pub struct AetherConfig {
     pub barge_in_sensitivity_pct: u8,
     #[serde(default = "def_wake_followup_sec")]
     pub wake_followup_sec: u32,
+    #[serde(default = "def_pilot_role")]
+    pub pilot_role: String,
+    #[serde(default = "def_pilot_squad")]
+    pub pilot_squad: String,
     pub persona: PersonaProfile,
+}
+
+fn def_pilot_role() -> String {
+    "PILOT".to_string()
+}
+
+fn def_pilot_squad() -> String {
+    "Alpha Wing".to_string()
 }
 
 fn def_party_relay_mode() -> String {
@@ -518,6 +530,8 @@ impl Default for AetherConfig {
             barge_in_hold_ms: 1200,
             barge_in_sensitivity_pct: 55,
             wake_followup_sec: 6,
+            pilot_role: def_pilot_role(),
+            pilot_squad: def_pilot_squad(),
             persona: PersonaProfile::default(),
         }
     }

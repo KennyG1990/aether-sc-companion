@@ -4,7 +4,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -251,11 +251,18 @@ pub struct GameLogWatcher {
     pub server_stall_reason: String,
     pub last_death: Option<DeathMarker>,
     pub aboard_crew: Vec<String>,
+    pub recent_combat_events: VecDeque<Value>,
     pub events_parsed: u64,
     channel_debounce: HashMap<String, f64>,
 }
 
 impl GameLogWatcher {
+    fn push_combat_event(&mut self, ev: Value) {
+        self.recent_combat_events.push_front(ev);
+        while self.recent_combat_events.len() > 25 {
+            self.recent_combat_events.pop_back();
+        }
+    }
     pub fn new(configured_exe: &str) -> Self {
         let mut w = Self {
             configured_exe_path: configured_exe.to_string(),
@@ -436,11 +443,19 @@ impl GameLogWatcher {
                             if emit_events {
                                 if let Some(kos_hit) = kos_lookup.and_then(|f| f(&handle)) {
                                     let reason = kos_hit["reason"].as_str().unwrap_or("Hostile");
-                                    events.push(json!({
+                                    let ev = json!({
+                                        "id": format!("cbt_{}", self.events_parsed),
                                         "kind": "KOS_STOWAWAY_ALERT",
                                         "handle": handle,
+                                        "killer": handle,
+                                        "zone": self.detected_zone,
+                                        "planet": self.detected_planet,
+                                        "is_player_killer": true,
+                                        "timestamp": now,
                                         "summary": format!("RED ALERT! KOS hostile {} just boarded your ship channel ({})!", handle, reason),
-                                    }));
+                                    });
+                                    self.push_combat_event(ev.clone());
+                                    events.push(ev);
                                 } else {
                                     events.push(json!({
                                         "kind": "CREW_BOARDED",
@@ -486,7 +501,8 @@ impl GameLogWatcher {
                             "PHYSICS_BUG" => format!("Downed by Star Citizen physics ({killer}) at {zone_label}. Corpse marker logged."),
                             _ => format!("Pilot downed at {zone_label} by {killer}. Corpse recovery marker saved."),
                         };
-                        events.push(json!({
+                        let ev = json!({
+                            "id": format!("cbt_{}", self.events_parsed),
                             "kind": "PLAYER_DEATH",
                             "zone": zone_label,
                             "planet": planet_label,
@@ -494,8 +510,11 @@ impl GameLogWatcher {
                             "raw_killer": killer,
                             "autopsy_kind": autopsy_kind,
                             "is_player_killer": is_pvp,
+                            "timestamp": now,
                             "summary": summary,
-                        }));
+                        });
+                        self.push_combat_event(ev.clone());
+                        events.push(ev);
                     }
                 }
             }
@@ -529,15 +548,22 @@ impl GameLogWatcher {
                             map_raw_location(&raw_zone)
                         };
                         let eff_zone = if mapped_zone.is_empty() { "Unknown Zone".to_string() } else { mapped_zone };
-                        events.push(json!({
+                        let ev = json!({
+                            "id": format!("cbt_{}", self.events_parsed),
                             "kind": "VEHICLE_DESTROYED",
                             "vehicle_raw": raw_veh,
                             "vehicle_class": veh_class,
                             "zone": eff_zone,
+                            "planet": self.detected_planet,
                             "cause": caused_by,
+                            "killer": caused_by,
                             "destroy_level": level,
+                            "is_player_killer": false,
+                            "timestamp": now,
                             "summary": format!("Vessel destroyed at {} ({}) — unclaimed.", eff_zone, caused_by),
-                        }));
+                        });
+                        self.push_combat_event(ev.clone());
+                        events.push(ev);
                     }
                 }
             }
@@ -564,6 +590,7 @@ impl GameLogWatcher {
             "in_quantum": self.in_quantum,
             "last_death": self.last_death,
             "aboard_crew": self.aboard_crew,
+            "recent_combat_events": self.recent_combat_events,
             "events_parsed": self.events_parsed,
             "server_stall": {
                 "active": self.server_stall_active,
