@@ -1,3 +1,7 @@
+<!-- universal-workflow:pointer:start -->
+**Agent entry point** · Load [WORKFLOW.md](WORKFLOW.md) and the project adapter before work. The approved universal procedure supersedes older embedded summaries. Preserve local safety and release controls.
+<!-- universal-workflow:pointer:end -->
+
 # AETHER Project Rules (`aether-sc-companion`)
 
 Applies to all work inside AETHER (`backend-rs/` Rust/Axum + `wry`/`tao` desktop app, `frontend/` React/Three.js HUD, legacy `backend/` Python parity suite, `build-exe.ps1` -> `dist\AETHER.exe`).
