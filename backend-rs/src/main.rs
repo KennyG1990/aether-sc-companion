@@ -87,7 +87,10 @@ use crate::telemetry::actions::ActionExecutor;
 use crate::telemetry::api_watcher::{proto_payload_from_store, run_api_watch_cycle, ApiWatcherState};
 use crate::telemetry::gamelog::GameLogWatcher;
 use crate::telemetry::grpc_bridge::GrpcBridge;
-use crate::telemetry::grpc_stream::{apply_cig_delta_to_ship, stream_once_over_h2c, LiveGrpcTelemetryState};
+use crate::telemetry::grpc_stream::{
+    apply_cig_delta_to_ship, list_triggerable_actions_over_h2c, stream_once_over_h2c_with_auth,
+    trigger_game_action_over_h2c, validate_telemetry_passphrase, LiveGrpcTelemetryState,
+};
 use crate::telemetry::hosas::HosasManager;
 use crate::telemetry::keybinds::ActionMapsProfile;
 use crate::telemetry::sandbox_ops::{execute_cockpit_macro, FixerSandboxManager, QuantumBridgeRadio, COCKPIT_VOICE_MACROS};
@@ -320,18 +323,25 @@ impl AppState {
     fn effective_local_location(&self) -> Value {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut ship = self.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.clone();
+        let mut grpc_vehicle_name = String::new();
         {
             let gs = self.grpc_stream.lock().unwrap_or_else(|e| e.into_inner());
             if gs.is_live_recent(3.0) {
                 if let Some(ref delta) = gs.last_delta {
                     let _ = apply_cig_delta_to_ship(&mut ship, delta);
+                    if let Some(ref vn) = delta.vehicle_name {
+                        grpc_vehicle_name = vn.clone();
+                    }
                 }
             }
         }
         let gl = self.gamelog.lock().unwrap_or_else(|e| e.into_inner());
         let mode = cfg.telemetry_mode.trim().to_lowercase();
         let use_live = mode != "sandbox" && mode != "simulator_only";
-        let planet = if use_live
+        let has_grpc_loc = use_live && !ship.sc50.location_hierarchy.is_empty();
+        let planet = if has_grpc_loc {
+            ship.planet.clone()
+        } else if use_live
             && !gl.detected_planet.trim().is_empty()
             && !gl.detected_planet.eq_ignore_ascii_case("Stanton")
             && !gl.detected_planet.eq_ignore_ascii_case("Unknown")
@@ -340,7 +350,9 @@ impl AppState {
         } else {
             ship.planet.clone()
         };
-        let zone = if use_live && !gl.detected_zone.trim().is_empty() {
+        let zone = if has_grpc_loc && !ship.zone.trim().is_empty() {
+            ship.zone.clone()
+        } else if use_live && !gl.detected_zone.trim().is_empty() {
             gl.detected_zone.clone()
         } else {
             ship.zone.clone()
@@ -349,18 +361,25 @@ impl AppState {
             let explicit = cfg.ship_name.trim();
             if !explicit.is_empty() && !explicit.eq_ignore_ascii_case("Unknown") {
                 explicit.to_string()
+            } else if use_live && !grpc_vehicle_name.trim().is_empty() {
+                grpc_vehicle_name
             } else if use_live && !gl.detected_ship.trim().is_empty() {
                 gl.detected_ship.clone()
             } else {
                 String::new()
             }
         };
+        let shard_id = if use_live && !ship.sc50.shard_id.is_empty() {
+            ship.sc50.shard_id.clone()
+        } else {
+            gl.detected_shard.clone()
+        };
         json!({
             "planet": planet,
             "zone": zone,
             "ship_name": ship_nm,
-            "shard_id": gl.detected_shard,
-            "in_quantum": gl.in_quantum,
+            "shard_id": shard_id,
+            "in_quantum": gl.in_quantum || ship.in_quantum,
         })
     }
 
@@ -372,6 +391,7 @@ impl AppState {
             sim: &self.simulator,
             gamelog: &self.gamelog,
             keybinds: &self.keybinds,
+            grpc_stream: &self.grpc_stream,
             quantanium: &self.quantanium,
             fixer: &self.fixer,
             radio: &self.radio,
@@ -403,11 +423,27 @@ impl AppState {
         let stream_st = self.grpc_stream.lock().unwrap_or_else(|e| e.into_inner()).status_json();
         if let Some(obj) = st_val.as_object_mut() {
             obj.insert("proto_loaded".into(), json!(true));
+            obj.insert("api_version".into(), stream_st["api_version"].clone());
             obj.insert("proto_schema".into(), stream_st["proto_schema"].clone());
             obj.insert("stream_connected".into(), stream_st["stream_connected"].clone());
+            obj.insert("auth_status".into(), stream_st["auth_status"].clone());
             obj.insert("frames_received".into(), stream_st["frames_received"].clone());
+            obj.insert("triggerable_actions_count".into(), stream_st["triggerable_actions_count"].clone());
             obj.insert("last_vehicle_name".into(), stream_st["last_vehicle_name"].clone());
             obj.insert("last_uec_balance".into(), stream_st["last_uec_balance"].clone());
+            obj.insert("last_crime_stat".into(), stream_st["last_crime_stat"].clone());
+            obj.insert("last_location".into(), stream_st["last_location"].clone());
+            obj.insert("last_contract_title".into(), stream_st["last_contract_title"].clone());
+            obj.insert("last_shard_name".into(), stream_st["last_shard_name"].clone());
+            if obj.get("exe_running").and_then(Value::as_bool) == Some(true)
+                && obj.get("api_connected").and_then(Value::as_bool) == Some(true)
+                && stream_st["auth_status"].as_str() == Some("UNAUTHENTICATED")
+            {
+                obj.insert("state".into(), json!("yellow"));
+                obj.insert("status".into(), json!("AUTH_REQUIRED"));
+                obj.insert("label".into(), json!("Star Citizen 5.0 Passphrase Required"));
+                obj.insert("detail".into(), json!("Connected to 127.0.0.1:2942, but Star Citizen 5.0 returned UNAUTHENTICATED. Paste your Game Telemetry Passphrase (Options -> Comms, FOIP, VR & Head Tracking) in Settings -> Config."));
+            }
         }
         st_val
     }
@@ -500,12 +536,15 @@ async fn api_get_config(State(st): State<Arc<AppState>>) -> Json<Value> {
     if let Some(obj) = val.as_object_mut() {
         let or_set = !cfg.openrouter_api_key.is_empty();
         let el_set = !cfg.elevenlabs_api_key.is_empty();
+        let gp_set = !cfg.grpc_passphrase.trim().is_empty();
         obj.remove("openrouter_api_key");
         obj.remove("elevenlabs_api_key");
         obj.remove("spotify_access_token");
         obj.remove("spotify_refresh_token");
+        obj.remove("grpc_passphrase");
         obj.insert("openrouter_api_key_set".into(), json!(or_set));
         obj.insert("elevenlabs_api_key_set".into(), json!(el_set));
+        obj.insert("grpc_passphrase_set".into(), json!(gp_set));
         obj.insert("jev_active".into(), json!(cfg.jev_enabled && or_set));
         obj.insert("jev_diagnostics".into(), crate::llm::jev::jev_diagnostics_json());
         let port = st.bound_port.load(Ordering::Relaxed);
@@ -665,6 +704,28 @@ async fn api_update_config(State(st): State<Arc<AppState>>, Json(patch): Json<Va
             if let Some(s) = obj.get("grpc_target").and_then(Value::as_str) {
                 cfg.grpc_target = s.trim().to_string();
                 st.grpc.lock().unwrap_or_else(|e| e.into_inner()).target = cfg.grpc_target.clone();
+            }
+            if obj.get("clear_grpc_passphrase").and_then(Value::as_bool) == Some(true) {
+                cfg.grpc_passphrase.clear();
+                if let Ok(mut gs) = st.grpc_stream.lock() {
+                    gs.last_error.clear();
+                    gs.auth_status = "OFFLINE".to_string();
+                }
+            } else if let Some(raw_pass) = obj.get("grpc_passphrase").and_then(Value::as_str) {
+                match validate_telemetry_passphrase(raw_pass) {
+                    Ok(clean) => {
+                        cfg.grpc_passphrase = clean;
+                        if let Ok(mut gs) = st.grpc_stream.lock() {
+                            gs.last_error.clear();
+                            if !cfg.grpc_passphrase.is_empty() && gs.auth_status == "UNAUTHENTICATED" {
+                                gs.auth_status = "PENDING".to_string();
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"detail": msg}))).into_response();
+                    }
+                }
             }
             if let Some(s) = obj.get("local_whisper_url").and_then(Value::as_str) {
                 cfg.local_whisper_url = s.trim().to_string();
@@ -1029,6 +1090,135 @@ async fn api_audio_mic_transcribe(
 
 async fn api_grpc_stream_status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     Json(st.grpc_stream.lock().unwrap_or_else(|e| e.into_inner()).status_json())
+}
+
+async fn api_grpc_actions(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let (target, passphrase) = {
+        let c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+        (c.grpc_target.clone(), c.grpc_passphrase.clone())
+    };
+    match list_triggerable_actions_over_h2c(&target, &passphrase, Duration::from_secs(3)).await {
+        Ok(actions) => {
+            let count = actions.len();
+            if let Ok(mut gs) = st.grpc_stream.lock() {
+                gs.auth_status = "AUTHENTICATED".to_string();
+                gs.last_error.clear();
+                gs.triggerable_actions = actions.clone();
+            }
+            Json(json!({
+                "ok": true,
+                "api_version": "5.0",
+                "auth_status": "AUTHENTICATED",
+                "count": count,
+                "actions": actions,
+            }))
+        }
+        Err(err) => {
+            let auth_st = if err.contains("UNAUTHENTICATED") {
+                "UNAUTHENTICATED"
+            } else {
+                "OFFLINE"
+            };
+            if let Ok(mut gs) = st.grpc_stream.lock() {
+                gs.auth_status = auth_st.to_string();
+                gs.last_error = err.clone();
+            }
+            Json(json!({
+                "ok": false,
+                "api_version": "5.0",
+                "auth_status": auth_st,
+                "count": 0,
+                "actions": [],
+                "error": err,
+            }))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GrpcTriggerReq {
+    action_name: String,
+    #[serde(default)]
+    hold_ms: Option<u32>,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+async fn api_grpc_trigger(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<GrpcTriggerReq>,
+) -> impl IntoResponse {
+    let clean = req.action_name.trim().to_string();
+    if clean.is_empty() || clean.len() > 96 || clean.chars().any(char::is_control) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "detail": "Invalid TriggerGameAction action_name."})),
+        )
+            .into_response();
+    }
+    let low = clean.to_lowercase();
+    if (low.contains("eject") || low.contains("self_destruct") || low.contains("selfdestruct")) && !req.confirmed {
+        let rcpt = st.store.record_receipt(
+            &format!("grpc:{clean}"),
+            &json!({"action_name": clean}),
+            "PENDING_CONFIRMATION",
+            &format!("Safety Gate held destructive 5.0 gRPC action '{clean}'. Explicit confirmation required."),
+            "grpc_trigger_ui",
+        );
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": false,
+                "status_code": 7,
+                "status_label": "SAFETY_GATE_HELD",
+                "message": "Confirmation required for destructive action.",
+                "receipt": rcpt,
+            })),
+        )
+            .into_response();
+    }
+    let (target, passphrase) = {
+        let c = st.config.lock().unwrap_or_else(|e| e.into_inner());
+        (c.grpc_target.clone(), c.grpc_passphrase.clone())
+    };
+    match trigger_game_action_over_h2c(&target, &passphrase, &clean, req.hold_ms, Duration::from_secs(3)).await {
+        Ok(res) => {
+            let status_txt = if res.ok { "CONFIRMED" } else { "FAILED" };
+            let detail = format!("5.0 TriggerGameAction `{clean}` -> {}: {}", res.status_label, res.message);
+            let rcpt = st.store.record_receipt(
+                &format!("grpc:{clean}"),
+                &json!({"action_name": clean, "hold_ms": req.hold_ms}),
+                status_txt,
+                &detail,
+                "grpc_trigger_api",
+            );
+            Json(json!({
+                "ok": res.ok,
+                "status_code": res.status_code,
+                "status_label": res.status_label,
+                "message": res.message,
+                "receipt": rcpt,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let rcpt = st.store.record_receipt(
+                &format!("grpc:{clean}"),
+                &json!({"action_name": clean}),
+                "FAILED",
+                &err,
+                "grpc_trigger_api",
+            );
+            Json(json!({
+                "ok": false,
+                "status_code": 5,
+                "status_label": if err.contains("UNAUTHENTICATED") { "UNAUTHENTICATED" } else { "OFFLINE" },
+                "message": err,
+                "receipt": rcpt,
+            }))
+            .into_response()
+        }
+    }
 }
 
 async fn api_audio_whisper_status(State(st): State<Arc<AppState>>) -> impl IntoResponse {
@@ -2121,8 +2311,20 @@ struct ExecActionReq {
 }
 
 async fn api_exec_action(State(st): State<Arc<AppState>>, Json(req): Json<ExecActionReq>) -> Json<Value> {
-    let kb_enabled = st.config.lock().unwrap_or_else(|e| e.into_inner()).keybind_bridge_enabled;
-    Json(st.executor.execute_ship_action(&req.action_id, json!({}), "ui_action", req.confirmed, &st.simulator, &st.keybinds, kb_enabled))
+    Json(
+        st.executor
+            .execute_ship_action_preferring_grpc(
+                &req.action_id,
+                json!({}),
+                "ui_action",
+                req.confirmed,
+                &st.config,
+                &st.simulator,
+                &st.keybinds,
+                &st.grpc_stream,
+            )
+            .await,
+    )
 }
 
 async fn api_power_status(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -2815,11 +3017,15 @@ async fn api_lobby_leave(State(st): State<Arc<AppState>>) -> Json<Value> {
 fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option<&str>) -> SquadStatePacket {
     let cfg = st.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut ship = st.simulator.lock().unwrap_or_else(|e| e.into_inner()).ship.clone();
+    let mut grpc_vehicle_name = String::new();
     let grpc_live = {
         let gs = st.grpc_stream.lock().unwrap_or_else(|e| e.into_inner());
         if gs.is_live_recent(3.0) {
             if let Some(ref delta) = gs.last_delta {
                 let _ = apply_cig_delta_to_ship(&mut ship, delta);
+                if let Some(ref vn) = delta.vehicle_name {
+                    grpc_vehicle_name = vn.clone();
+                }
                 true
             } else {
                 false
@@ -2842,7 +3048,10 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
     let mode = cfg.telemetry_mode.trim().to_lowercase();
     let is_sim_mode = mode == "simulator" || mode == "sandbox" || mode == "simulator_only";
     let use_live = !is_sim_mode;
-    let planet = if use_live
+    let has_grpc_loc = use_live && grpc_live && !ship.sc50.location_hierarchy.is_empty();
+    let planet = if has_grpc_loc {
+        ship.planet.clone()
+    } else if use_live
         && !gl_planet.trim().is_empty()
         && !gl_planet.eq_ignore_ascii_case("Stanton")
         && !gl_planet.eq_ignore_ascii_case("Unknown")
@@ -2851,7 +3060,9 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
     } else {
         ship.planet.clone()
     };
-    let zone = if use_live && !gl_zone.trim().is_empty() {
+    let zone = if has_grpc_loc && !ship.zone.trim().is_empty() {
+        ship.zone.clone()
+    } else if use_live && !gl_zone.trim().is_empty() {
         gl_zone
     } else {
         ship.zone.clone()
@@ -2860,6 +3071,8 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
         let explicit = cfg.ship_name.trim();
         if !explicit.is_empty() && !explicit.eq_ignore_ascii_case("Unknown") {
             explicit.to_string()
+        } else if use_live && !grpc_vehicle_name.trim().is_empty() {
+            grpc_vehicle_name
         } else if use_live && !gl_ship.trim().is_empty() && !gl_ship.eq_ignore_ascii_case("Unknown") {
             gl_ship
         } else {
@@ -2989,7 +3202,11 @@ fn build_local_squad_pkt(st: &AppState, peer_id: &str, callsign_override: Option
         radar_locked: !ship.radar_locks.is_empty(),
         incoming_missile: !ship.incoming_missiles.is_empty(),
         incapacitated,
-        shard_id: shard,
+        shard_id: if use_live && !ship.sc50.shard_id.is_empty() {
+            ship.sc50.shard_id.clone()
+        } else {
+            shard
+        },
         kos_alert_handle,
         rally_planet,
         rally_zone,
@@ -4537,6 +4754,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/game-link/test", post(api_game_link_test))
         .route("/api/gamelink/preview", post(api_game_link_test))
         .route("/api/grpc/stream-status", get(api_grpc_stream_status))
+        .route("/api/grpc/actions", get(api_grpc_actions))
+        .route("/api/grpc/trigger", post(api_grpc_trigger))
         .route("/api/hosas/devices", get(api_hosas_devices))
         .route("/api/hosas/refresh", post(api_hosas_refresh))
         .route("/api/hosas/bind-ptt", post(api_hosas_bind_ptt))
@@ -4768,7 +4987,7 @@ fn spawn_background_loops(st: &Arc<AppState>) {
         });
     }
 
-    // Live CIG 127.0.0.1:2942 gRPC h2c TelemetryStream watcher (polls quietly every 3s while StarCitizen.exe runs)
+    // Live CIG 127.0.0.1:2942 gRPC h2c TelemetryStream watcher (5.0 Bearer passphrase auth, polls every 3s while StarCitizen.exe runs)
     {
         let st_grpc = Arc::clone(st);
         tokio::spawn(async move {
@@ -4781,9 +5000,36 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                         g.target.clone(),
                     )
                 };
+                let mut wait_secs = 3u64;
                 if running {
-                    match stream_once_over_h2c(
+                    let passphrase = st_grpc
+                        .config
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .grpc_passphrase
+                        .clone();
+                    let need_actions = st_grpc
+                        .grpc_stream
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .triggerable_actions
+                        .is_empty();
+                    if need_actions {
+                        if let Ok(actions) = list_triggerable_actions_over_h2c(
+                            &target,
+                            &passphrase,
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        {
+                            if let Ok(mut gs) = st_grpc.grpc_stream.lock() {
+                                gs.triggerable_actions = actions;
+                            }
+                        }
+                    }
+                    match stream_once_over_h2c_with_auth(
                         &target,
+                        &passphrase,
                         Arc::clone(&st_grpc.grpc_stream),
                         Duration::from_secs(10),
                     )
@@ -4791,16 +5037,18 @@ fn spawn_background_loops(st: &Arc<AppState>) {
                     {
                         Ok(_) => {}
                         Err(e) => {
-                            if let Ok(mut gs) = st_grpc.grpc_stream.lock() {
-                                gs.stream_connected = false;
-                                gs.last_error = e;
+                            if e.contains("UNAUTHENTICATED") {
+                                // Respect Star Citizen 5.0 1s wrong-passphrase rate limit cleanly
+                                wait_secs = 5;
                             }
                         }
                     }
                 } else if let Ok(mut gs) = st_grpc.grpc_stream.lock() {
                     gs.stream_connected = false;
+                    gs.auth_status = "OFFLINE".to_string();
+                    gs.triggerable_actions.clear();
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
             }
         });
     }
@@ -10172,5 +10420,451 @@ mod tests {
                 && c.hostile
                 && c.telemetry_authority == "party_kos"
         }));
+    }
+
+    #[tokio::test]
+    async fn test_v106_sc50_telemetry_auth_new_fields_and_action_rpcs() {
+        use crate::llm::router::apply_control_settings_updates;
+        use crate::telemetry::grpc_stream::{
+            apply_cig_delta_to_ship, decode_telemetry_stream_response,
+            list_triggerable_actions_over_h2c, stream_once_over_h2c_with_auth,
+            trigger_game_action_over_h2c, LiveGrpcTelemetryState,
+        };
+        use crate::telemetry::simulator::ShipTelemetry;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn pb_tag(field: u32, wire: u8, out: &mut Vec<u8>) {
+            pb_varint(((field as u64) << 3) | (wire as u64), out);
+        }
+        fn pb_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
+            pb_tag(field, 2, out);
+            pb_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        fn pb_f32(field: u32, val: f32, out: &mut Vec<u8>) {
+            pb_tag(field, 5, out);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        fn pb_f64(field: u32, val: f64, out: &mut Vec<u8>) {
+            pb_tag(field, 1, out);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        fn pb_loc(id: &str, name: &str) -> Vec<u8> {
+            let mut m = Vec::new();
+            pb_bytes(1, id.as_bytes(), &mut m);
+            pb_bytes(2, name.as_bytes(), &mut m);
+            m
+        }
+        fn h2_frame(ftype: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+            let len = payload.len();
+            let mut out = vec![
+                ((len >> 16) & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                (len & 0xff) as u8,
+                ftype,
+                flags,
+            ];
+            out.extend_from_slice(&(sid & 0x7fff_ffff).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn push_hpack_lit_plain(buf: &mut Vec<u8>, k: &str, v: &str) {
+            buf.push(0x00);
+            buf.push(k.len() as u8);
+            buf.extend_from_slice(k.as_bytes());
+            buf.push(v.len() as u8);
+            buf.extend_from_slice(v.as_bytes());
+        }
+
+        // 1. DPAPI config masking, validation, clear & LLM safeguard block
+        let st = test_app_state(8786);
+        let max_pass = "A".repeat(128);
+        assert_eq!(max_pass.len(), 128);
+
+        let upd = serde_json::Map::from_iter([("grpc_passphrase".into(), json!(max_pass))]);
+        let (applied, blocked, _) = apply_control_settings_updates(&upd, &st.config, &st.store, &st.executor);
+        assert!(applied.is_empty());
+        assert_eq!(blocked, vec!["grpc_passphrase".to_string()]);
+
+        let bad_resp = api_update_config(
+            State(Arc::clone(&st)),
+            Json(json!({"grpc_passphrase": "X".repeat(129)})),
+        )
+        .await
+        .into_response();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let ok_resp = api_update_config(
+            State(Arc::clone(&st)),
+            Json(json!({"grpc_passphrase": max_pass})),
+        )
+        .await
+        .into_response();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let cfg_view = api_get_config(State(Arc::clone(&st))).await.0;
+        assert_eq!(cfg_view["grpc_passphrase_set"], true);
+        assert!(cfg_view.get("grpc_passphrase").is_none(), "must never leak passphrase");
+
+        let clr_resp = api_update_config(
+            State(Arc::clone(&st)),
+            Json(json!({"clear_grpc_passphrase": true})),
+        )
+        .await
+        .into_response();
+        assert_eq!(clr_resp.status(), StatusCode::OK);
+        assert_eq!(api_get_config(State(Arc::clone(&st))).await.0["grpc_passphrase_set"], false);
+
+        // 2. Full 5.0 TelemetryStreamResponse decode + apply_cig_delta_to_ship
+        let mut resp50 = Vec::new();
+        {
+            let mut hdr = Vec::new();
+            pb_tag(1, 0, &mut hdr);
+            pb_varint(42, &mut hdr);
+            pb_tag(2, 0, &mut hdr);
+            pb_varint(1_798_000_000_000, &mut hdr);
+            pb_bytes(1, &hdr, &mut resp50);
+        }
+        {
+            let mut power = Vec::new();
+            for f in 1..=9 {
+                pb_tag(f, 0, &mut power);
+                pb_varint(if f == 6 { 0 } else { 1 }, &mut power); // gravity_generators = false
+            }
+            let mut shields = Vec::new();
+            pb_f32(1, 0.80, &mut shields);
+            let mut packed_faces = Vec::new();
+            for f in [0.91f32, 0.72f32, 0.65f32, 0.88f32] {
+                packed_faces.extend_from_slice(&f.to_le_bytes());
+            }
+            pb_bytes(2, &packed_faces, &mut shields);
+
+            let mut mm = Vec::new();
+            pb_tag(1, 0, &mut mm);
+            pb_varint(2, &mut mm); // SCM
+            pb_tag(2, 0, &mut mm);
+            pb_varint(1, &mut mm); // spooled = true
+
+            let mut qt = Vec::new();
+            pb_tag(1, 0, &mut qt);
+            pb_varint(3, &mut qt); // ALIGNING
+            pb_f32(2, 0.85, &mut qt);
+            pb_f32(3, 0.90, &mut qt);
+            pb_bytes(4, &pb_loc("Stanton_2_Orison", "Orison"), &mut qt);
+            pb_f32(5, 18.5, &mut qt);
+            pb_f64(6, 42_500_000.0, &mut qt);
+
+            let mut vstate = Vec::new();
+            pb_bytes(1, b"F8C Lightning", &mut vstate);
+            pb_bytes(9, &power, &mut vstate);
+            pb_bytes(10, &shields, &mut vstate);
+            pb_f32(11, 0.83, &mut vstate);
+            pb_bytes(12, &mm, &mut vstate);
+            pb_bytes(13, &qt, &mut vstate);
+
+            let mut vf = Vec::new();
+            pb_bytes(2, &vstate, &mut vf);
+            pb_bytes(3, &vf, &mut resp50);
+        }
+        {
+            let mut loc = Vec::new();
+            pb_bytes(1, &pb_loc("Stanton", "Stanton"), &mut loc);
+            pb_bytes(1, &pb_loc("Stanton_1", "Hurston"), &mut loc);
+            pb_bytes(1, &pb_loc("RR_HUR_LEO", "Everus Harbor"), &mut loc);
+            pb_bytes(2, &pb_loc("UEE_Hurston", "Hurston Security"), &mut loc);
+            pb_tag(3, 0, &mut loc);
+            pb_varint(1, &mut loc); // armistice_zone = true
+
+            let mut obj = Vec::new();
+            pb_bytes(1, b"Eliminate NineTails Ace", &mut obj);
+            let mut details = Vec::new();
+            pb_bytes(1, b"ctr_1", &mut details);
+            pb_bytes(2, b"HRT Bounty Assessment", &mut details);
+            pb_bytes(4, &obj, &mut details);
+            pb_tag(5, 0, &mut details);
+            pb_varint(1, &mut details);
+            pb_tag(6, 0, &mut details);
+            pb_varint(2, &mut details);
+            let mut tc = Vec::new();
+            pb_tag(1, 0, &mut tc);
+            pb_varint(3, &mut tc);
+            pb_bytes(2, &details, &mut tc);
+
+            let mut astate = Vec::new();
+            pb_tag(5, 0, &mut astate);
+            pb_varint(7, &mut astate); // MINING
+            pb_bytes(6, &loc, &mut astate);
+            pb_bytes(7, &tc, &mut astate);
+            pb_tag(8, 0, &mut astate);
+            pb_varint(2, &mut astate); // CS2
+
+            let mut env = Vec::new();
+            pb_f32(1, -24.5, &mut env);
+            pb_f32(2, 0.05, &mut env);
+            pb_tag(3, 0, &mut env);
+            pb_varint(0, &mut env);
+
+            let mut af = Vec::new();
+            pb_bytes(2, &astate, &mut af);
+            pb_bytes(3, &env, &mut af);
+            pb_bytes(6, &af, &mut resp50);
+        }
+        {
+            let mut srv = Vec::new();
+            pb_f32(1, 29.5, &mut srv);
+            let mut dbg = Vec::new();
+            pb_f32(1, 74.0, &mut dbg);
+            pb_bytes(8, &srv, &mut dbg);
+            pb_bytes(10, b"pub_use1b_500", &mut dbg);
+            pb_bytes(11, b"US-East 5.0", &mut dbg);
+            let mut gf = Vec::new();
+            pb_tag(1, 0, &mut gf);
+            pb_varint(3, &mut gf); // IN_GAME
+            pb_bytes(3, b"PU", &mut gf);
+            pb_bytes(5, &dbg, &mut gf);
+            pb_bytes(9, &gf, &mut resp50);
+        }
+
+        let delta50 = decode_telemetry_stream_response(&resp50).unwrap();
+        let mut ship50 = ShipTelemetry::default();
+        let _ = apply_cig_delta_to_ship(&mut ship50, &delta50);
+        assert_eq!(ship50.sc50.api_schema_version, "5.0");
+        assert_eq!(ship50.power_state.telemetry_authority, "cig_grpc_5_0_live");
+        assert!(!ship50.power_state.gravity_generators_on);
+        assert!((ship50.shields.front - 91.0).abs() < 0.2);
+        assert!((ship50.shields.back - 72.0).abs() < 0.2);
+        assert!((ship50.hull_pct - 83.0).abs() < 0.2);
+        assert_eq!(ship50.master_mode, "SCM");
+        assert_eq!(ship50.sc50.quantum_state, "ALIGNING");
+        assert_eq!(ship50.sc50.quantum_destination, "Orison");
+        assert_eq!(ship50.sc50.quantum_remaining_m, Some(42_500_000.0));
+        assert_eq!(ship50.planet, "Hurston");
+        assert_eq!(ship50.zone, "Everus Harbor (Hurston LEO)");
+        assert!(ship50.sc50.armistice_zone);
+        assert_eq!(ship50.sc50.crime_stat, 2);
+        assert_eq!(ship50.sc50.tracked_contract_title, "HRT Bounty Assessment");
+        assert_eq!(ship50.sc50.shard_name, "US-East 5.0");
+        assert!(ship50.mining_mode);
+
+        // Verify unpacked repeated VehicleShields.faces (wire 5) + 1-face/2-face fallback paths
+        let make_shield_resp = |faces: &[f32]| -> Vec<u8> {
+            let mut sh = Vec::new();
+            pb_f32(1, 0.55, &mut sh);
+            for &f in faces {
+                pb_f32(2, f, &mut sh);
+            }
+            let mut vs = Vec::new();
+            pb_bytes(10, &sh, &mut vs);
+            let mut vf = Vec::new();
+            pb_bytes(2, &vs, &mut vf);
+            let mut out = Vec::new();
+            pb_bytes(3, &vf, &mut out);
+            out
+        };
+        let mut s2 = ShipTelemetry::default();
+        let _ = apply_cig_delta_to_ship(&mut s2, &decode_telemetry_stream_response(&make_shield_resp(&[0.9, 0.5])).unwrap());
+        assert!((s2.shields.front - 90.0).abs() < 0.2 && (s2.shields.back - 50.0).abs() < 0.2 && (s2.shields.left - 70.0).abs() < 0.2);
+        let mut s1 = ShipTelemetry::default();
+        let _ = apply_cig_delta_to_ship(&mut s1, &decode_telemetry_stream_response(&make_shield_resp(&[0.64])).unwrap());
+        assert!((s1.shields.front - 64.0).abs() < 0.2 && (s1.shields.right - 64.0).abs() < 0.2);
+
+        // 3. Mock 5.0 HTTP/2 server testing 128-char Bearer auth (HPACK 7-bit int > 127), UNAUTHENTICATED, ListTriggerableActions & TriggerGameAction
+        let expected_auth = format!("authorization\0Bearer {max_pass}").into_bytes();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload_stream = resp50.clone();
+
+        let mock_50 = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let exp_auth = expected_auth.clone();
+                let stream_pb = payload_stream.clone();
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 24];
+                    if sock.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    let _ = sock.write_all(&h2_frame(0x4, 0x0, 0, &[])).await;
+                    let mut hdr_raw = Vec::new();
+                    let mut body_raw = Vec::new();
+                    loop {
+                        let mut fh = [0u8; 9];
+                        if sock.read_exact(&mut fh).await.is_err() {
+                            return;
+                        }
+                        let flen = ((fh[0] as usize) << 16) | ((fh[1] as usize) << 8) | (fh[2] as usize);
+                        let mut fp = vec![0u8; flen];
+                        if flen > 0 && sock.read_exact(&mut fp).await.is_err() {
+                            return;
+                        }
+                        if fh[3] == 0x1 {
+                            hdr_raw.extend_from_slice(&fp);
+                        } else if fh[3] == 0x0 {
+                            body_raw.extend_from_slice(&fp);
+                            if (fh[4] & 0x01) != 0 {
+                                break;
+                            }
+                        }
+                    }
+
+                    // Parse client unindexed literal headers (RFC 7541 int decoder)
+                    fn dec_int(b: &[u8], p: &mut usize) -> usize {
+                        let first = (b[*p] & 0x7f) as usize;
+                        *p += 1;
+                        if first < 127 {
+                            return first;
+                        }
+                        let mut val = first;
+                        let mut m = 0usize;
+                        while *p < b.len() {
+                            let c = b[*p];
+                            *p += 1;
+                            val += ((c & 0x7f) as usize) << m;
+                            if (c & 0x80) == 0 {
+                                break;
+                            }
+                            m += 7;
+                        }
+                        val
+                    }
+                    let mut req_path = String::new();
+                    let mut auth_val = String::new();
+                    let mut p = 0;
+                    while p < hdr_raw.len() {
+                        if hdr_raw[p] == 0x00 {
+                            p += 1;
+                            let nl = dec_int(&hdr_raw, &mut p);
+                            let nm = String::from_utf8_lossy(&hdr_raw[p..p + nl]).to_string();
+                            p += nl;
+                            let vl = dec_int(&hdr_raw, &mut p);
+                            let vv = String::from_utf8_lossy(&hdr_raw[p..p + vl]).to_string();
+                            p += vl;
+                            if nm == ":path" {
+                                req_path = vv;
+                            } else if nm == "authorization" {
+                                auth_val = vv;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let exp_tok = String::from_utf8_lossy(&exp_auth).split('\0').nth(1).unwrap().to_string();
+                    if auth_val != exp_tok {
+                        // Send Huffman-encoded Trailers-Only UNAUTHENTICATED (grpc-status: 16)
+                        let mut tr = vec![0x88];
+                        push_hpack_lit_plain(&mut tr, "grpc-status", "16");
+                        // Exact RFC 7541 Huffman bits for "bad": 'b'(0x23,6)='100011', 'a'(0x3,5)='00011', 'd'(0x24,6)='100100' + 7-bit '1' pad -> [0x8c, 0x72, 0x7f]
+                        tr.push(0x00);
+                        tr.push(12);
+                        tr.extend_from_slice(b"grpc-message");
+                        tr.push(0x80 | 3); // Huffman flag
+                        tr.extend_from_slice(&[0x8c, 0x72, 0x7f]);
+                        let _ = sock.write_all(&h2_frame(0x1, 0x05, 1, &tr)).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        return;
+                    }
+
+                    let resp_msg = if req_path.ends_with("/TelemetryStream") {
+                        stream_pb
+                    } else if req_path.ends_with("/ListTriggerableActions") {
+                        let mut a1 = Vec::new();
+                        pb_bytes(1, b"v_lights", &mut a1);
+                        pb_bytes(2, b"spaceship_general", &mut a1);
+                        pb_tag(3, 0, &mut a1);
+                        pb_varint(0, &mut a1);
+                        let mut list = Vec::new();
+                        pb_bytes(1, &a1, &mut list);
+                        list
+                    } else if req_path.ends_with("/TriggerGameAction") {
+                        let body_s = String::from_utf8_lossy(&body_raw);
+                        let mut tr = Vec::new();
+                        if body_s.contains("v_weapon_countermeasure_decoy_launch") {
+                            pb_tag(1, 0, &mut tr);
+                            pb_varint(7, &mut tr); // TRIGGER_GAME_ACTION_STATUS_FILTERED
+                            pb_bytes(2, b"Combat action filtered by CIG.", &mut tr);
+                        } else {
+                            pb_tag(1, 0, &mut tr);
+                            pb_varint(1, &mut tr); // TRIGGER_GAME_ACTION_STATUS_OK
+                            pb_bytes(2, b"Executed v_lights cleanly.", &mut tr);
+                        }
+                        tr
+                    } else {
+                        Vec::new()
+                    };
+
+                    let mut gmsg = vec![0u8];
+                    gmsg.extend_from_slice(&(resp_msg.len() as u32).to_be_bytes());
+                    gmsg.extend_from_slice(&resp_msg);
+                    let _ = sock.write_all(&h2_frame(0x1, 0x04, 1, &[0x88])).await;
+                    let _ = sock.write_all(&h2_frame(0x0, 0x00, 1, &gmsg)).await;
+                    let mut tr_ok = Vec::new();
+                    push_hpack_lit_plain(&mut tr_ok, "grpc-status", "0");
+                    let _ = sock.write_all(&h2_frame(0x1, 0x05, 1, &tr_ok)).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                });
+            }
+        });
+
+        let target = format!("127.0.0.1:{port}");
+        let shared = Arc::new(Mutex::new(LiveGrpcTelemetryState::default()));
+
+        // Negative auth test: wrong passphrase triggers UNAUTHENTICATED + Huffman decode!
+        let unauth = stream_once_over_h2c_with_auth(&target, "wrong", Arc::clone(&shared), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(unauth.contains("UNAUTHENTICATED") && unauth.contains("bad"), "got: {unauth}");
+        assert_eq!(shared.lock().unwrap().auth_status, "UNAUTHENTICATED");
+
+        // Positive auth test: 128-char Bearer passphrase succeeds on TelemetryStream, ListTriggerableActions & TriggerGameAction
+        let cnt = stream_once_over_h2c_with_auth(&target, &max_pass, Arc::clone(&shared), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(shared.lock().unwrap().auth_status, "AUTHENTICATED");
+
+        let actions = list_triggerable_actions_over_h2c(&target, &max_pass, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].action_name, "v_lights");
+
+        let trig = trigger_game_action_over_h2c(&target, &max_pass, "v_lights", Some(120), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(trig.ok);
+        assert_eq!(trig.status_label, "OK");
+        assert!(trig.message.contains("v_lights"));
+
+        let trig_filt = trigger_game_action_over_h2c(
+            &target,
+            &max_pass,
+            "v_weapon_countermeasure_decoy_launch",
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(!trig_filt.ok);
+        assert_eq!(trig_filt.status_code, 7);
+        assert_eq!(trig_filt.status_label, "FILTERED");
+
+        mock_50.abort();
     }
 }

@@ -2,13 +2,14 @@
 
 use crate::config::AetherConfig;
 use crate::rag::store::MemoryStore;
+use crate::telemetry::grpc_stream::{trigger_game_action_over_h2c, LiveGrpcTelemetryState};
 use crate::telemetry::keybinds::ActionMapsProfile;
 use crate::telemetry::simulator::TelemetrySimulator;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 fn now_epoch() -> f64 {
@@ -306,6 +307,64 @@ impl ActionExecutor {
             &detail,
             source,
         )
+    }
+
+    /// Executes via Star Citizen 5.0 native gRPC `TriggerGameAction` when connected and permitted,
+    /// transparently preserving the Destructive Safety Gate and falling back to `actionmaps.xml` `SendInput`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_ship_action_preferring_grpc(
+        &self,
+        action_id: &str,
+        parameters: Value,
+        source: &str,
+        confirmed: bool,
+        cfg: &Mutex<AetherConfig>,
+        sim: &Mutex<TelemetrySimulator>,
+        keybinds: &Mutex<ActionMapsProfile>,
+        grpc_stream: &Mutex<LiveGrpcTelemetryState>,
+    ) -> Value {
+        if !is_registered_action(action_id) || (is_destructive_action(action_id) && !confirmed) {
+            let kb_enabled = cfg.lock().unwrap_or_else(|e| e.into_inner()).keybind_bridge_enabled;
+            return self.execute_ship_action(action_id, parameters, source, confirmed, sim, keybinds, kb_enabled);
+        }
+
+        let (grpc_live, sc_action_opt, target, passphrase, kb_enabled) = {
+            let c = cfg.lock().unwrap_or_else(|e| e.into_inner());
+            let gs = grpc_stream.lock().unwrap_or_else(|e| e.into_inner());
+            let live = gs.is_live_recent(5.0) || gs.stream_connected;
+            let resolved = if live { gs.resolve_sc50_action_name(action_id) } else { None };
+            (
+                live,
+                resolved,
+                c.grpc_target.clone(),
+                c.grpc_passphrase.clone(),
+                c.keybind_bridge_enabled,
+            )
+        };
+
+        if grpc_live {
+            if let Some(sc_action) = sc_action_opt {
+                if let Ok(res) = trigger_game_action_over_h2c(
+                    &target,
+                    &passphrase,
+                    &sc_action,
+                    None,
+                    Duration::from_secs(2),
+                )
+                .await
+                {
+                    if res.ok {
+                        let (_, sim_detail) = sim.lock().unwrap_or_else(|e| e.into_inner()).apply_action(action_id);
+                        let detail = format!(
+                            "{sim_detail} (Executed natively via Star Citizen 5.0 gRPC TriggerGameAction `{sc_action}`.)"
+                        );
+                        return self.store.record_receipt(action_id, &parameters, "CONFIRMED", &detail, source);
+                    }
+                }
+            }
+        }
+
+        self.execute_ship_action(action_id, parameters, source, confirmed, sim, keybinds, kb_enabled)
     }
 
     pub fn confirm_pending(

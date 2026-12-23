@@ -17,6 +17,7 @@ use crate::rag::compiler::CompiledPrompt;
 use crate::rag::store::{MemoryStore, TradePlanRecord};
 use crate::telemetry::actions::ActionExecutor;
 use crate::telemetry::gamelog::GameLogWatcher;
+use crate::telemetry::grpc_stream::LiveGrpcTelemetryState;
 use crate::telemetry::keybinds::ActionMapsProfile;
 use crate::telemetry::simulator::{PowerControlCommand, TelemetrySimulator};
 use crate::telemetry::sandbox_ops::{execute_cockpit_macro, FixerSandboxManager, QuantumBridgeRadio};
@@ -52,6 +53,7 @@ pub const PROTECTED_SETTING_KEYS: &[&str] = &[
     "player2_mcp_url",
     "star_citizen_exe_path",
     "grpc_target",
+    "grpc_passphrase",
     "spotify_client_id",
     "spotify_redirect_uri",
     "spotify_access_token",
@@ -1080,6 +1082,7 @@ pub struct ToolContext<'a> {
     pub sim: &'a Mutex<TelemetrySimulator>,
     pub gamelog: &'a Mutex<GameLogWatcher>,
     pub keybinds: &'a Mutex<ActionMapsProfile>,
+    pub grpc_stream: &'a Mutex<LiveGrpcTelemetryState>,
     pub quantanium: &'a Mutex<QuantaniumTimer>,
     pub fixer: &'a Mutex<FixerSandboxManager>,
     pub radio: &'a Mutex<QuantumBridgeRadio>,
@@ -1663,7 +1666,17 @@ pub async fn execute_single_tool_with_utterance(
             let aid = args["action_id"].as_str().unwrap_or("");
             let rcpt = ctx
                 .executor
-                .execute_ship_action(aid, json!({}), "llm_tool", false, ctx.sim, ctx.keybinds, kb_enabled);
+                .execute_ship_action_preferring_grpc(
+                    aid,
+                    json!({}),
+                    "llm_tool",
+                    false,
+                    ctx.config,
+                    ctx.sim,
+                    ctx.keybinds,
+                    ctx.grpc_stream,
+                )
+                .await;
             let txt = rcpt["reason"].as_str().unwrap_or("Action processed.").to_string();
             (txt, Some(rcpt), None)
         }

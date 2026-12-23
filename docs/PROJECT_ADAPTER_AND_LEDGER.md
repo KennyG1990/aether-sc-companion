@@ -64,6 +64,26 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: Star Citizen Alpha 5.0 Telemetry API Inspection & Full Protocol Modernization (`sc.game.telemetry.v1`)
+Lane: FULL | Timestamp: 2026-12-23 11:57 America/Toronto | Status: SPECIFIED -> PARTIAL (VERIFIED for live 5.0.205.33738 embedded proto extraction, 82/82 offline Rust tests including mock 5.0 h2c Bearer/Huffman/RPCs, DPAPI config encryption, Vite build <500 KiB chunks, dist\AETHER.exe static CRT packaging & --headless-smoke, and 1280x800 Chromium UI/API Docs verification; live in-game StarCitizen.exe 5.0 runtime stream & TriggerGameAction confirmation remain pending launching SC 5.0 LIVE with an active passphrase)
+
+BASELINE: branch dev @ c724473 (origin/dev = origin/main = c724473) | live :8785 & user settings untouched. Audited live StarCitizen.exe (FileVersion 5,0,205,33738) embedded descriptors (sc/game/telemetry/v1/api.proto 1,742 B, types.proto 10,971 B) & CVar/auth strings against AETHER's 4.10-era h2c client: identified missing `authorization: Bearer <passphrase>` metadata (128 ASCII chars, UNAUTHENTICATED 16 + 1s rate limit), HPACK 1-byte length bug >=127 B, unimplemented ListTriggerableActions & singular TriggerGameAction RPCs, and missing 5.0 VehicleState (power/shields/health/master_mode/quantum_travel), WeaponsFrame (weapons[]/preset_index), ActorFrame (operator_mode/location/tracked_contract/crime_stat/environment), and GameFrame (state/menu_open/game_mode/debug/shard) decoders.
+RECONCILE: audited backend-rs/src/{config.rs,telemetry/grpc_stream.rs,telemetry/actions.rs,telemetry/gamelog.rs,telemetry/simulator.rs,rag/compiler.rs,llm/router.rs,main.rs}, frontend/src/{types.ts,components/InspectorPanel.tsx,LauncherExperience.tsx,PowerModal.tsx}, and docs/STAR_CITIZEN_AND_AETHER_API.md. Reused shared h2_grpc_call transport helper across streaming & unary RPCs, ActionExecutor Safety Gate for native gRPC TriggerGameAction + actionmaps.xml SendInput fallback, and gamelog::map_raw_location for 5.0 location hierarchy mapping. Zero new Cargo crates.
+PLAN: encrypt grpc_passphrase with DPAPI & block LLM writes; add Sc50TelemetryExtras + 5.0 power subsystem flags while preserving clean-boot defaults; upgrade grpc_stream.rs with RFC 7541 HPACK 7-bit integer + Appendix B Huffman decoder, complete 5.0 protobuf wire decoder, ListTriggerableActions, and TriggerGameAction; expose /api/grpc/actions & /api/grpc/trigger; update UI Config/API Docs/Launcher/PowerModal & canonical docs; verify tests, packaging, :8786 1280x800 QA, privacy scan & dev/Issue #1 sync.
+IMPLEMENT:
+- backend-rs/src/{config.rs,llm/router.rs,telemetry/simulator.rs,telemetry/gamelog.rs}: DPAPI grpc_passphrase, PROTECTED_SETTING_KEYS block, Sc50TelemetryExtras & ShipPowerState 5.0 flags, pub map_raw_location.
+- backend-rs/src/telemetry/{grpc_stream.rs,actions.rs}, rag/compiler.rs, main.rs: shared h2_grpc_call + RFC 7541 HPACK + Huffman codec + Bearer auth, complete 5.0 proto3 decoder, apply_cig_delta_to_ship overlays, ListTriggerableActions & TriggerGameAction RPCs + execute_ship_action_preferring_grpc, AUTH_REQUIRED link status, /api/grpc/actions & /api/grpc/trigger routes, compact SC 5.0 Live Telemetry prompt section, and test_v106_sc50_telemetry_auth_new_fields_and_action_rpcs.
+- frontend/src/{types.ts,components/InspectorPanel.tsx,LauncherExperience.tsx,PowerModal.tsx}, docs/STAR_CITIZEN_AND_AETHER_API.md: 5.0 Passphrase input/Clear/Test 5.0 Actions + Auth status in Config, updated Setup/PowerModal/API Docs.
+VALIDATE:
+- Frontend (`npm run build`): exit 0, 0 TS errors (max chunk 324.92 kB < 500 KiB limit).
+- Offline Rust suite (`cargo test --offline`, NO_PROXY=127.0.0.1,localhost, isolated temp AETHER_DATA_DIR): 82 passed, 0 failed, 0 warnings (6.04s).
+- Packaging (`build-exe.ps1` + `pefile`): dist\AETHER.exe (21,206,528 bytes), sole file in dist/, CRT_DLL_IMPORTS=0, --headless-smoke ok:true.
+- Isolated :8786 Chromium 1280x800 QA & live api_watcher probe: 0 console errors, 0 HTTP >=400; verified Config Card 3 passphrase save/mask (no plaintext leak)/Test 5.0 Actions/Clear, API Docs (TelemetryStream, ListTriggerableActions, TriggerGameAction, Bearer auth), and Launcher Setup card with 0px overlap; verified live api_watcher extraction on :8786 (`uex_economy_api` LIVE 5.0.0, `cig_grpc_proto` 3 RPCs · 54 msgs). Teardown verified LISTEN_8785=0, LISTEN_8786=0, temp dir removed, live settings hash unchanged.
+REVIEW: all 5.0 schema/auth/RPC updates done (evidenced offline & via live EXE descriptor dump); live in-game StarCitizen.exe session with active passphrase remains pending runtime execution.
+CLOSE: privacy scan clean; pushing strictly to origin/dev (no main push or Release); updating GitHub Issue #1.
+```
+
+```text
 Task: v1.0.5 Star Citizen Companion Appeal Suite (1-Click Hangar Importer, Offline Windows SAPI + Whisper.cpp UX, Live Combat Autopsy & Party KOS Blips, Single-Monitor ?overlay=1 Mini-HUD, Multi-Station Refinery Queue & Squad Rally Pins)
 Lane: FULL | Timestamp: 2026-12-06 20:27 America/Toronto | Status: SPECIFIED -> VERIFIED (for code, 81/81 offline Rust tests, dist\AETHER.exe packaging & --headless-smoke, and 1280x800 Chromium UI/overlay verification; live WAN Player2/Whisper downloads & retail CIG telemetry sessions remain environment-dependent)
 

@@ -1249,7 +1249,7 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
                         <strong>Verify Ping &amp; Voice:</strong> Click <strong>Ping AI Provider</strong> and <strong>Test Voice</strong> so you know your LLM latency and audio device work before entering the cockpit.
                       </li>
                       <li>
-                        <strong>Enable Star Citizen 4.10+ gRPC:</strong> Click the button on the right to register <code>GRPC_CLIENT_SERVER_ENABLED=true</code> in your user environment, then restart the RSI Launcher.
+                        <strong>Enable Star Citizen 5.0 Telemetry:</strong> Enable <strong>Game Telemetry</strong> inside Star Citizen (<em>Options → Comms, FOIP, VR &amp; Head Tracking</em>) and paste its <strong>Passphrase</strong> in AETHER Settings → <strong>Config</strong> (or click the HKCU env helper if needed).
                       </li>
                       <li>
                         <strong>Optional Cockpit Controls:</strong> Once launched, open Settings (gear icon) → <strong>Config</strong> to opt into Foreground Keybind Dispatch or Global Push-to-Talk.
@@ -1262,14 +1262,18 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
                       <div className="launcher-card-head">
                         <div className="launcher-card-title">
                           <Radio size={14} />
-                          <span>Star Citizen 4.10+ Live Telemetry Helper</span>
+                          <span>Star Citizen 5.0 Live Telemetry Setup</span>
                         </div>
-                        <span className={`launcher-badge ${gameLink.grpc_env_enabled ? "ok" : "warn"}`}>
-                          {gameLink.grpc_env_enabled ? "Enabled" : "Not Set"}
+                        <span className={`launcher-badge ${gameLink.auth_status === "AUTHENTICATED" ? "ok" : "warn"}`}>
+                          {gameLink.auth_status === "AUTHENTICATED"
+                            ? "5.0 Linked"
+                            : gameLink.grpc_env_enabled
+                              ? "Env On"
+                              : "Setup Needed"}
                         </span>
                       </div>
                       <p style={{ color: "#cbd5e1", marginBottom: 10 }}>
-                        CIG's official local gRPC Telemetry API (<code>127.0.0.1:2942</code>) unlocks when Windows has <code>GRPC_CLIENT_SERVER_ENABLED=true</code>. Even before CIG ships it to LIVE, AETHER's read-only <code>Game.log</code> watcher gives instant shard, ship, zone, boarding, death &amp; 30k awareness today!
+                        Star Citizen 5.0 serves official local gRPC telemetry (<code>127.0.0.1:2942</code>) authenticated with a <code>Bearer &lt;passphrase&gt;</code> header. Enable Telemetry in <em>Options → Comms, FOIP, VR &amp; Head Tracking</em> and paste your passphrase in AETHER Settings → Config. Read-only <code>Game.log</code> monitoring runs automatically alongside gRPC!
                       </p>
                       <button
                         type="button"
@@ -1402,7 +1406,7 @@ export const LauncherExperience: React.FC<LauncherExperienceProps> = ({
                   <ul style={{ paddingLeft: 16, display: "flex", flexDirection: "column", gap: 7, color: "#fee2e2", fontSize: 11.5 }}>
                     <li><strong>No Memory Reading / DLL Injection:</strong> Never calls <code>OpenProcess</code> or <code>ReadProcessMemory</code> on Star Citizen. 100% compliant with Easy Anti-Cheat.</li>
                     <li><strong>No Cheats, ESP, or Invisible Radar:</strong> Cannot see unlogged enemy coordinates, wallhack players, read enemy cargo holds, or aim weapons for you.</li>
-                    <li><strong>No Live Shield/Fuel Values Before CIG gRPC:</strong> Until CIG enables its official 4.10+ local gRPC telemetry stream (<code>127.0.0.1:2942</code>), live shields/fuel run on AETHER's built-in 17Hz simulator while shard/ship/zone/crew/death come live from <code>Game.log</code>.</li>
+                    <li><strong>Passphrase Required for 5.0 Live Stream:</strong> Star Citizen 5.0 streams live shields, hull, power states, Master Mode, Quantum calibration, contracts, and non-combat actions over <code>127.0.0.1:2942</code> once you copy your in-game passphrase into Settings → Config (otherwise AETHER runs from <code>Game.log</code> and simulator).</li>
                     <li><strong>No Auto-Pilot or mobiGlas Clicking:</strong> Cannot steer your ship, fly landings, or click inside in-game terminals/mobiGlas menus.</li>
                     <li><strong>No Windows OS Clock Tampering:</strong> You can set AETHER's internal Zulu/UTC or custom mission clock by voice, but it refuses to alter your Windows OS system clock.</li>
                     <li><strong>No Peeking at Squadmates' Chats:</strong> Even inside an Encrypted Squad Lobby, your buddy's conversations with their AI stay strictly private on their PC.</li>
