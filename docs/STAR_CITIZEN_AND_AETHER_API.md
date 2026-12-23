@@ -4,25 +4,25 @@
 
 ---
 
-## 1. Star Citizen Native Local gRPC Telemetry API (`127.0.0.1:2942`)
+## 1. Star Citizen 5.0 Native Local gRPC Telemetry API (`127.0.0.1:2942`)
 
-Cloud Imperium Games (CIG) embeds an official local gRPC server directly inside `StarCitizen.exe` (EAC-clean, zero memory reading, zero screen scraping).
+Cloud Imperium Games (CIG) embeds an official local gRPC server directly inside `StarCitizen.exe` (verified against `5.0.205.33738`, 100% EAC-clean, zero memory reading, zero screen scraping).
 
-- **Host / Port:** `127.0.0.1:2942` (loopback only)
-- **Proto Package & Service:** `sc.game.telemetry.v1.GameTelemetryService`
-- **Cadence:** ~17 Hz real-time state stream
-- **How to Enable:**
-  - **Alpha 4.10.x LIVE:** Run `setx GRPC_CLIENT_SERVER_ENABLED true` once in PowerShell before launching `StarCitizen.exe`.
-  - **Alpha 5.0 PTU+:** Enable `server.game.telemetry.enabled 1` (or `GRPC_CLIENT_SERVER_ENABLED=true`).
-- **Schema Extraction:** Extract compiled Python bindings (`sc_telemetry_pb2.py`, `sc_telemetry_pb2_grpc.py`) directly from your local `StarCitizen.exe` via `Purzifal/sc_make_proto`.
+- **Host / Port:** `127.0.0.1:2942` (loopback HTTP/2 cleartext `h2c`, unencrypted local socket)
+- **Proto Package & Service:** `sc.game.telemetry.v1.GameTelemetryService` (`sc/game/telemetry/v1/api.proto`, `sc/game/telemetry/v1/types.proto`)
+- **Authentication (New in 5.0):** Every gRPC call must include metadata header `authorization: Bearer <passphrase>` (case-sensitive `"Bearer "`, up to 128 printable ASCII chars with no leading/trailing spaces). Missing or mismatched passphrases return gRPC `UNAUTHENTICATED` (`16`) and are rate-limited (`1s` retry delay). Regenerating the passphrase disconnects active streams cleanly.
+- **How to Enable & Configure:**
+  - **In-Game (5.0 Public+):** Open *Options -> Comms, FOIP, VR & Head Tracking*, enable **Game Telemetry**, copy the **Game Telemetry Passphrase**, and paste it into **AETHER Settings -> Config** (stored encrypted via Windows DPAPI, never exposed in plaintext).
+  - **CVar / Env Helpers:** `server.game.telemetry.enabled`, `server.game.telemetry.passphrase`, `server.game.telemetry.stream.interval.ms`, `server.game.telemetry.trigger.actions.enabled`, `grpc.client.server.enabled`, or `GRPC_CLIENT_SERVER_ENABLED=true`.
+- **Schema Verification:** Embedded `FileDescriptorProto` descriptors are automatically scanned read-only by AETHER's `api_watcher.rs` (`GET /api/cig-api/proto`).
 
-### Exposed Star Citizen gRPC Functions (RPCs)
+### Exposed Star Citizen 5.0 gRPC Functions (RPCs)
 
-| RPC Function | Availability | Purpose & Data Exposed |
+| RPC Function | Request / Response | Purpose & Data Exposed |
 | --- | --- | --- |
-| `StreamTelemetry(TelemetryRequest) -> stream TelemetryFrame` | 4.10.x LIVE & 5.0+ | Streams live ~17 Hz ship flight dynamics (speed, vertical speed, radar altitude, pitch/roll/yaw, G-force), 4-quadrant shields (front/back/left/right), hull integrity, hydrogen & quantum fuel, Master Mode (`SCM` / `NAV`), landing gear, lights, VTOL, doors/ramps, quantum spooling, and pilot vitals (health, oxygen, hydration, hunger, heart rate, body temp, locomotion). |
-| `ListTriggerableActions(Empty) -> ActionList` | 5.0 PTU+ | Queries the live list of action IDs currently permitted by the player's ship/seat state. |
-| `TriggerGameActions(TriggerRequest) -> TriggerResponse` | 5.0 PTU+ | Executes validated cockpit and player actions natively inside `StarCitizen.exe` (landing gear, lights, doors/ramps, VTOL, Master Modes, quantum spool, ATC hail, etc.). |
+| `TelemetryStream` | `TelemetryStreamRequest` -> `stream TelemetryStreamResponse` | Real-time telemetry stream containing: `FrameHeader` (`sequence`, `game_time_unix_ms`); `VehicleFrame` (`VehicleState`: `name`, `class_name`, `manufacturer`, `type`, `lights_enabled`, `doors`, `annunciators`, `flight`, `VehiclePowerState` 9-subsystem flags, `VehicleShields` `level` + per-face `faces[]`, live hull `health`, `VehicleMasterModeState` `NAVIGATION`/`SCM`/`STEALTH`, `VehicleQuantumTravel` state/`spool_ratio`/`calibration_ratio`/`destination`/`eta_seconds`/`remaining_distance_m`); `WeaponsFrame` (preset index/name, `WeaponState[]`, decoy/noise countermeasures); `EventsFrame`; `ActorFrame` (vitals, gravity/pressure/intoxication, `operator_mode`, `ActorLocation` hierarchy/`jurisdiction`/`armistice_zone`, `ActorContract` tracked contract/objective progress, `crime_stat`, `player_name`, `ActorEnvironment` external temp/radiation/breathable atmo); `TurretFrame`; and `GameFrame` (`state`, `menu_open`, `game_mode`, FPS, server FPS, network ping/loss, `shard_id`/`shard_name`). |
+| `ListTriggerableActions` | `ListTriggerableActionsRequest` -> `ListTriggerableActionsResponse` | Queries the dynamic list of non-combat actions currently permitted in the player's context (`repeated TriggerableAction`: `action_name`, `category`, `holdable`). |
+| `TriggerGameAction` | `TriggerGameActionRequest { action_name, optional hold_ms }` -> `TriggerGameActionResponse { status, message }` | Executes permitted cockpit and character actions natively inside `StarCitizen.exe`, returning `TriggerGameActionStatus` (`OK=1`, `UNKNOWN_ACTION=2`, `MAP_INACTIVE=3`, `RATE_LIMITED=4`, `FAILED=5`, `HOLD_NOT_ALLOWED=6`, `FILTERED=7`). AETHER routes safe actions through `TriggerGameAction` when connected and falls back cleanly to foreground `actionmaps.xml` `SendInput`. |
 
 ### CIG Anti-ESP Boundaries
 - Star Citizen's local gRPC API **never** exposes raw 3D coordinates of *other* players or hostile ships (anti-ESP protection).
@@ -71,7 +71,8 @@ Powered in **v0.4.0** by the native Rust runtime (`engine: "rust-axum"`, `rust-e
 | Method & Route | Exposed Function & Behavior |
 | --- | --- |
 | `GET /api/actions` | Lists all triggerable ship actions (with `destructive` flags), recent Transition Authority SQLite receipts, and pending Safety Gate confirmations. |
-| `POST /api/actions/execute` | Executes a validated ship action (`toggle_landing_gear`, `toggle_doors`, `toggle_lights`, `toggle_vtol`, `set_master_mode_scm`, `set_master_mode_nav`, `request_landing`, `spool_quantum`, `eject`, `self_destruct`). Destructive actions hold at the Safety Gate (`PENDING_CONFIRMATION`). |
+| `POST /api/actions/execute` | Executes a validated ship action (`toggle_landing_gear`, `toggle_doors`, `toggle_lights`, `toggle_vtol`, `set_master_mode_scm`, `set_master_mode_nav`, `request_landing`, `spool_quantum`, `eject`, `self_destruct`). Prefers native Star Citizen 5.0 gRPC `TriggerGameAction` when connected and falls back cleanly to foreground `actionmaps.xml` `SendInput`. Destructive actions hold at the Safety Gate (`PENDING_CONFIRMATION`). |
+| `GET /api/grpc/stream-status`, `GET /api/grpc/actions`, `POST /api/grpc/trigger` | **Star Citizen 5.0 gRPC Control:** Reports live 5.0 stream & `auth_status` (`AUTHENTICATED` / `UNAUTHENTICATED` / `OFFLINE`), queries live permitted actions via `ListTriggerableActions`, and fires individual `TriggerGameAction` calls with `hold_ms` support and Safety Gate checks. |
 | `POST /api/actions/confirm` | Approves or aborts a pending Safety Gate confirmation token (`CONFIRMED` or `REJECTED`) and logs a prose receipt. |
 | `POST /api/scenario` | Triggers simulator test scenarios (`incoming_missile`, `radar_lock`, `mining_scan`, `mining_overcharge`, `enemy_radar`, `incoming_call`, `ally_critical`, `combat_ambush`, `ally_distress`, `low_fuel`, `all_clear`). |
 | `WS /ws/telemetry` | 17 Hz real-time WebSocket stream pushing `telemetry_frame` (ship vitals, shields, radar locks, incoming missiles, radar contacts, scanner/mining signatures, incoming comms calls, fleet allies, context-aware proactive alerts, `clock`, `game_link`, `heartbeat`), `proactive_followup`, `mood_update`, `ui_command`, and `calibration_progress`. |

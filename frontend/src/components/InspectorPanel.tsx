@@ -99,6 +99,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [elevenKey, setElevenKey] = useState("");
   const [telemetryMode, setTelemetryMode] = useState("simulator");
   const [scExePath, setScExePath] = useState("");
+  const [grpcPassphrase, setGrpcPassphrase] = useState("");
+  const [grpcTesting, setGrpcTesting] = useState(false);
+  const [grpcActionTestNote, setGrpcActionTestNote] = useState<string | null>(null);
   const [wakeWordEnabled, setWakeWordEnabled] = useState(true);
   const [bargeInEnabled, setBargeInEnabled] = useState(true);
   const [bargeInHoldMs, setBargeInHoldMs] = useState(1200);
@@ -806,14 +809,42 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     };
     if (openRouterKey.trim()) patch.openrouter_api_key = openRouterKey.trim();
     if (elevenKey.trim()) patch.elevenlabs_api_key = elevenKey.trim();
+    if (grpcPassphrase.trim()) patch.grpc_passphrase = grpcPassphrase.trim();
 
     await onSaveConfig(patch);
     setOpenRouterKey("");
     setElevenKey("");
+    setGrpcPassphrase("");
     setOpenRouterCustomModel("");
     await onRefreshVoices(ttsProvider);
     setSaveNotice("Configuration saved locally!");
     window.setTimeout(() => setSaveNotice(null), 2600);
+  };
+
+  const clearGrpcPassphrase = async () => {
+    await onSaveConfig({ clear_grpc_passphrase: true });
+    setGrpcPassphrase("");
+    setGrpcActionTestNote("Cleared stored 5.0 telemetry passphrase.");
+  };
+
+  const testSc50Actions = async () => {
+    setGrpcTesting(true);
+    setGrpcActionTestNote(null);
+    try {
+      const res = await fetch("/api/grpc/actions");
+      const data = await res.json();
+      if (data.ok) {
+        setGrpcActionTestNote(
+          `5.0 AUTH OK — ${data.count} triggerable in-game actions ready (e.g. ${(data.actions || []).slice(0, 3).map((a: any) => a.action_name).join(", ") || "ready"}).`
+        );
+      } else {
+        setGrpcActionTestNote(`${data.auth_status || "OFFLINE"}: ${data.error || "Unable to reach Star Citizen 5.0 telemetry on 127.0.0.1:2942."}`);
+      }
+    } catch {
+      setGrpcActionTestNote("Failed to probe /api/grpc/actions.");
+    } finally {
+      setGrpcTesting(false);
+    }
   };
 
   const connectSpotifyOAuth = async () => {
@@ -2122,8 +2153,24 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 {gameLink.detail}
                 <div style={{ marginTop: 4, fontSize: 10.5, color: "var(--teal-dim)" }}>
                   Process: {gameLink.exe_running ? `RUNNING (PID ${gameLink.exe_pid})` : "NOT RUNNING"} ·{" "}
-                  <code>GRPC_CLIENT_SERVER_ENABLED</code>: {gameLink.grpc_env_enabled ? "ON" : "NOT SET"} ·{" "}
-                  gRPC <code>{gameLink.grpc_target}</code>: {gameLink.api_connected ? "LIVE" : "CLOSED"}
+                  gRPC <code>{gameLink.grpc_target}</code>: {gameLink.api_connected ? "LIVE" : "CLOSED"} ·{" "}
+                  5.0 Auth:{" "}
+                  <strong
+                    style={{
+                      color:
+                        gameLink.auth_status === "AUTHENTICATED"
+                          ? "#5eead4"
+                          : gameLink.auth_status === "UNAUTHENTICATED"
+                            ? "#fbbf24"
+                            : "var(--text-muted)",
+                    }}
+                  >
+                    {gameLink.auth_status || config?.grpc_stream?.auth_status || "OFFLINE"}
+                  </strong>
+                  {" · "}Frames: {gameLink.frames_received ?? config?.grpc_stream?.frames_received ?? 0}
+                  {(gameLink.triggerable_actions_count ?? config?.grpc_stream?.triggerable_actions_count ?? 0) > 0
+                    ? ` · Actions: ${gameLink.triggerable_actions_count ?? config?.grpc_stream?.triggerable_actions_count}`
+                    : ""}
                 </div>
               </div>
               <div className="field-group">
@@ -2134,6 +2181,48 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   value={scExePath}
                   onChange={(e) => setScExePath(e.target.value)}
                 />
+              </div>
+              <div className="field-group">
+                <label>
+                  Star Citizen 5.0 Telemetry Passphrase{" "}
+                  <span style={{ color: config?.grpc_passphrase_set ? "#6ee7b7" : "#94a3b8", fontWeight: 600 }}>
+                    {config?.grpc_passphrase_set
+                      ? "(Saved & DPAPI Encrypted)"
+                      : "(SC Options -> Comms, FOIP, VR & Head Tracking)"}
+                  </span>
+                </label>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="text-input"
+                    type="password"
+                    aria-label="Star Citizen 5.0 Telemetry Passphrase"
+                    placeholder={
+                      config?.grpc_passphrase_set
+                        ? "•••••••••••••••• (Paste new passphrase to replace)"
+                        : "Paste Bearer passphrase from SC 5.0 options..."
+                    }
+                    value={grpcPassphrase}
+                    onChange={(e) => setGrpcPassphrase(e.target.value)}
+                    style={{ flex: 1 }}
+                  />
+                  {config?.grpc_passphrase_set && (
+                    <button type="button" className="btn" onClick={() => void clearGrpcPassphrase()}>
+                      CLEAR
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void testSc50Actions()}
+                    disabled={grpcTesting}
+                    style={{ whiteSpace: "nowrap" }}
+                  >
+                    {grpcTesting ? "PROBING..." : "TEST 5.0 ACTIONS"}
+                  </button>
+                </div>
+                {grpcActionTestNote && (
+                  <div style={{ fontSize: 10.5, color: "#fde68a", marginTop: 4 }}>{grpcActionTestNote}</div>
+                )}
               </div>
               <div className="field-group">
                 <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
@@ -2228,7 +2317,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   onChange={(e) => setTelemetryMode(e.target.value)}
                 >
                   <option value="simulator">Built-in 17Hz Flight &amp; Fleet Simulator</option>
-                  <option value="grpc">Live Star Citizen gRPC (127.0.0.1:2942)</option>
+                  <option value="grpc">Live Star Citizen 5.0 gRPC (127.0.0.1:2942)</option>
                 </select>
               </div>
               <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
@@ -3439,7 +3528,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <div style={{ display: "flex", gap: 6 }}>
                 <input
                   className="text-input"
-                  placeholder="Filter RPCs, endpoints, or tools (e.g. gRPC, lobby, TriggerGameActions)..."
+                  placeholder="Filter RPCs, endpoints, or tools (e.g. gRPC, lobby, TriggerGameAction)..."
                   value={apiFilter}
                   onChange={(e) => setApiFilter(e.target.value)}
                 />
