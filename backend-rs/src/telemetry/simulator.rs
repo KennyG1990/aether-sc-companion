@@ -12,6 +12,10 @@ fn now_epoch() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PowerAnnunciatorStatus {
     pub pwr: i32,
@@ -30,6 +34,16 @@ pub struct ShipPowerState {
     pub weapons_on: bool,
     pub thrusters_on: bool,
     pub shields_on: bool,
+    #[serde(default = "default_true")]
+    pub coolers_on: bool,
+    #[serde(default = "default_true")]
+    pub life_support_on: bool,
+    #[serde(default = "default_true")]
+    pub gravity_generators_on: bool,
+    #[serde(default = "default_true")]
+    pub sensors_on: bool,
+    #[serde(default = "default_true")]
+    pub shield_emitters_on: bool,
     pub weapons_pct: u8,
     pub thrusters_pct: u8,
     pub shields_pct: u8,
@@ -53,6 +67,11 @@ impl Default for ShipPowerState {
             weapons_on: true,
             thrusters_on: true,
             shields_on: true,
+            coolers_on: true,
+            life_support_on: true,
+            gravity_generators_on: true,
+            sensors_on: true,
+            shield_emitters_on: true,
             weapons_pct: 33,
             thrusters_pct: 34,
             shields_pct: 33,
@@ -66,6 +85,38 @@ impl Default for ShipPowerState {
             annunciators: PowerAnnunciatorStatus::default(),
         }
     }
+}
+
+/// Extended fields introduced by Star Citizen Alpha 5.0 `sc.game.telemetry.v1` gRPC frames.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sc50TelemetryExtras {
+    pub api_schema_version: String,
+    pub operator_mode: String,
+    pub quantum_state: String,
+    pub quantum_spool_pct: f64,
+    pub quantum_calibration_pct: f64,
+    pub quantum_destination: String,
+    pub quantum_eta_sec: Option<f64>,
+    pub quantum_remaining_m: Option<f64>,
+    pub location_hierarchy: Vec<String>,
+    pub jurisdiction: String,
+    pub armistice_zone: bool,
+    pub crime_stat: u32,
+    pub tracked_contract_title: String,
+    pub tracked_contract_objective: String,
+    pub tracked_contract_progress: String,
+    pub external_temp_c: Option<f64>,
+    pub radiation_rate: Option<f64>,
+    pub breathable_atmosphere: Option<bool>,
+    pub game_state: String,
+    pub menu_open: bool,
+    pub game_mode: String,
+    pub client_fps: Option<f64>,
+    pub server_fps: Option<f64>,
+    pub ping_ms: Option<f64>,
+    pub shard_id: String,
+    pub shard_name: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -246,6 +297,8 @@ pub struct ShipTelemetry {
     pub radar_contacts: Vec<RadarContact>,
     #[serde(default)]
     pub incoming_calls: Vec<IncomingCall>,
+    #[serde(default)]
+    pub sc50: Sc50TelemetryExtras,
 }
 
 impl Default for ShipTelemetry {
@@ -302,6 +355,7 @@ impl Default for ShipTelemetry {
             scanner_signatures: Vec::new(),
             radar_contacts: Vec::new(),
             incoming_calls: Vec::new(),
+            sc50: Sc50TelemetryExtras::default(),
         }
     }
 }

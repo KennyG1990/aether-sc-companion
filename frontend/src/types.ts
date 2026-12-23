@@ -34,6 +34,35 @@ export interface RadarContact {
   telemetry_authority?: string;
 }
 
+export interface Sc50TelemetryExtras {
+  api_schema_version?: string;
+  operator_mode?: string;
+  quantum_state?: string;
+  quantum_spool_pct?: number;
+  quantum_calibration_pct?: number;
+  quantum_destination?: string;
+  quantum_eta_sec?: number | null;
+  quantum_remaining_m?: number | null;
+  location_hierarchy?: string[];
+  jurisdiction?: string;
+  armistice_zone?: boolean;
+  crime_stat?: number;
+  tracked_contract_title?: string;
+  tracked_contract_objective?: string;
+  tracked_contract_progress?: string;
+  external_temp_c?: number | null;
+  radiation_rate?: number | null;
+  breathable_atmosphere?: boolean | null;
+  game_state?: string;
+  menu_open?: boolean;
+  game_mode?: string;
+  client_fps?: number | null;
+  server_fps?: number | null;
+  ping_ms?: number | null;
+  shard_id?: string;
+  shard_name?: string;
+}
+
 export interface ShipTelemetry {
   timestamp: number;
   source: string;
@@ -69,6 +98,7 @@ export interface ShipTelemetry {
   alert_level: "NOMINAL" | "CAUTION" | "COMBAT" | string;
   vitals: PlayerVitals;
   radar_contacts?: RadarContact[];
+  sc50?: Sc50TelemetryExtras;
 }
 
 export interface PowerAnnunciatorStatus {
@@ -87,6 +117,11 @@ export interface ShipPowerState {
   weapons_on: boolean;
   thrusters_on: boolean;
   shields_on: boolean;
+  coolers_on?: boolean;
+  life_support_on?: boolean;
+  gravity_generators_on?: boolean;
+  sensors_on?: boolean;
+  shield_emitters_on?: boolean;
   weapons_pct: number;
   thrusters_pct: number;
   shields_pct: number;
@@ -364,6 +399,11 @@ export interface GameLinkStatus {
   grpc_env_enabled: boolean;
   api_connected: boolean;
   grpc_target: string;
+  api_version?: string;
+  auth_status?: string;
+  stream_connected?: boolean;
+  frames_received?: number;
+  triggerable_actions_count?: number;
   proto_loaded?: boolean;
   label: string;
   detail: string;
@@ -558,6 +598,16 @@ export interface AetherConfigData {
   spotify_status?: SpotifyStatus;
   telemetry_mode: string;
   grpc_target: string;
+  grpc_passphrase_set?: boolean;
+  grpc_stream?: {
+    api_version?: string;
+    auth_status?: string;
+    stream_connected?: boolean;
+    live_recent?: boolean;
+    frames_received?: number;
+    triggerable_actions_count?: number;
+    last_error?: string;
+  };
   star_citizen_exe_path?: string;
   proactive_alerts_enabled: boolean;
   tts_enabled: boolean;

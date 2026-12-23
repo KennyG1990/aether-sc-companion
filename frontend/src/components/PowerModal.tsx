@@ -92,8 +92,11 @@ export const PowerModal: React.FC<PowerModalProps> = ({
   };
 
   const p = livePower || DEFAULT_POWER;
+  const isCig50 = p.telemetry_authority.includes("cig_grpc_5_0");
   const isCigLive = p.telemetry_authority.includes("cig_grpc");
-  const authorityLabel = isCigLive
+  const authorityLabel = isCig50
+    ? "LIVE STAR CITIZEN 5.0 GRPC POWER + ANNUNCIATORS"
+    : isCigLive
     ? "LIVE CIG GRPC ANNUNCIATORS + COMMANDED"
     : keybindEnabled
     ? "COMMANDED + SC FOREGROUND KEYBINDS"
@@ -470,11 +473,16 @@ export const PowerModal: React.FC<PowerModalProps> = ({
             color: "#7ea8ad",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <Cpu size={12} color="#5eead4" />
             <span>
               CIG Annunciators: PWR {annStatus(ann?.pwr)} · WPN {annStatus(ann?.wpn)} · THR {annStatus(ann?.thr)} · SHLD {annStatus(ann?.shld)} · COOL {annStatus(ann?.cool)}
             </span>
+            {isCig50 && (
+              <span style={{ color: "#5eead4" }}>
+                · 5.0 Sys: COOL {p.coolers_on !== false ? "ON" : "OFF"} · LIFE {p.life_support_on !== false ? "ON" : "OFF"} · GRAV {p.gravity_generators_on !== false ? "ON" : "OFF"} · SENS {p.sensors_on !== false ? "ON" : "OFF"} · EMIT {p.shield_emitters_on !== false ? "ON" : "OFF"}
+              </span>
+            )}
           </div>
           <span>
             {xmlFound ? "actionmaps.xml synced" : "SC 4.x defaults"} · Voice: &ldquo;Hey {config?.persona?.ai_name || "Aether"}, max power to shields&rdquo;
