@@ -195,6 +195,59 @@ pub fn compile_turn_prompt(
         ship.vitals.heart_rate_bpm,
     );
 
+    let sc50_line = if ship.source == "cig_grpc_live" {
+        let mut parts = Vec::new();
+        if !ship.sc50.operator_mode.is_empty() && ship.sc50.operator_mode != "UNKNOWN" {
+            parts.push(format!("OpMode {}", sanitize_untrusted_text(&ship.sc50.operator_mode).text));
+        }
+        if !ship.sc50.quantum_state.is_empty() && ship.sc50.quantum_state != "OFF" {
+            let dst = if ship.sc50.quantum_destination.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {}", sanitize_untrusted_text(&ship.sc50.quantum_destination).text)
+            };
+            let eta = ship
+                .sc50
+                .quantum_eta_sec
+                .map(|s| format!(" ETA {s:.0}s"))
+                .unwrap_or_default();
+            parts.push(format!("QT {}{dst}{eta}", sanitize_untrusted_text(&ship.sc50.quantum_state).text));
+        }
+        if !ship.sc50.jurisdiction.is_empty() || ship.sc50.armistice_zone {
+            let jur = sanitize_untrusted_text(&ship.sc50.jurisdiction).text;
+            let arm = if ship.sc50.armistice_zone { "ARMISTICE" } else { "FREE-FIRE" };
+            parts.push(format!("Jurisdiction: {} [{arm}]", if jur.is_empty() { "Unmonitored" } else { &jur }));
+        }
+        if ship.sc50.crime_stat > 0 {
+            parts.push(format!("CrimeStat CS{}", ship.sc50.crime_stat));
+        }
+        if !ship.sc50.tracked_contract_title.is_empty() {
+            let title = sanitize_untrusted_text(&ship.sc50.tracked_contract_title).text;
+            let obj = sanitize_untrusted_text(&ship.sc50.tracked_contract_objective).text;
+            let prog = sanitize_untrusted_text(&ship.sc50.tracked_contract_progress).text;
+            parts.push(format!("Contract: {title} ({prog}) {obj}").trim().to_string());
+        }
+        if let (Some(t), Some(b)) = (ship.sc50.external_temp_c, ship.sc50.breathable_atmosphere) {
+            parts.push(format!("Ext {t:.0}C ({})", if b { "Breathable" } else { "Vacuum/Toxic" }));
+        }
+        if let Some(fps) = ship.sc50.client_fps {
+            let sfps = ship.sc50.server_fps.map(|v| format!("/Srv {v:.1}")).unwrap_or_default();
+            let shard = if ship.sc50.shard_name.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", sanitize_untrusted_text(&ship.sc50.shard_name).text)
+            };
+            parts.push(format!("Perf {fps:.0}fps{sfps}{shard}"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("\nSC 5.0 Live Telemetry: {}", parts.join(" | "))
+        }
+    } else {
+        String::new()
+    };
+
     let shard_lbl = gamelog_status["shard_label"].as_str().unwrap_or("Offline");
     let stall_active = gamelog_status["server_stall"]["active"].as_bool().unwrap_or(false);
     let pu_line = format!(
@@ -405,7 +458,7 @@ pub fn compile_turn_prompt(
         Learned Personality Memories:\n{personality_block}\n{epistemic_section}\n\
         === C. AUTHORITATIVE SHIP STATE & INTERNAL CLOCK ===\n\
         <internal_clock>\nInternal Clock: {clk_readable} ({clk_label}){timers_line}\nRecent Friend Incidents:\n{inc_block}\n</internal_clock>\n\
-        <authoritative_telemetry>\n{compact_telemetry}{pu_line}\n</authoritative_telemetry>\n\
+        <authoritative_telemetry>\n{compact_telemetry}{sc50_line}{pu_line}\n</authoritative_telemetry>\n\
         <ship_loadout_and_cart>\n{shipyard_block}\n</ship_loadout_and_cart>\n\
         <economy_and_trade_plan>\n{economy_block}\n</economy_and_trade_plan>\n\n\
         === D. ALLIED FLEET ===\n\

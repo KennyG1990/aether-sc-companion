@@ -119,7 +119,7 @@ fn friendly_shard_label(shard: &str) -> String {
     }
 }
 
-fn map_raw_location(raw: &str) -> (String, String) {
+pub fn map_raw_location(raw: &str) -> (String, String) {
     let low = raw.to_lowercase();
     // Build 13165946+ Jump Points, Nyx, & LEO orbital hubs (specific matches first)
     if low.contains("rr_jp_nyxpyro") {
@@ -205,6 +205,9 @@ fn map_raw_location(raw: &str) -> (String, String) {
     }
     if low.contains("magnus") {
         return ("Magnus".into(), raw.to_string());
+    }
+    if low == "crusader" {
+        return ("Crusader".into(), "Crusader".into());
     }
     ("Stanton".into(), raw.to_string())
 }

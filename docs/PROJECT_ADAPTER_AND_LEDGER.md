@@ -64,6 +64,26 @@ _No active locked task. Authoritative engineering task tracker adopted `2026-11-
 ## Task History
 
 ```text
+Task: Star Citizen Alpha 5.0 Telemetry API Inspection & Full Protocol Modernization (`sc.game.telemetry.v1`)
+Lane: FULL | Timestamp: 2026-12-23 11:57 America/Toronto | Status: SPECIFIED -> PARTIAL (VERIFIED for live 5.0.205.33738 embedded proto extraction, 82/82 offline Rust tests including mock 5.0 h2c Bearer/Huffman/RPCs, DPAPI config encryption, Vite build <500 KiB chunks, dist\AETHER.exe static CRT packaging & --headless-smoke, and 1280x800 Chromium UI/API Docs verification; live in-game StarCitizen.exe 5.0 runtime stream & TriggerGameAction confirmation remain pending launching SC 5.0 LIVE with an active passphrase)
+
+BASELINE: branch dev @ c724473 (origin/dev = origin/main = c724473) | live :8785 & user settings untouched. Audited live StarCitizen.exe (FileVersion 5,0,205,33738) embedded descriptors (sc/game/telemetry/v1/api.proto 1,742 B, types.proto 10,971 B) & CVar/auth strings against AETHER's 4.10-era h2c client: identified missing `authorization: Bearer <passphrase>` metadata (128 ASCII chars, UNAUTHENTICATED 16 + 1s rate limit), HPACK 1-byte length bug >=127 B, unimplemented ListTriggerableActions & singular TriggerGameAction RPCs, and missing 5.0 VehicleState (power/shields/health/master_mode/quantum_travel), WeaponsFrame (weapons[]/preset_index), ActorFrame (operator_mode/location/tracked_contract/crime_stat/environment), and GameFrame (state/menu_open/game_mode/debug/shard) decoders.
+RECONCILE: audited backend-rs/src/{config.rs,telemetry/grpc_stream.rs,telemetry/actions.rs,telemetry/gamelog.rs,telemetry/simulator.rs,rag/compiler.rs,llm/router.rs,main.rs}, frontend/src/{types.ts,components/InspectorPanel.tsx,LauncherExperience.tsx,PowerModal.tsx}, and docs/STAR_CITIZEN_AND_AETHER_API.md. Reused shared h2_grpc_call transport helper across streaming & unary RPCs, ActionExecutor Safety Gate for native gRPC TriggerGameAction + actionmaps.xml SendInput fallback, and gamelog::map_raw_location for 5.0 location hierarchy mapping. Zero new Cargo crates.
+PLAN: encrypt grpc_passphrase with DPAPI & block LLM writes; add Sc50TelemetryExtras + 5.0 power subsystem flags while preserving clean-boot defaults; upgrade grpc_stream.rs with RFC 7541 HPACK 7-bit integer + Appendix B Huffman decoder, complete 5.0 protobuf wire decoder, ListTriggerableActions, and TriggerGameAction; expose /api/grpc/actions & /api/grpc/trigger; update UI Config/API Docs/Launcher/PowerModal & canonical docs; verify tests, packaging, :8786 1280x800 QA, privacy scan & dev/Issue #1 sync.
+IMPLEMENT:
+- backend-rs/src/{config.rs,llm/router.rs,telemetry/simulator.rs,telemetry/gamelog.rs}: DPAPI grpc_passphrase, PROTECTED_SETTING_KEYS block, Sc50TelemetryExtras & ShipPowerState 5.0 flags, pub map_raw_location.
+- backend-rs/src/telemetry/{grpc_stream.rs,actions.rs}, rag/compiler.rs, main.rs: shared h2_grpc_call + RFC 7541 HPACK + Huffman codec + Bearer auth, complete 5.0 proto3 decoder, apply_cig_delta_to_ship overlays, ListTriggerableActions & TriggerGameAction RPCs + execute_ship_action_preferring_grpc, AUTH_REQUIRED link status, /api/grpc/actions & /api/grpc/trigger routes, compact SC 5.0 Live Telemetry prompt section, and test_v106_sc50_telemetry_auth_new_fields_and_action_rpcs.
+- frontend/src/{types.ts,components/InspectorPanel.tsx,LauncherExperience.tsx,PowerModal.tsx}, docs/STAR_CITIZEN_AND_AETHER_API.md: 5.0 Passphrase input/Clear/Test 5.0 Actions + Auth status in Config, updated Setup/PowerModal/API Docs.
+VALIDATE:
+- Frontend (`npm run build`): exit 0, 0 TS errors (max chunk 324.92 kB < 500 KiB limit).
+- Offline Rust suite (`cargo test --offline`, NO_PROXY=127.0.0.1,localhost, isolated temp AETHER_DATA_DIR): 82 passed, 0 failed, 0 warnings (6.04s).
+- Packaging (`build-exe.ps1` + `pefile`): dist\AETHER.exe (21,206,528 bytes), sole file in dist/, CRT_DLL_IMPORTS=0, --headless-smoke ok:true.
+- Isolated :8786 Chromium 1280x800 QA & live api_watcher probe: 0 console errors, 0 HTTP >=400; verified Config Card 3 passphrase save/mask (no plaintext leak)/Test 5.0 Actions/Clear, API Docs (TelemetryStream, ListTriggerableActions, TriggerGameAction, Bearer auth), and Launcher Setup card with 0px overlap; verified live api_watcher extraction on :8786 (`uex_economy_api` LIVE 5.0.0, `cig_grpc_proto` 3 RPCs · 54 msgs). Teardown verified LISTEN_8785=0, LISTEN_8786=0, temp dir removed, live settings hash unchanged.
+REVIEW: all 5.0 schema/auth/RPC updates done (evidenced offline & via live EXE descriptor dump); live in-game StarCitizen.exe session with active passphrase remains pending runtime execution.
+CLOSE: privacy scan clean; pushing strictly to origin/dev (no main push or Release); updating GitHub Issue #1.
+```
+
+```text
 Task: v1.0.5 Star Citizen Companion Appeal Suite (1-Click Hangar Importer, Offline Windows SAPI + Whisper.cpp UX, Live Combat Autopsy & Party KOS Blips, Single-Monitor ?overlay=1 Mini-HUD, Multi-Station Refinery Queue & Squad Rally Pins)
 Lane: FULL | Timestamp: 2026-12-06 20:27 America/Toronto | Status: SPECIFIED -> VERIFIED (for code, 81/81 offline Rust tests, dist\AETHER.exe packaging & --headless-smoke, and 1280x800 Chromium UI/overlay verification; live WAN Player2/Whisper downloads & retail CIG telemetry sessions remain environment-dependent)
 
@@ -629,7 +649,7 @@ Task: AETHER v0.9.3 — BL-002 Trade Route Determinism, Pilot Price Override, Ze
 Lane: FULL | Status: SPECIFIED -> VERIFIED
 
 BASELINE:
-- Repo on `main` (`a1078e0` + uncommitted `v0.7`–`v0.9.2` changes preserved; `dist\AETHER.exe` `16,790,528` bytes v0.9.2), `LISTEN_8785=0`, `LISTEN_8786=0`, `backend/data/aether_settings.json` (`SHA256=<local-settings-sha256-unchanged>`), `G:\StarCitizen\LIVE\Game.log` (`11859` bytes).
+- Repo on `main` (`a1078e0` + uncommitted `v0.7`–`v0.9.2` changes preserved; `dist\AETHER.exe` `16,790,528` bytes v0.9.2), `LISTEN_8785=0`, `LISTEN_8786=0`, `backend/data/aether_settings.json` (`SHA256=<local-settings-sha256-unchanged>`), `%STAR_CITIZEN_ROOT%\LIVE\Game.log` (`11859` bytes).
 - Authoritative GitHub Tracker adopted `2026-11-28 16:12 America/Toronto`: `https://github.com/KennyG1990/aether-sc-companion/issues/1`.
 - `[REPRODUCED]` in `qa_bl002_live.py` on `:8786` (`v0.9.2`): (1) `B06b` `"I just sold 46 SCU of Medical Supplies at ARC-L4 for 5500 aUEC."` dropped `SOLD` (`receipts: []`, `legs[0].leg_status="BOUGHT"`, hallucinated confirmation); (2) `B07b` `"What shield upgrade fits my Cutlass Black?"` replied `"Size 2 quantum drive"` instead of shields; (3) `B01` `"I want to do some cargo trading today."` leaked synthetic defaults `500k` / `96 SCU` / `Crusader`; (4) `B03` emitted `"U-EX"` hyphenation.
 
@@ -639,7 +659,7 @@ RECONCILE:
 
 PLAN:
 - In-scope: `backend-rs/src/integrations/{uex.rs,shipyard.rs}`, `backend-rs/src/llm/router.rs`, `backend-rs/src/main.rs` (`0.9.3` + 3 tests), `backend-rs/src/voice/tts.rs` (`0.9.3`), `frontend/src/components/LauncherExperience.tsx` (`0.9.3`), `docs/PROJECT_ADAPTER_AND_LEDGER.md`, GitHub Issue #1.
-- Out-of-scope: Editing Notion, `AGENTS.md`, or `.agents/skills/aether-closed-loop/SKILL.md`; committing/pushing `main`; touching `:8785`, `backend/data/aether_settings.json`, or `G:\StarCitizen\LIVE\Game.log`.
+- Out-of-scope: Editing Notion, `AGENTS.md`, or `.agents/skills/aether-closed-loop/SKILL.md`; committing/pushing `main`; touching `:8785`, `backend/data/aether_settings.json`, or `%STAR_CITIZEN_ROOT%\LIVE\Game.log`.
 
 IMPLEMENT:
 - `backend-rs/src/integrations/uex.rs`: Updated `create_planning_record` (`cargo_scu.clamp(0, 4608)`, `budget_auec.max(0)`) and `build_prompt_summary` (`"unset"` placeholders without raw `fn(...)` syntax).
@@ -674,7 +694,7 @@ Lane: FULL | Status: SPECIFIED -> VERIFIED
 
 BASELINE:
 - Repo on `main` (`a1078e0` + uncommitted v0.7–v0.9.1 work preserved; `dist\AETHER.exe` `16,758,272` bytes v0.9.1), `LISTEN_8785=0`, `LISTEN_8786=0`, `backend/data/aether_settings.json` (`SHA256=<local-settings-sha256-unchanged>`).
-- Retail `G:\StarCitizen\LIVE\logbackups\Game Build(13165946)*.log` findings: `Location[Nyx_Levski | AsteroidClusterBase_Nyx_Social_Keeger_003 | RR_JP_NyxPyro | RR_JP_NyxCastra | RR_JP_StantonMagnus | RR_ARC_LEO | RR_HUR_L1 | GrimHEX]` not yet mapped cleanly; `CHANNEL_JOIN_RE` checked `handle` instead of `owner` for `pilot_is_owner` and re-emitted `SHIP_DETECTED` on every comms toast line.
+- Retail `%STAR_CITIZEN_ROOT%\LIVE\logbackups\Game Build(13165946)*.log` findings: `Location[Nyx_Levski | AsteroidClusterBase_Nyx_Social_Keeger_003 | RR_JP_NyxPyro | RR_JP_NyxCastra | RR_JP_StantonMagnus | RR_ARC_LEO | RR_HUR_L1 | GrimHEX]` not yet mapped cleanly; `CHANNEL_JOIN_RE` checked `handle` instead of `owner` for `pilot_is_owner` and re-emitted `SHIP_DETECTED` on every comms toast line.
 
 RECONCILE:
 - Audited `backend-rs/src/telemetry/gamelog.rs`, `backend-rs/src/rag/compiler.rs`, `backend-rs/src/llm/router.rs`, `backend-rs/src/main.rs`, `backend-rs/src/voice/tts.rs`, `frontend/src/components/{ShipBay3D.tsx,LauncherExperience.tsx}`, and `frontend/src/App.tsx`.
@@ -683,10 +703,10 @@ RECONCILE:
 
 PLAN:
 - In-scope: `backend-rs/src/telemetry/gamelog.rs`, `backend-rs/src/rag/compiler.rs`, `backend-rs/src/llm/router.rs`, `backend-rs/src/main.rs` (`AETHER_VERSION="0.9.2"`, `GameLogWatcher` hot-reload, 3 v0.9.2 unit tests), `backend-rs/src/voice/tts.rs` (`0.9.2` MCP clientInfo), `frontend/src/components/{ShipBay3D.tsx,LauncherExperience.tsx}`, `frontend/src/App.tsx`, `docs/PROJECT_ADAPTER_AND_LEDGER.md`, Notion Hub (`AETHER — Project Hub and North Star (Notion legacy view)`).
-- Out-of-scope: Mutating `G:\StarCitizen\LIVE\Game.log`, `:8785`, `backend/data/aether_settings.json`, or `git commit`/`push` (until `dev` branch is initialized).
+- Out-of-scope: Mutating `%STAR_CITIZEN_ROOT%\LIVE\Game.log`, `:8785`, `backend/data/aether_settings.json`, or `git commit`/`push` (until `dev` branch is initialized).
 - Acceptance & Negative Checks:
   1. `cargo test` (`37/37`, 0 warnings), `npm run build` (0 errors), `pytest -q` (`30/30`), `.\build-exe.ps1` + `--headless-smoke` exit 0.
-  2. Live isolated `:8786` + scratch `STAR_CITIZEN_EXE_PATH\Game.log` Build `13165946` ingestion (`Nyx_Levski` -> `Levski (Nyx)`, `RSI Perseus` via `PilotAlpha`), real-time `<Vehicle Destruction>` polling -> `Gladius` `DESTROYED` unclaimed, `L01`–`L08` conversational lifecycle incl. negative check (`Idris-M` not owned refusal), `1280×800` Chromium `UNCLAIMED` -> `Claim` -> `×` remove clearing to `Select Ship` (`0px` overlap, `0` errors), and clean teardown (`LISTEN_8786=0`, scratch removed, settings SHA256 & `G:\StarCitizen\LIVE\Game.log` unchanged).
+  2. Live isolated `:8786` + scratch `STAR_CITIZEN_EXE_PATH\Game.log` Build `13165946` ingestion (`Nyx_Levski` -> `Levski (Nyx)`, `RSI Perseus` via `PilotAlpha`), real-time `<Vehicle Destruction>` polling -> `Gladius` `DESTROYED` unclaimed, `L01`–`L08` conversational lifecycle incl. negative check (`Idris-M` not owned refusal), `1280×800` Chromium `UNCLAIMED` -> `Claim` -> `×` remove clearing to `Select Ship` (`0px` overlap, `0` errors), and clean teardown (`LISTEN_8786=0`, scratch removed, settings SHA256 & `%STAR_CITIZEN_ROOT%\LIVE\Game.log` unchanged).
 
 IMPLEMENT:
 - `backend-rs/src/telemetry/gamelog.rs`: Expanded `map_raw_location` for Build `13165946` (`RR_JP_*`, `Nyx_Levski` -> `"Levski (Nyx)"`, `AsteroidClusterBase_Nyx_Social_Keeger_003` -> `"Keeger Asteroid Base (Nyx)"`, `RR_ARC*`, `RR_HUR*`, `RR_CRU`, `RR_MIC*`); fixed `CHANNEL_JOIN_RE` to match `pilot_is_owner` against `owner` and emit `SHIP_DETECTED` only on `emit_events && ship_changed`.
@@ -917,7 +937,7 @@ Lane: FULL | Status: SPECIFIED -> VERIFIED
 
 BASELINE:
 - AETHER v0.6.0 VERIFIED (`dist/AETHER.exe` 15 MB, 18/18 Rust tests green, 30/30 Python pytest green, 0 open listeners on :8786; external :8785 untouched).
-- `[REPRODUCED]` gaps: (1) `uex.rs` computed routes from 8 hardcoded `CURATED_SC_ROUTES` + global `/2.0/commodities` averages with no per-terminal SQLite persistence, no report timestamps (`date_modified`), and no pilot observation layer; (2) live `G:\StarCitizen\LIVE\Game.log` contains zero commodity kiosk prices or trade transaction events; (3) no conversational interview planning workflow, multi-leg route state (`trade_plans`), profit/hr breakdown, or `"what's our next route?"` leg progression existed.
+- `[REPRODUCED]` gaps: (1) `uex.rs` computed routes from 8 hardcoded `CURATED_SC_ROUTES` + global `/2.0/commodities` averages with no per-terminal SQLite persistence, no report timestamps (`date_modified`), and no pilot observation layer; (2) live `%STAR_CITIZEN_ROOT%\LIVE\Game.log` contains zero commodity kiosk prices or trade transaction events; (3) no conversational interview planning workflow, multi-leg route state (`trade_plans`), profit/hr breakdown, or `"what's our next route?"` leg progression existed.
 
 RECONCILE:
 - Live `https://api.uexcorp.space/2.0/commodities_prices_all` (2,597 rows, ~1.07 MB) and `/2.0/terminals` (826 rows / 161 commodity terminals, ~1.07 MB) expose per-terminal `price_buy`, `price_sell`, `scu_buy`, `scu_sell_stock`, `container_sizes`, `date_modified`, and star_system/planet/station/outpost metadata without requiring an API key.
@@ -947,7 +967,7 @@ VALIDATE:
 - Post-cleanup Regression (`task-4259`, `2026-11-27T12:35`): `LISTEN 8786 = 0`, **Rust `20 passed; 0 failed` (`2.63s`, `0` warnings)**, **Python `30 passed` (`11.06s`, `1` pre-existing anyio deprecation warning)**, original config restored (`openrouter`, `tts_enabled=True`, `wake_word_enabled=True`), synthetic Gold override & test trade plans cleared (`PLANS_REMAINING: 0`), `git status --short` clean of scratch files.
 
 REVIEW & CLOSE:
-- All v0.7.0 requirements `done (evidenced)`. Candid notes recorded: (1) Star Citizen `Game.log` (`G:\StarCitizen\LIVE\Game.log`) logs zero commodity prices/trades, so terminal observations use voice/API today (future enhancement: opt-in DXGI frame capture + OCR hotkey); (2) on live Turn 5, `gpt-oss-120b` misread DB `1,199,393 aUEC/hr` as `"119 k aUEC/hr"` in prose while Turn 6 read Leg 1 figures verbatim.
+- All v0.7.0 requirements `done (evidenced)`. Candid notes recorded: (1) Star Citizen `Game.log` (`%STAR_CITIZEN_ROOT%\LIVE\Game.log`) logs zero commodity prices/trades, so terminal observations use voice/API today (future enhancement: opt-in DXGI frame capture + OCR hotkey); (2) on live Turn 5, `gpt-oss-120b` misread DB `1,199,393 aUEC/hr` as `"119 k aUEC/hr"` in prose while Turn 6 read Leg 1 figures verbatim.
 - Suggested commit title (do not auto-commit): `feat(economy): add SQLite UEX 2.0 + pilot price tracking and voice-first multi-leg trade planner (v0.7.0)`
 
 AAR:
@@ -1355,7 +1375,7 @@ Lane: FULL | Status: SPECIFIED -> VERIFIED
 
 BASELINE:
 - Prior `/goal` milestone VERIFIED (`23/23` pytest green, Vite build green, Vite `task-1208` on `localhost:5173`, FastAPI on `127.0.0.1:8785`).
-- Real `G:\StarCitizen\LIVE\Game.log` reconciled for multiplayer channel & disconnect syntax (`cause=30010` `SC_Frontend` menu teardown vs PU disconnects, and `WingmanBeta has joined the channel 'RSI Perseus : PilotAlpha'`).
+- Real `%STAR_CITIZEN_ROOT%\LIVE\Game.log` reconciled for multiplayer channel & disconnect syntax (`cause=30010` `SC_Frontend` menu teardown vs PU disconnects, and `WingmanBeta has joined the channel 'RSI Perseus : PilotAlpha'`).
 
 RECONCILE:
 - Extended `QuantaniumTimerManager` in `timers.py` with ASOP Ship Claim timers + Klescher Parole calculator rather than creating duplicate timer loops.
@@ -1385,7 +1405,7 @@ CLOSE:
 
 AAR:
 - Triggers: (1) Duplicate route paste in `main.py` caught during post-edit inspection and removed cleanly before test run; (2) Stale uvicorn process briefly held `:8785` (`Errno 10048`) before recycling cleanly into `task-1882`.
-- Sustain: Grepping `G:\StarCitizen\LIVE\Game.log` before writing regexes revealed both `SC_Frontend` `cause=30010` menu disconnects and the 5-line comms channel toast burst (`WingmanBeta has joined the channel 'RSI Perseus : PilotAlpha'`), preventing noisy false alarms in live play.
+- Sustain: Grepping `%STAR_CITIZEN_ROOT%\LIVE\Game.log` before writing regexes revealed both `SC_Frontend` `cause=30010` menu disconnects and the 5-line comms channel toast burst (`WingmanBeta has joined the channel 'RSI Perseus : PilotAlpha'`), preventing noisy false alarms in live play.
 - Improve approach: Check `manage_task` / port listeners before spawning a replacement uvicorn daemon.
 - Improve tools: No external tool blockers.
 - Highest-risk evidenced weakness: None remaining (`No evidenced risk delta`).
@@ -1402,8 +1422,8 @@ Lane: FULL | Status: SPECIFIED -> VERIFIED
 BASELINE:
 - Git HEAD: a1078e0 (20/20 pytest green, Vite production build green, uvicorn on 127.0.0.1:8785, Vite on localhost:5173).
 - Live retail files verified read-only on disk:
-  - `G:\StarCitizen\LIVE\Game.log` (SC Alpha 4.10.0 `pub-sc-alpha-4100-13165946`, shard `pub_use1b_13165946_160`, handle `PilotAlpha`, ship `RSI Galaxy`, `[QuantumTravel]` navigation traces).
-  - `G:\StarCitizen\LIVE\user\client\0\Profiles\default\actionmaps.xml` (dual `VKBsim Gladiator NXT L/R`, custom `kb1_pgup` doors, `kb1_mouse4`/`kb1_mouse5` decoy/noise, and explicit `kb1_ ` keyboard unbinds).
+  - `%STAR_CITIZEN_ROOT%\LIVE\Game.log` (SC Alpha 4.10.0 `pub-sc-alpha-4100-13165946`, shard `pub_use1b_13165946_160`, handle `PilotAlpha`, ship `RSI Galaxy`, `[QuantumTravel]` navigation traces).
+  - `%STAR_CITIZEN_ROOT%\LIVE\user\client\0\Profiles\default\actionmaps.xml` (dual `VKBsim Gladiator NXT L/R`, custom `kb1_pgup` doors, `kb1_mouse4`/`kb1_mouse5` decoy/noise, and explicit `kb1_ ` keyboard unbinds).
 - Rollback target: existing workspace files prior to Phase 1-5 edits; isolated SQLite temp DBs in pytest.
 
 RECONCILE:
@@ -1422,7 +1442,7 @@ VALIDATE:
 - Unit & Negative Gate (`pytest`): `cd backend; .venv\Scripts\python.exe -m pytest -v` -> exit `0` (`23 passed in 5.14s`, 2026-11-25T04:33-05:00). Covers custom `kb1_pgup` / `kb1_mouse4` XML overrides, negative `kb1_ ` explicit-unbind rejection, `mouse4` PTT conflict detection, 12 new cockpit actions, PU shard vs `local_shard` filtering + corpse beacon parsing, S1 vs S3 cross-system Pyro fuel math, solo Prospector vs MOLE rock fracture math, combat hull matchups, and SQLite `pilot_logbook` net aUEC ledger.
 - Frontend Static & Bundle Gate: `cd frontend; npm run build` (`tsc -b && vite build`) -> exit `0` (`built in 3.42s`, 0 TypeScript errors).
 - Live Runtime & Real Retail Data Gate (`http://127.0.0.1:8785`):
-  - `GET /api/keybinds/profile` -> auto-imported `G:\StarCitizen\LIVE\user\client\0\Profiles\default\actionmaps.xml`: `devices=["VKBsim Gladiator NXT L", "VKBsim Gladiator NXT R"]`, `custom=3`, `unbound=1`, `ptt_conflicts=["player.leanleft", "spaceship_defensive.v_weapon_countermeasure_decoy_launch"]`.
+  - `GET /api/keybinds/profile` -> auto-imported `%STAR_CITIZEN_ROOT%\LIVE\user\client\0\Profiles\default\actionmaps.xml`: `devices=["VKBsim Gladiator NXT L", "VKBsim Gladiator NXT R"]`, `custom=3`, `unbound=1`, `ptt_conflicts=["player.leanleft", "spaceship_defensive.v_weapon_countermeasure_decoy_launch"]`.
   - `GET /api/gamelog/status` -> auto-extracted `handle=PilotAlpha`, `shard=pub_use1b_13165946_160 (US-East · Shard 160)`, `build=pub-sc-alpha-4100-13165946`, `ship=RSI Galaxy`.
   - Live `/api/chat`: `"Full power to shields and launch a decoy!"` -> `CONFIRMED`; `"Plot a quantum route from Orison to Bloom in Pyro."` -> `98.0 Gm, ETA 10m 11s, INSUFFICIENT QUANTUM FUEL (64% vs 96% required)` + `ui_command=plot_route:Pyro`; `"Can my Prospector crack a 9200 mass Quantanium rock with 42 percent resistance?"` -> `15,862 effective mass, Sabir (-50% Res) + Helix I + Surge, 48.9 SCU (~1,359,420 aUEC)`.
 - Rendered WebGL Browser UI Gate (`http://localhost:5173/`): Host-verified via `BROWSER_HOST_FACTS` screenshot `final_step_191.png` — 0 JS/WebGL errors, pure uncluttered Core Stage when Quantanium timer is inactive, all 5 cards in `Tactical & Log` rendered with live VKB sticks & PTT conflict warning, 1-click `Plot on 3D Holo-Map` auto-switched to `Pyro` (`PYRO M-TYPE FLARE DWARF`, `STANTON GATEWAY` purple wormhole ring, `MONOX`, `PYRO I`, `PYRO V` + 6 moons, `BLOOM`, golden curved Quantum Route arc + `QUANTUM ROUTE · VIA JUMP GATE` card + top-right `QUANTANIUM 14:43 (32 SCU)` pill), and `Nyx` system verified clean.
@@ -1499,10 +1519,10 @@ Lane: FULL | Status: SPECIFIED -> VERIFIED
 BASELINE:
 - Base git rev: a1078e0 on main (pre-existing uncommitted Codex/Clock/Icon-Dock milestone changes preserved intact).
 - Baseline tests: 16/16 pytest passing; frontend Vite build passing.
-- Live Game.log verified at `G:\StarCitizen\LIVE\Game.log` (`PilotAlpha`, `RSI Galaxy`, `Orison (Crusader)`).
+- Live Game.log verified at `%STAR_CITIZEN_ROOT%\LIVE\Game.log` (`PilotAlpha`, `RSI Galaxy`, `Orison (Crusader)`).
 
 RECONCILE:
-- Searched & audited `main.py`, `config.py`, `lobby.py`, `sanitizer.py`, `spotify.py`, `router.py`, `compiler.py`, `JarvisCore3D.tsx`, `App.tsx`, `InspectorPanel.tsx`, and live `G:\StarCitizen\LIVE\Game.log`.
+- Searched & audited `main.py`, `config.py`, `lobby.py`, `sanitizer.py`, `spotify.py`, `router.py`, `compiler.py`, `JarvisCore3D.tsx`, `App.tsx`, `InspectorPanel.tsx`, and live `%STAR_CITIZEN_ROOT%\LIVE\Game.log`.
 - Reproduced 3D yelling clip (`1.42 + 0.79 = 2.21 > 1.669` frustum half-height at `z=4.35`), epistemic guessing on unknown `favorite_ship`, sycophancy on `"Idris"` lie, and 6 concrete security findings.
 - Capability-map delta: Added `security.py` (DPAPI + CSRF/SSRF + spend rate limiter), `rag/lie_detector.py`, `telemetry/gamelog.py`, `telemetry/keybinds.py`, `telemetry/timers.py`, `integrations/uex.py`, TARS `0-100%` sliders + birth soul lock, and 4 soft WebGL orb variants.
 - Standing-hazard sweep: Clean after hardening — spend (`45/min` rate limiter), network (`is_loopback_endpoint` + `ws://`/`wss://` validator), credentials (Windows DPAPI `dpapi:` encryption on disk), deletion (SQLite `BEFORE DELETE`/`UPDATE` abort triggers on Codex), permissions (opt-in foreground PID gate on `SendInput`).
@@ -1516,7 +1536,7 @@ VALIDATE:
 - Unit & Security (`pytest`): `cd backend; .venv\Scripts\python.exe -m pytest -v` -> exit 0 (`19 passed in 3.84s`, 2026-11-25T03:36-05:00). Covers DPAPI roundtrip, 403 CSRF block, 400 SSRF block, 30s + nonce lobby replay rejection, `<tag>` stripping, Spotify URI validation, birth soul lock, TARS sliders, epistemic guard, live vessel/location lie detector, real `Game.log` parsing, Quantanium/refinery timers, and UEX route math.
 - Frontend Static & Bundle: `cd frontend; npm run build` (`tsc -b && vite build`) -> exit 0 (`built in 4.03s`).
 - Live Runtime & Negative Checks (`127.0.0.1:8785`):
-  - `GET /api/gamelog/status` -> auto-detected `G:\StarCitizen\LIVE\Game.log` (`PilotAlpha`, `RSI Galaxy`, `Orison (Crusader)`).
+  - `GET /api/gamelog/status` -> auto-detected `%STAR_CITIZEN_ROOT%\LIVE\Game.log` (`PilotAlpha`, `RSI Galaxy`, `Orison (Crusader)`).
   - `POST /api/calibrate` -> locked birth soul `Stoic Anvil Tactical Sentinel` (`seed_locked=True`), persisted across uvicorn restart.
   - `POST /api/chat` (`"What is my favorite ship?"`) -> `"You haven't told me your favorite ship yet. What is it?"` (zero hallucination).
   - `POST /api/chat` (`"No, I am flying an Idris right now."`) -> `FOCUSED: "Your sensors say otherwise, Commander—this is the UEES Aetherion (Zeus Mk II ES), not an Idris. Stop pretending you've upgraded on a whim."` (`receipts=[]`).
@@ -1538,7 +1558,7 @@ CLOSE:
 
 AAR:
 - Triggers: (1) Python 3.11 nested f-string quote `SyntaxError` in `timers.py`; (2) `refinery_jobs` 0.1-min clamp vs 0.0001-min test; (3) live verification caught `gpt-oss-120b` calling `self_destruct` on a `PILOT_LIE_DETECTED` turn when tools remained enabled.
-- Sustain: Testing against the user's real `G:\StarCitizen\LIVE\Game.log` and running live multi-turn LLM checks exposed real model behavior (`self_destruct` drama) that unit mocks alone would never catch.
+- Sustain: Testing against the user's real `%STAR_CITIZEN_ROOT%\LIVE\Game.log` and running live multi-turn LLM checks exposed real model behavior (`self_destruct` drama) that unit mocks alone would never catch.
 - Improve approach: Avoid nested quotes inside f-strings upfront for Python 3.11 compatibility; gate tool availability (`allow_tools=False`) whenever injecting confrontational epistemic/lie alerts.
 - Improve tools: Added deterministic `parse_raw_lines_for_test` on `StarCitizenGameLogWatcher` for fast offline regression testing.
 - Highest-risk evidenced weakness: Unconstrained tool access during high-sass/high-alert prompt overrides -> fixed immediately by disabling `tools` when `lie_detected` or `flipflop_detected` is active (`router.py:752,1196`).

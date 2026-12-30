@@ -370,6 +370,8 @@ pub struct AetherConfig {
     pub spotify_token_expires_at: f64,
     pub telemetry_mode: String,
     pub grpc_target: String,
+    #[serde(default)]
+    pub grpc_passphrase: String,
     pub star_citizen_exe_path: String,
     pub db_path: String,
     pub proactive_alerts_enabled: bool,
@@ -488,6 +490,7 @@ impl Default for AetherConfig {
             spotify_token_expires_at: 0.0,
             telemetry_mode: env::var("AETHER_TELEMETRY_MODE").unwrap_or_else(|_| "simulator".to_string()),
             grpc_target: env::var("SC_GRPC_TARGET").unwrap_or_else(|_| "127.0.0.1:2942".to_string()),
+            grpc_passphrase: env::var("SC_TELEMETRY_PASSPHRASE").unwrap_or_default(),
             star_citizen_exe_path: env::var("STAR_CITIZEN_EXE_PATH").unwrap_or_default(),
             db_path: env::var("AETHER_DB_PATH")
                 .unwrap_or_else(|_| data_dir.join("aether_memory.db").to_string_lossy().to_string()),
@@ -626,6 +629,7 @@ impl AetherConfig {
         to_save.elevenlabs_api_key = preserve_or_clear("elevenlabs_api_key", &to_save.elevenlabs_api_key);
         to_save.spotify_access_token = preserve_or_clear("spotify_access_token", &to_save.spotify_access_token);
         to_save.spotify_refresh_token = preserve_or_clear("spotify_refresh_token", &to_save.spotify_refresh_token);
+        to_save.grpc_passphrase = preserve_or_clear("grpc_passphrase", &to_save.grpc_passphrase);
 
         if let Ok(raw) = serde_json::to_string_pretty(&to_save) {
             if let Some(parent) = path.parent() {
@@ -650,6 +654,7 @@ impl AetherConfig {
                 loaded.elevenlabs_api_key = dpapi_decrypt_secret(&loaded.elevenlabs_api_key);
                 loaded.spotify_access_token = dpapi_decrypt_secret(&loaded.spotify_access_token);
                 loaded.spotify_refresh_token = dpapi_decrypt_secret(&loaded.spotify_refresh_token);
+                loaded.grpc_passphrase = dpapi_decrypt_secret(&loaded.grpc_passphrase);
                 if !loaded.db_path.is_empty() && loaded.db_path != ":memory:" {
                     let parent = Path::new(&loaded.db_path).parent();
                     let stale = parent.map_or(true, |p| {
