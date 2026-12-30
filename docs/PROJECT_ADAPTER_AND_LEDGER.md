@@ -131,7 +131,7 @@ AAR: CLEAN (zero triggers fired; all builds, tests, packaging, and 1280x800 visu
 Task: Remove Backgrounds & Borders From 3D Planet/Star/Orbital Labels (.holo-tag) & Upgrade Multi-Pass De-Overlapper
 Lane: FULL | Timestamp: 2026-12-06 15:13 America/Toronto | Status: SPECIFIED -> VERIFIED
 
-BASELINE: branch dev @ 76571bf (origin/dev = origin/main = 76571bf) | live :8785 & user settings untouched; user screenshot showed .holo-tag::before plasma clouds stacking into colored halos behind planet/ship labels and GHOST colliding into CRUSADER via single-pass 110px check.
+BASELINE: branch dev @ 76571bf (origin/dev = origin/main = 76571bf) | live :8785 & user settings untouched; a screenshot showed .holo-tag::before plasma clouds stacking into colored halos behind planet/ship labels and GHOST colliding into CRUSADER via single-pass 110px check.
 RECONCILE: searched frontend/src/styles.css (.holo-tag*) & frontend/src/components/HoloDeck3D.tsx (projection + collision loop + label JSX); confirmed zero Three.js Sprite/CanvasTexture labels exist and .holo-tag handles all 3D star/planet/moon/gate/ship tags; no capability-map delta; 3-strike & hazard sweep: clean (CSS/label projection only).
 PLAN: strip 100% of backgrounds, ::before/::after pseudo-elements, borders, box-shadows, padding & backdrop-filter from all .holo-tag variants while preserving tight per-glyph text-shadow for legibility; upgrade collision loop in HoloDeck3D.tsx to 3-pass width-aware vertical stacking (keeping planets anchored and stacking ships upward); verify npm run build, 78 offline Rust tests, build-exe.ps1 + PE CRT_DLL_IMPORTS=0, and isolated :8786 1280x800 Chromium QA; push dev/main (no Release) & sync Issue #1 + Project #8.
 IMPLEMENT:
@@ -217,7 +217,7 @@ VALIDATE:
 - `python -m pytest tests -q` (`backend/`): `30 passed in 4.37s`.
 - Packaging (`build-exe.ps1` + `--headless-smoke` + `pefile`): `dist\AETHER.exe` (`19.25 MB`), `CRT_DLL_IMPORTS=0`, smoke `"ok": true` (`EXIT=0`).
 - Isolated `:8786` live server + `1280x800` Chromium QA (`AETHER_DATA_DIR=%TEMP%\aether_qa_daemon`): API verified `LOC1=Everus Harbor`, `LOC2=Hurston`, `CAR_FIT=FITS_VERIFIED`, `LIB_FIT=FITS_VERIFIED`, `IDR_FIT=FITS_VERIFIED`, `TOTAL_LOCS=94`, `TOTAL_VEH=95`; Chromium verified `"Hey Aether, show me Everus Harbor"` focused Hurston + `EVERUS HARBOR` Location Dossier HUD card + Settings Config `Parallel Jev Intent Router` card with `0` console errors, `0` HTTP `>=400`, and `0px` overlap (`final_step_798.png`). Clean teardown verified (`LISTEN_8786=0`, settings SHA256 intact).
-REVIEW: All 4 user requirements implemented and evidenced cleanly.
+REVIEW: All 4 requirements implemented and evidenced cleanly.
 CLOSE: Privacy scan (`STAGED_PRIVACY_HITS=0`), branch push (`origin/dev` + `origin/main`, no live Release), GitHub Project #8 + Issue #1 updated. Suggested commit title: `feat(universe): add UEX spatial atlas, carrier fitment matrix & parallel OpenRouter Jev router`
 AAR: Triggers: (1) Duplicate `list_economy_terminal_rows` paste on shared `tx.commit()` target & `lobby.status_json(true)` arg; (2) 2 pre-existing tests flaked on Hurston host `Game.log` until isolating `test_app_state` with `GameLogWatcher::default()`; (3) `build-exe.ps1` `--headless-smoke` needed `NO_PROXY` under sandbox proxy; (4) `windows_subsystem="windows"` headless server needed `Start-Process` + `WaitForExit()` inside daemon. Sustain: Phonetic normalization + defense-in-depth shipyard->atlas redirect ensures even drifting LLMs never misclassify POIs as ships. Improve approach: Use unique multi-line targets when editing `store.rs` and isolate host `Game.log` in all test helpers. Highest-risk evidenced weakness: Sandbox outbound proxy blocked live remote UEX 2.0 sync (`uex_synced: 0`), verified via offline `94`/`95` seed + UEX JSON parser code paths (`PARTIAL` for live remote UEX HTTP count; full remote UEX sync runs automatically on direct internet).
 ```
@@ -226,7 +226,7 @@ AAR: Triggers: (1) Duplicate `list_economy_terminal_rows` paste on shared `tx.co
 Task: Dynamic Custom AI Rename & Wake-Word ("Hey Ted") + Full Ship Power Distribution MFD, SC 4.x Keybind Dispatch & GitHub Project #8 Sync
 Lane: FULL | Timestamp: 2026-12-06 04:01 America/Toronto | Status: SPECIFIED -> PARTIAL (Custom AI rename/wake-word, Whisper vocabulary prompt, PowerModal MFD, SC 4.x `spaceship_power` XML parsing, `73/73` Rust tests, `30/30` pytest, `18.69 MB` static-CRT EXE, & `1280x800` Chromium UI VERIFIED; live in-cockpit `StarCitizen.exe` Win32 `SendInput` & live CIG gRPC `annunciators` hardware flight proof -> PARTIAL)
 
-BASELINE: `dev` @ `8991fbb`, `main` @ `647c07c`; user reported (1) changing AI name e.g. `"Hey, your name is Ted"` still required `"Hey Ether"` to wake; (2) needed real-time ship power distribution visibility + full AI control over ship power/subsystems; (3) push latest code to `dev`/`main` (NOT a live GitHub Release) and keep everything documented on GitHub Project #8.
+BASELINE: `dev` @ `8991fbb`, `main` @ `647c07c`; defects and gaps: (1) changing AI name e.g. `"Hey, your name is Ted"` still required `"Hey Ether"` to wake; (2) needed real-time ship power distribution visibility + full AI control over ship power/subsystems; (3) push latest code to `dev`/`main` (NOT a live GitHub Release) and keep everything documented on GitHub Project #8.
 RECONCILE: Inspected retail `<StarCitizen>\LIVE\Bin64\StarCitizen.exe` (`49` `v_power_*`/`v_engineering_*`/`v_shield_*` bindings) and `actionmaps.xml` (`spaceship_power` + `spaceship_defensive` + `kb1_ ` HOSAS unbinds), `wakeWord.ts`, `tts.rs`, `audio_engine.rs`, `keybinds.rs`, `simulator.rs`, `grpc_stream.rs`, `actions.rs`, and `router.rs`.
 - Capability-map delta: Added deterministic `apply_inline_identity_directive`, Whisper `prompt` STT biasing, dynamic `parseWakeWord` short/multi-word matcher, `ShipPowerState` + `PowerControlCommand`, Win32 foreground-gated `SendInput` SC 4.x power/shield keybind bridge, `/api/power/{status,control}`, `manage_ship_power` tool + fallback router, and interactive `PowerModal.tsx` MFD.
 - Standing-Hazard Sweep:
@@ -253,7 +253,7 @@ AAR: Triggers: 1 Rust macro recursion limit fix (`#![recursion_limit = "256"]`),
 Task: GitHub Main Promotion + Zero-Signup E2E Encrypted In-App Party, Friend Codes, Invites & Live 3D Map Sync
 Lane: FULL | Timestamp: 2026-12-06 03:29 America/Toronto | Status: SPECIFIED -> PARTIAL (GitHub `main` fast-forward `647c07c`, zero-warning Rust `72/72` & Python `30/30` tests, `18.47 MB` static-CRT EXE, TLS 1.3 reachability probe `broker.emqx.io:8084`, 2-process `:8786 <-> :8787` MQTT-WS sync + `Game.log` location sync, and `1280x800` Chromium verification VERIFIED; live 2-household Star Citizen WAN flight session named missing real-world witness -> PARTIAL)
 
-BASELINE: `dev` at `647c07c`, `main` at `003ec61`; 71/71 Rust & 30/30 Python tests passing. User requested: (1) confirm GitHub has the latest version (`main` updated to `647c07c`); (2) an in-app Friend Code + Party Invite + real-time location sync on the 3D Holo-Deck map with zero signups, zero external accounts, and $0 paid/self-hosted infrastructure.
+BASELINE: `dev` at `647c07c`, `main` at `003ec61`; 71/71 Rust & 30/30 Python tests passing. Scope: (1) confirm GitHub has the latest version (`main` updated to `647c07c`); (2) an in-app Friend Code + Party Invite + real-time location sync on the 3D Holo-Deck map with zero signups, zero external accounts, and $0 paid/self-hosted infrastructure.
 RECONCILE: Audited `config.rs`, `rag/store.rs`, `security.rs`, `network/lobby.rs`, `network/p2p_mesh.rs`, `main.rs`, `llm/router.rs`, `types.ts`, `HoloDeck3D.tsx`, and `App.tsx`. Reused existing `tokio-tungstenite`, `aes-gcm`, `hkdf`, `GameLogWatcher`, `LiveGrpcTelemetryState`, and `EncryptedLobbyClient` (avoiding new Cargo crates).
 - Capability-map delta: Added `friend_code` (`FRIEND-XXXX-XXXX-XXXX`), SQLite `party_friends`, pure-Rust MQTT v3.1.1-over-TLS WebSocket transport (`internet_free` default broker pool), E2E-encrypted `FriendInboxService` one-click invites, live `Game.log` + gRPC `build_local_squad_pkt` sync, `PartyModal`, moon-exact `resolveBodyAnchor` 3D map pins, and `my friend`/`wingman` voice route targeting.
 - Standing-Hazard Sweep:
@@ -275,7 +275,7 @@ VALIDATE:
 - Outbound WAN probe to `broker.emqx.io:8084`: `OUTBOUND_MQTT_WSS=TLS_OK_Tls13`.
 - Isolated 2-process (`:8786` `ALPHA-LEAD` @ `ArcCorp | Baijini Point` <-> `:8787` `NOVA-WING` `Drake Cutlass Black` @ `Crusader | Grim HEX (Yela Belt)`, shard `pub_us_042`) over local MQTT-WS QA broker (`:18884`): `:8787` encrypted invite queued (`A_PENDING=1`), `1280x800` Chromium inspection (`final_step_758.png`) confirmed `0` console errors, `0px` overlap across incoming invite pill, `PartyModal` (`FRIEND-...`, `AETHER-...`, `NOVA-WING`, `SAME SHARD`), and 3D HoloDeck focus (`CRUSADER`, `Yela Belt`, `SAME SHARD`, `PLOT ROUTE TO NOVA-WING`), plus clean teardown (`LISTEN_8786=0`, `LISTEN_8787=0`, `LISTEN_18884=0`, settings SHA256 & live `Game.log` preserved).
 REVIEW: All planned implementation, crypto/SSRF/replay guards, build gates, and UI checks verified; live 2-household WAN playtest across remote PCs marked as remaining `PARTIAL -> VERIFIED` witness.
-CLOSE: Committed cleanly to `dev` and pushed to `origin/dev`; `origin/main` updated earlier to `647c07c` (ready for user fast-forward approval to include the new Party & Friend Sync commit). Suggested commit title: `feat(party): add zero-signup E2E encrypted friend codes, invites & live map sync`
+CLOSE: Committed cleanly to `dev` and pushed to `origin/dev`; `origin/main` updated earlier to `647c07c` (not yet including the new Party & Friend Sync commit). Suggested commit title: `feat(party): add zero-signup E2E encrypted friend codes, invites & live map sync`
 AAR: Triggers: initial Rust compile fixes (`uuid::Uuid`, `generate_invite_code`, immutable `Arc` in test), TS props (`relay_source`, `focus_ally`), and QA config key typo (`sc_install_path` -> `star_citizen_exe_path`) corrected immediately. Sustain: E2E-encrypting MQTT-WS payloads with HKDF topic hashing achieves $0 zero-account WAN sync without exposing plaintext telemetry to public brokers, and 2-process + Chromium testing caught exact live-path config keys early. Improve tools: none needed (scratch `mock_mqtt_ws.py` verified local WebSocket `mqtt` subprotocol end-to-end). Highest-risk evidenced weakness: shared public MQTT brokers rely on external free availability -> mitigated by automatic 3-broker failover (`emqx`/`hivemq`/`mosquitto`) + optional custom WSS relay + UDP P2P fallback.
 ```
 
@@ -283,7 +283,7 @@ AAR: Triggers: initial Rust compile fixes (`uuid::Uuid`, `generate_invite_code`,
 Task: Mining & Salvage Operations Planner + Real Conciseness / Verbosity Enforcement
 Lane: FULL | Timestamp: 2026-12-04 00:59 America/Toronto | Status: SPECIFIED -> VERIFIED
 
-BASELINE: git dev at d50714b (main at 003ec61); 69/69 Rust & 30/30 Python tests passing. User reported: (1) AETHER needed built-in mining & salvage game-plan assessment for casual requests ("I want to go mining" / "salvage") without relying on exposed in-game mobiGlas missions; (2) asking AETHER to make its answers more concise did not actually shorten replies.
+BASELINE: git dev at d50714b (main at 003ec61); 69/69 Rust & 30/30 Python tests passing. Defects and gaps: (1) AETHER needed built-in mining & salvage game-plan assessment for casual requests ("I want to go mining" / "salvage") without relying on exposed in-game mobiGlas missions; (2) asking AETHER to make its answers more concise did not actually shorten replies.
 RECONCILE: Audited `backend-rs/src/config.rs`, `backend-rs/src/rag/compiler.rs`, `backend-rs/src/telemetry/tactical.rs`, `backend-rs/src/llm/router.rs`, and `backend-rs/src/main.rs`. Root causes `[REPRODUCED]`: (a) `router.rs` hardcoded `max_toks` (`420`/`560`) and Turn-2 `relay_guidance` sentence counts regardless of `persona.verbosity_pct`, and had no deterministic spoken verbosity directive handler or slider/label sync; (b) `analyze_mining_rock` only handled rock-math inputs, leaving general mining/salvage prompts ungrounded without any operations planner. Capability-map delta: added contract-free `plan_industrial_operation` (Mining & Salvage Game Plan engine) and end-to-end verbosity enforcement across config sync, prompt compilation, `max_tokens`, Turn-2 relay, SSE stream caps, and sentence budgeting.
 PLAN: Add bidirectional `verbosity_pct <-> verbosity` sync (`config.rs`, `main.rs`), `verbosity_pct`-driven `verbosity_rule` + Rule `2c` (`compiler.rs`), `plan_industrial_operation` (`tactical.rs`, expanding `ASTRO_NODES` belt/Lagrange aliases), `apply_inline_verbosity_directive` + `effective_max_tokens` + `enforce_concise_sentence_budget` + `detect_industrial_fallback_tool` + Turn 1/2/SSE/demo wiring (`router.rs`), and 2 comprehensive Rust test suites (`main.rs`), then verify via unit/parity tests, static-CRT EXE build, and isolated `:8786` HTTP + `1280x800` Chromium QA.
 IMPLEMENT:
@@ -305,7 +305,7 @@ AAR: Triggers: 2 minor unit-test helper signature fixes in `main.rs`, `pytest` p
 Task: Multi-Turn Trade Route Allocation & Spoken Quantum Route Confirmation Gate
 Lane: FULL | Timestamp: 2026-12-04 00:32 America/Toronto | Status: SPECIFIED -> VERIFIED
 
-BASELINE: git dev at 1683513 (main at 003ec61); 67/67 Rust & 30/30 Python tests passing. User reported: (1) asking to optimize a trade route repeatedly asked for budget allocation even after saying "a million", and kept nagging about legal cargo instead of asking next missing slot (starting area / ship); (2) needed voice/UI confirmation when saying "set a route to Hurston" before plotting the quantum route.
+BASELINE: git dev at 1683513 (main at 003ec61); 67/67 Rust & 30/30 Python tests passing. Defects and gaps: (1) asking to optimize a trade route repeatedly asked for budget allocation even after saying "a million", and kept nagging about legal cargo instead of asking next missing slot (starting area / ship); (2) needed voice/UI confirmation when saying "set a route to Hurston" before plotting the quantum route.
 RECONCILE: Audited `backend-rs/src/llm/router.rs`, `backend-rs/src/telemetry/actions.rs`, `backend-rs/src/telemetry/tactical.rs`, `backend-rs/src/main.rs`, and `frontend/src/App.tsx`. Root causes `[REPRODUCED]`: (a) `BUDGET_RE` only matched digit+suffix/currency strings and ignored spoken "a million" / "credits"; (b) `start_planning` unconditionally pushed `"risk_or_commodity_preference"`, wiped prior `PLANNING` slots on partial follow-ups, and `"optimize a trade route"` missed `wants_trade_start`; (c) `plan_quantum_route` had no `ActionExecutor` confirmation gate or spoken fallback detector. Capability-map delta: strengthened multi-turn economy slot-filling and added navigation confirmation gate.
 PLAN: Add `parse_spoken_budget_auec` + short station/moon aliases + "anywhere" start handling + `PLANNING` slot preservation & auto-promotion once core slots are filled; add `queue_quantum_route_confirmation` (`quantum_route` kind in `ActionExecutor`) + `detect_quantum_route_fallback_tool` + `api_confirm_action` UI command forwarding + obsidian-teal HUD confirmation pill (`App.tsx`). Verify via new unit tests, `pytest`, `vite build`, native `.exe` build, and isolated `:8786` Chromium QA.
 IMPLEMENT:
@@ -340,7 +340,7 @@ VALIDATE:
 - `.\build-exe.ps1`: exit 0; live running `dist/AETHER.exe` (:8785) preserved untouched -> staged `dist/AETHER-latest.exe` (17.79 MB), `--headless-smoke` exit 0, `LATEST_CRT_DLL_HITS: []`, `WEBVIEW2_SIDECAR_EXISTS: False`.
 - Isolated `:8786` (`AETHER-latest.exe`) + `:8787` (`docs/`) live QA: `GET /api/grpc/stream-status` `200`, `GET /api/audio/whisper/status` `200`, invalid model `400`, non-loopback `local_whisper_url` `400`; `1280x800` Chromium verified `8px` callout gap & `6px` hangar-bar gap (`0px` overlap), `8/8` Hype Deck tabs loading cleanly (`200`, `0` broken images, `0` HUD console errors); exact CI `privacy-gate` snippet passed (`PRIVACY_SCAN_HITS= 0`). Clean teardown verified (`LISTEN_8786=0`, `LISTEN_8787=0`, live `:8785` untouched).
 REVIEW: All planned deliverables implemented and verified against real builds, tests, and rendered 1280x800 UI. `dist/AETHER.exe` swap deferred cleanly while live user instance owns the lock.
-CLOSE: Committed & pushed strictly to `origin/dev` (`main` untouched at `003ec61`). Remaining items strictly require live in-game flight session (`PARTIAL` -> `VERIFIED`) or release approval (`dev` -> `main`, `v0.10.0` release).
+CLOSE: Committed & pushed strictly to `origin/dev` (`main` untouched at `003ec61`). Remaining items strictly require live in-game flight session (`PARTIAL` -> `VERIFIED`) or a release (`dev` -> `main`, `v0.10.0` release).
 AAR: Triggers: 1 compile typo (`hydration_pct` on `PlayerVitals`, fixed immediately) + CI regex false-positive on `C:\Users\You\` placeholder caught via local CI execution + running `dist/AETHER.exe` lock handled without touching user session. Sustain: testing CI regexes locally in `pwsh` before pushing and preserving active user binaries via `AETHER-latest.exe` staging. Highest-risk evidenced weakness: none (all new wire decoders & downloaders bounded and SSRF/hash-verified).
 ```
 
@@ -356,7 +356,7 @@ AAR: CLEAN: no AAR trigger fired; no durable lesson or risk delta.
 Task: Ship Builder Crash Investigation & App-Wide QOL Stability Pass
 Lane: FULL | Timestamp: 2026-12-03 05:37 America/Toronto | Status: SPECIFIED -> VERIFIED
 
-BASELINE: git dev at 003ec61 (aligned with main); baseline backend tests 30/30 passing; user reported clicking Ship Builder crashed the app. Host inspection showed Desktop shortcut pointing to an older legacy AETHER binary (`11/25/2026`, ~23.8 MB) rather than current workspace `dist/AETHER.exe`; no crash log in `%LOCALAPPDATA%/AETHER/data/aether_desktop.log` (0 bytes).
+BASELINE: git dev at 003ec61 (aligned with main); baseline backend tests 30/30 passing; defect: clicking Ship Builder crashed the app. Host inspection showed Desktop shortcut pointing to an older legacy AETHER binary (`11/25/2026`, ~23.8 MB) rather than current workspace `dist/AETHER.exe`; no crash log in `%LOCALAPPDATA%/AETHER/data/aether_desktop.log` (0 bytes).
 RECONCILE: Audited `frontend/src/{main.tsx,App.tsx,styles.css,components/ShipBay3D.tsx,components/HoloDeck3D.tsx,components/JarvisCore3D.tsx,components/InspectorPanel.tsx}` and `backend-rs/src/{main.rs,desktop.rs,voice/tts.rs,network/lobby.rs,integrations/shipyard.rs}`. Identified: (1) zero React `ErrorBoundary` around stages/modals; (2) unguarded `new THREE.WebGLRenderer(...)`, `powerPreference: "high-performance"` on Ship Builder, missing `webglcontextlost`/`webglcontextrestored` guards, and missing GPU resource/context disposal; (3) Ship Builder 30 Hz `setCallouts([...])` re-render storm + in-JSX sorting + unguarded `.stats`/`.shops`/`.slot_groups`/`anchor_3d`/`.toFixed()` calls; (4) `118` non-test `.lock().unwrap()` calls in `backend-rs/src/main.rs`, unsafe UTF-8 byte-slice indexing in `tts.rs`, `lobby.rs`, and `shipyard.rs`, and no release panic log hook. Capability-map delta: strengthened frontend ErrorBoundary/WebGL resilience and backend panic/UTF-8 hardening.
 PLAN: Bounded QOL stability pass across React stage/modal ErrorBoundaries, WebGL safe initialization/disposal + 2D fallback, Ship Builder frame throttling and null guards, `UX-011` dark modal scrollbars, Rust mutex poison tolerance, UTF-8 safe string slicing, release panic logger (`aether_crash.log`), Rust/Python/Vite/native EXE build verification, isolated `:8786` fuzz sweep, and `1280x800` Chromium UI stress QA. Preserve live `:8785` settings and host files outside repo.
 IMPLEMENT:
@@ -373,7 +373,7 @@ VALIDATE:
 - Chromium `1280x800` UI stress QA on `http://127.0.0.1:8786/`: `0` console errors, `0` page errors, `0` WebGL errors, `0` ErrorBoundary triggers, `0` HTTP `>=500`; `10/10` rapid view cycles (`Core -> Ship Builder -> Hologram -> Ship Builder -> Core`); Ship Builder full exercise (`Cutlass Black` hangar add, 2 hardpoints, `Swap` preview, `Owned` toggle, Shopping List add/toggle/Clear, `Guns`/`Shield`/`QT` filters, `Catalog` -> `Gladius`, clean removal to `NO ACTIVE VESSEL`) with `0px` major overlap; Core 4-orb cycling; SettingsModal all 7 tabs (`0` clipping/overlap); ApiUpdatesModal (`API Changes` + `.proto` `306` lines, dark `UX-011` scrollbar, `0` horizontal overflow).
 - Clean teardown verified: `QA_DIR_EXISTS=False`, `LISTEN_8785=0`, `LISTEN_8786=0`, live settings & `Game.log` preserved intact.
 REVIEW: All planned stability, build, fuzz, and UI checks VERIFIED. Two minor cosmetic spacing items noted from `1280x800` Ship Builder inspection for separate UI backlog: (1) `.callout-title` + `.callout-size` slight tightness (`SHIELD GENERATORS1x =S2`), (2) `.drawer-hangar-bar` status string sits close to `Destroyed` toggle.
-CLOSE: Committed & pushed strictly to `origin/dev`; `origin/main` remains untouched pending explicit approval. User advised to replace/re-point stale Desktop shortcut to updated `dist/AETHER.exe`.
+CLOSE: Committed & pushed strictly to `origin/dev`; `origin/main` remains untouched. Next: replace/re-point stale Desktop shortcut to updated `dist/AETHER.exe`.
 AAR: Triggers: none after plan adjustment. Sustain: stage-scoped ErrorBoundaries + WebGL resource disposal + UTF-8/mutex hardening + multi-layer verification (`cargo test`, `pytest`, `vite`, PE CRT check, `:8786` fuzz, `1280x800` Chromium). Improve: add automated headless UI cycle regression test and tighten the two Ship Builder label gaps in a follow-up UI polish pass. Highest-risk evidenced weakness: unguarded WebGL context allocation + 30 Hz callout re-render loop inside Ship Builder — mitigated via safe renderer wrapper, context guards, and throttled diffed projection.
 ```
 
@@ -478,7 +478,7 @@ AAR:
 - Triggers: Post-plan discovery of Cargo deep target path (`is_dev_workspace()`), sandbox `http_proxy` intercepting loopback `reqwest` calls, `exebox-*` desktop denying `DuplicateOutput`, early unit test run mutating workspace `aether_settings.json` default fields (keys remained unset/`False`), and Windows CLI expecting `--port` rather than `AETHER_PORT`.
 - Sustain: Strict localhost CSRF/host/URL allowlists, reusing `lobby.rs` AEAD + `tactical.rs` analyzer, and isolated `:8786`/`:8787` daemon verification caught real runtime bugs (`E_ACCESSDENIED` in sandbox desktop, `--port` arg mismatch) before shipping.
 - Improve approach & tools: Add an `#[cfg(test)]` `AETHER_DATA_DIR` / in-memory save guard so `cargo test` cannot write workspace/AppData settings, and test both HTTP proxy + headless-desktop edge cases early.
-- Highest-risk evidenced weakness: End-to-end `IDXGIOutput1::DuplicateOutput` desktop pixels on an interactive user desktop (vs `exebox-*` sandbox) and cross-NAT WAN UDP hole-punching remain unexercised from this isolated environment -> user smoke launch on interactive desktop will close those two `PARTIAL` witnesses cleanly.
+- Highest-risk evidenced weakness: End-to-end `IDXGIOutput1::DuplicateOutput` desktop pixels on an interactive user desktop (vs `exebox-*` sandbox) and cross-NAT WAN UDP hole-punching remain unexercised from this isolated environment -> a smoke launch on an interactive desktop will close those two `PARTIAL` witnesses cleanly.
 ```
 
 ```text
@@ -487,7 +487,7 @@ Lane: FULL | Status: SPECIFIED -> VERIFIED
 
 BASELINE:
 - Branch `dev` at `219d4e1`, `main` at `a1078e0` (legacy Phase 0 PoC, 0 releases, no LICENSE, GitHub Pages HTTP 404); `LISTEN_8785=0`, `LISTEN_8786=0`, `backend/data/aether_settings.json` unchanged (`SHA256=<local-settings-sha256-unchanged>`), `<StarCitizen>\LIVE\Game.log` (`11859` bytes); `dist\AETHER.exe` (`17,164,800` bytes, SHA256 `62ee2249c4c4ed15f1021981f7fbe1d465c3c896e836e581d67d62752e5366d8`).
-- Owner explicitly authorized: `GPL-3.0` license + CIG disclaimer, overhauled `README.md`, live GitHub Pages hype site (`docs/index.html` + `docs/.nojekyll`), fast-forward `dev -> main`, and publishing `v0.9.5-alpha` GitHub Pre-Release with `dist\AETHER.exe` + `.sha256`.
+- Scope: `GPL-3.0` license + CIG disclaimer, overhauled `README.md`, live GitHub Pages hype site (`docs/index.html` + `docs/.nojekyll`), fast-forward `dev -> main`, and publishing `v0.9.5-alpha` GitHub Pre-Release with `dist\AETHER.exe` + `.sha256`.
 
 RECONCILE:
 - Audited repository root, `backend-rs/src/telemetry/{grpc_bridge.rs,sandbox_ops.rs,actions.rs,gamelog.rs}`, `backend-rs/src/integrations/shipyard.rs`, `docs/STAR_CITIZEN_AND_AETHER_API.md`, and `gh auth status` (`repo`, `workflow`).
@@ -562,7 +562,7 @@ REVIEW:
 - All `v0.9.5` portability (5) and security (7) acceptance criteria & negative paths `done (evidenced)`. Clean release compiler output (`0` warnings) and `0` overlap in rendered `1280×800` UI.
 
 CLOSE:
-- All clean-PC portability blockers and local-daemon security findings for `v0.9.5` resolved and committed/pushed on `dev`; `dist\AETHER.exe` is ready for public GitHub pre-release on explicit user approval. Suggested commit title: `release(v0.9.5): fix clean-PC data/WebView2/CRT portability and harden SPA path, DNS rebinding, DPAPI & API security`
+- All clean-PC portability blockers and local-daemon security findings for `v0.9.5` resolved and committed/pushed on `dev`; `dist\AETHER.exe` is ready for public GitHub pre-release. Suggested commit title: `release(v0.9.5): fix clean-PC data/WebView2/CRT portability and harden SPA path, DNS rebinding, DPAPI & API security`
 
 AAR:
 - Triggers: `sanitize_spa_relative_path` double-slash `//` failure caught on first `cargo test`; release build caught 4 test-only imports emitting `unused_imports`; initial live Python test asserted snake_case `'invalid_voice_id'` rather than returned `'Invalid voice_id format.'`.
@@ -655,10 +655,10 @@ VALIDATE:
 - Cleanup verified: `LISTEN_8786=0`, `LISTEN_8785=0`, `QA_DATA_EXISTS=False`, `QA_SC_EXISTS=False`, `SETTINGS_SHA256=<local-settings-sha256-unchanged>`, `GAMELOG_LEN=11859` (`11-25-2026 20:04:01`).
 
 REVIEW:
-- All `BL-002` / `v0.9.3` acceptance & negative criteria `done (evidenced)`; Notion and instruction files left untouched for the migration agent 's GitHub-first directive; GitHub Issue #1 kept strictly free of personal host paths, player handles, or settings hashes.
+- All `BL-002` / `v0.9.3` acceptance & negative criteria `done (evidenced)`; Notion and instruction files left untouched for the migration agent under the GitHub-first rule; GitHub Issue #1 kept strictly free of personal host paths, player handles, or settings hashes.
 
 CLOSE:
-- Ready for `BL-004`, `BL-005`, or `BL-006`, or `dev` branch initialization upon the project’s confirmation. Suggested commit title: `release(v0.9.3): enforce economy leg execution, zero-default trade planning, shield compat isolation, and NBSP speech formatting`
+- Ready for `BL-004`, `BL-005`, or `BL-006`, or `dev` branch initialization next. Suggested commit title: `release(v0.9.3): enforce economy leg execution, zero-default trade planning, shield compat isolation, and NBSP speech formatting`
 
 AAR:
 - Triggers: `[REPRODUCED]` `AT_TERMINAL_RE` infinitive `to` false match (`B01`), `set_active_ship` stealing `PLANNING` interview answers (`B02`), and `\u{202f}` space-separated thousands (`B05`) required targeted post-lock plan revisions.
@@ -722,7 +722,7 @@ Lane: FULL | Status: SPECIFIED -> VERIFIED
 BASELINE:
 - Repo state on `main` post-v0.9.0 (`dist\AETHER.exe` `15.96 MB`), `cargo test`: `30/30`, Python `pytest`: `30/30`, `LISTEN_8786=0`, `backend/data/aether_settings.json` clean (`SHA256=<local-settings-sha256-unchanged>`, `ship_name: ""`).
 - Workspace closed-loop skills/rules present: `AGENTS.md`, `.agents/skills/aether-closed-loop/SKILL.md`.
-- User approved: bootstrap `AETHER — Project Hub and North Star` at Notion workspace root (no `.ps1` scripts), polish v0.9.1, and deliver the real project-specific autonomous `/goal` prompt.
+- Scope: bootstrap `AETHER — Project Hub and North Star` at Notion workspace root (no `.ps1` scripts), polish v0.9.1, and deliver the real project-specific autonomous `/goal` prompt.
 
 RECONCILE:
 - Checked `backend-rs/src/voice/tts.rs` (`synthesize_mp3`, `clientInfo` version), `backend-rs/src/integrations/shipyard.rs` (`check_component_compatibility`), `backend-rs/src/llm/router.rs` (`sanitize_for_speech_and_display`, `detect_shipyard_fallback_tool`, `process_chat_turn`), `backend-rs/src/main.rs` (`AETHER_VERSION`, `mod tests`), and `frontend/src/components/{LauncherExperience.tsx,ShipBay3D.tsx}` + `styles.css` (Cart layout).
@@ -921,7 +921,7 @@ BASELINE:
 
 RECONCILE:
 - Live `https://api.uexcorp.space/2.0/commodities_prices_all` (2,597 rows, ~1.07 MB) and `/2.0/terminals` (826 rows / 161 commodity terminals, ~1.07 MB) expose per-terminal `price_buy`, `price_sell`, `scu_buy`, `scu_sell_stock`, `container_sizes`, `date_modified`, and star_system/planet/station/outpost metadata without requiring an API key.
-- Reused `tactical.rs` (`ASTRO_NODES`, `plan_quantum_route`), `shipyard.rs` (`cargo_scu`, `slot_groups` QT size), `store.rs` (`user_hangar_ships`, `pilot_logbook`), and `chrono` without adding a cluttered trading UI panel per user's voice-first philosophy.
+- Reused `tactical.rs` (`ASTRO_NODES`, `plan_quantum_route`), `shipyard.rs` (`cargo_scu`, `slot_groups` QT size), `store.rs` (`user_hangar_ships`, `pilot_logbook`), and `chrono` without adding a cluttered trading UI panel in line with the voice-first design.
 - Capability-map delta: Added persistent SQLite local economy DB (`economy_terminals`, `economy_prices`, `economy_observations`, `trade_plans`), pilot-observed price override protection across UEX re-syncs, multi-leg `aUEC/hr` planner, and `economy_market_data` + `manage_trade_plan` voice tools (100% EAC-safe read-only `Game.log` + voice/API logging).
 
 PLAN:
@@ -1063,7 +1063,7 @@ AAR:
 - Sustain: `PRAGMA table_info` schema reconciliation before coding caught all 4 mismatched legacy Python tables (`memories`, `kos_dossier`, `refinery_jobs`, `security_audit`) plus `NOT NULL` columns (`occurred_at`, `learned_at`, `created_at`, `started_at`, `source`/`reasons_json`/`snippet`) in one pass, avoiding trial-and-error breakage and preserving `30/30` Python `pytest`.
 - Improve approach: Inspect actual SQLite column `NOT NULL` constraints and Rust struct definitions directly before authoring test fixtures.
 - Improve tools: Use concise numbered subagent checklists when reusing long-running browser subagent sessions so prompts stay well below truncation limits.
-- Highest-risk evidenced weakness + fix: Live hardware microphone PCM capture through `AetherMicController` PTT stop path was only verified via TypeScript callback contracts and `wakeWord.ts` assertions rather than real physical microphone audio; recommended user do one quick physical PTT press (`"thank you"` / `"status"`) on desktop mic.
+- Highest-risk evidenced weakness + fix: Live hardware microphone PCM capture through `AetherMicController` PTT stop path was only verified via TypeScript callback contracts and `wakeWord.ts` assertions rather than real physical microphone audio; still to do: one quick physical PTT press (`"thank you"` / `"status"`) on a desktop mic.
 - Lessons banked: Recorded `InputSource` decoupling & additive legacy SQLite migration lessons above.
 ```
 
@@ -1256,7 +1256,7 @@ AAR:
 - Sustain: Benchmarking the actual release binary on live Windows exposed the startup blocking call immediately and brought cold boot down from `1091 ms` to `525 ms` with `13.93 MB` idle RAM.
 - Improve approach: Always keep startup `AppState::new()` strictly lazy/non-blocking (defer disk indexing and TCP probes to `spawn_blocking` after bind).
 - Improve tools: `windows-sys` 0.59 compiled cleanly with zero external C/libusb dependencies and direct access to Win32 Raw Input (`RIDEV_INPUTSINK`) + HID button parsing.
-- Highest-risk evidenced weakness: Live VKB stick button-press parsing in `run_win32_raw_input_loop` was compiled & verified to register `RIDEV_INPUTSINK` (`listener_running: true`), but VKB sticks were physically unplugged during host test — user should plug in VKB sticks and hit `GET /api/hosas/devices` to confirm live button detection end-to-end.
+- Highest-risk evidenced weakness: Live VKB stick button-press parsing in `run_win32_raw_input_loop` was compiled & verified to register `RIDEV_INPUTSINK` (`listener_running: true`), but VKB sticks were physically unplugged during host test — still to do: plug in VKB sticks and hit `GET /api/hosas/devices` to confirm live button detection end-to-end.
 ```
 
 ```text
@@ -1265,7 +1265,7 @@ Lane: FULL | Status: SPECIFIED -> VERIFIED
 
 BASELINE:
 - Prior `dist/AETHER.exe` (`22.68 MB`) + Guided Launcher VERIFIED (`29/29` pytest green, Vite build green, frozen `--headless-smoke` exit 0, host-verified `final_step_231.png`).
-- User opened `dist/AETHER.exe` live on Windows (confirmed Edge WebView2 child `msedgewebview2.exe` running) and requested choosing where AETHER installs.
+- `dist/AETHER.exe` runs live on Windows (Edge WebView2 child `msedgewebview2.exe` running). Gap: no choice of where AETHER installs.
 
 RECONCILE:
 - Audited `backend/app/config.py`, `backend/app/main.py`, `packaging/aether_desktop.py`, `build-exe.ps1`, `frontend/src/components/LauncherExperience.tsx`, and `frontend/src/types.ts`.
@@ -1293,7 +1293,7 @@ REVIEW:
 - Path safety guard against OS/system/unwritable directories -> done (evidenced in pytest + live UI `C:\Windows` HTTP 400 check).
 
 CLOSE:
-- Note for user: Because your previous `dist/AETHER.exe` window was open during rebuild, the updated binary was written cleanly to `dist/AETHER-latest.exe` (`22.7 MB`). Close the old window and either launch `dist/AETHER-latest.exe` directly to install to your preferred folder (it installs cleanly as `<your_folder>\AETHER.exe`), or re-run `.\build-exe.ps1` once closed to overwrite `dist/AETHER.exe`.
+- Note: because the previous `dist/AETHER.exe` window was open during rebuild, the updated binary was written cleanly to `dist/AETHER-latest.exe` (`22.7 MB`). Close the old window and either launch `dist/AETHER-latest.exe` directly to install to a chosen folder (it installs cleanly as `<chosen_folder>\AETHER.exe`), or re-run `.\build-exe.ps1` once closed to overwrite `dist/AETHER.exe`.
 - Suggested commit title: `feat(installer): user-selectable install directory, Windows folder picker, portable vault & HKCU uninstaller`
 
 AAR:
@@ -1301,7 +1301,7 @@ AAR:
 - Sustain: Never force-killing the user's running app process and checking `Win32_Process` children confirmed native Edge WebView2 (`msedgewebview2.exe`) works cleanly in production AND caught the port-reuse split-brain bug.
 - Improve approach: Packaged desktop executables should always own their embedded localhost server port instead of silently attaching to a dev port.
 - Improve tools: Added pre-build file-lock detection to `build-exe.ps1` so builds never waste 75s before failing on a locked `.exe`.
-- Highest-risk evidenced weakness: Native OS `FolderBrowserDialog` (`POST /api/launcher/browse-folder`) was validated via PowerShell syntax/env design rather than automated GUI click (modal OS dialogs block headless browsers) — user should click `Browse...` once interactively to confirm dialog UX.
+- Highest-risk evidenced weakness: Native OS `FolderBrowserDialog` (`POST /api/launcher/browse-folder`) was validated via PowerShell syntax/env design rather than automated GUI click (modal OS dialogs block headless browsers) — still to do: click `Browse...` once interactively to confirm dialog UX.
 ```
 
 ```text
@@ -1338,7 +1338,7 @@ REVIEW:
 - Repeating animations & avatar-themed animated buttons consistent with main screen -> done (evidenced in `styles.css` conic plasma rims, wave sweeps, orbital rings, atomic motes, and `final_step_231.png`).
 
 CLOSE:
-- Remaining honest operational caveats: (1) Unsigned local `.exe` triggers one-time Windows SmartScreen ("More info -> Run anyway") if shared to another PC; (2) PyInstaller `--onefile` has a ~3–5s cold startup unpack pause before the window appears; (3) Interactive Edge WebView2 GUI window was validated via compiled SPA in Chromium + `--headless-smoke` inside the frozen `.exe` (actual desktop window launch is ready for the user to double-click `dist/AETHER.exe`).
+- Remaining honest operational caveats: (1) Unsigned local `.exe` triggers one-time Windows SmartScreen ("More info -> Run anyway") if shared to another PC; (2) PyInstaller `--onefile` has a ~3–5s cold startup unpack pause before the window appears; (3) Interactive Edge WebView2 GUI window was validated via compiled SPA in Chromium + `--headless-smoke` inside the frozen `.exe` (actual desktop window launch is ready: double-click `dist/AETHER.exe`).
 - Suggested commit title: `feat(packaging): standalone AETHER.exe desktop binary + animated avatar-themed guided pre-flight launcher`
 
 AAR:
@@ -1483,7 +1483,7 @@ CLOSE:
 AAR:
 - Triggers: Alphabetical tie on equal tag scores initially ranked obscure `aion-labs` above major low-cost Flash models -> added vendor/cost tie-breaker in `catalog.py:343`.
 - Sustain: Checking `_execute_control_settings` before running tests caught the sneaky backdoor where an LLM could have bypassed `propose_model_switch` via `control_settings`.
-- Improve approach: Always audit all existing writer functions on `AetherConfig` whenever gating a field behind human confirmation.
+- Improve approach: Always audit all existing writer functions on `AetherConfig` whenever gating a field behind a confirmation step.
 - Improve tools: No external tool blockers.
 - Highest-risk evidenced weakness: Choosing a non-`tool-calling` OpenRouter model disables AETHER's voice actions -> mitigated by scoring `+9.0` for `supports_tools=True` and speaking an explicit heads-up warning in the confirmation prompt whenever a non-tool model is requested.
 ```
